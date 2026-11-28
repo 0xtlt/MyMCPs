@@ -10,7 +10,7 @@ Notable project changes are recorded here in English. Sections are organized by 
 
 ### Changed
 
-- Dependencies: updated Rust workspace dependencies in `Cargo.lock` (`sqlx` 0.9.1, `libsqlite3-sys` 0.40.0, `hyper` 1.13.0, `icu_*` 2.4.0, `clap` 4.6.10, `rust-embed` 8.14.0, `rustls-pki-types` 1.16.0, `sha2` 0.11.2, and latest compatible patches).
+- Dependencies: updated Rust workspace dependencies in `Cargo.lock` (`sqlx` 0.9.1, `libsqlite3-sys` 0.40.0, `hyper` 1.13.0, `clap` 4.6.10, `rust-embed` 8.14.0, `rustls-pki-types` 1.16.0, `sha2` 0.11.2, and latest compatible patches).
 
 ### Fixed
 
