@@ -10,7 +10,9 @@ use mymcp::auth::{
     OAuthLoginOptions, TokenLoginOptions, login_oauth, login_token, logout, switch_profile,
 };
 use mymcp::client::{ConnectionTarget, GatewayClient, ToolTarget};
-use mymcp::config::{CredentialsStore, ProfileAuth, config_dir};
+use mymcp::config::{
+    CredentialsStore, ProfileAuth, config_dir, default_profile_name, normalize_server_url,
+};
 use mymcp::http::ReqwestHttp;
 use mymcp::output::{
     build_tool_arguments, format_call_result_text, format_mcps_text, format_tool_inspect_text,
@@ -561,7 +563,12 @@ async fn run_auth(
                 Some(url) => url,
                 None => prompt_line("MyMCPs server URL (e.g. https://mcp.example.com): ")?,
             };
-            let profile_name = name.or_else(|| global_profile.map(str::to_owned));
+            let normalized_url = normalize_server_url(&resolved_url)?;
+            let resolved_profile = name
+                .or_else(|| global_profile.map(str::to_owned))
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| default_profile_name(&normalized_url));
 
             let token_value = if token_stdin {
                 let mut buf = String::new();
@@ -571,12 +578,18 @@ async fn run_auth(
                 global_token.map(str::to_owned)
             };
 
+            let auth_method = if token_value.is_some() {
+                "token"
+            } else {
+                "oauth"
+            };
+
             let outcome = if let Some(token) = token_value {
                 let outcome = login_token(
                     store,
                     TokenLoginOptions {
-                        server_url: resolved_url,
-                        profile: profile_name,
+                        server_url: normalized_url.to_string(),
+                        profile: Some(resolved_profile.clone()),
                         token,
                     },
                 )?;
@@ -585,12 +598,12 @@ async fn run_auth(
                     store.clone(),
                     http.clone(),
                     ConnectionTarget::Profile {
-                        name: outcome.profile.clone(),
+                        name: resolved_profile.clone(),
                     },
                     Duration::from_secs(30),
                 );
                 if let Err(error) = client.ping().await {
-                    let _ = logout(store, http, Some(&outcome.profile), false).await;
+                    let _ = logout(store, http, Some(&resolved_profile), false).await;
                     return Err(format!("token verification failed: {error}").into());
                 }
                 outcome
@@ -599,8 +612,8 @@ async fn run_auth(
                     store,
                     http,
                     OAuthLoginOptions {
-                        server_url: resolved_url,
-                        profile: profile_name,
+                        server_url: normalized_url.to_string(),
+                        profile: Some(resolved_profile.clone()),
                         manage_mcps: manage,
                         open_browser: !no_browser,
                         port,
@@ -618,17 +631,16 @@ async fn run_auth(
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
-                        "profile": outcome.profile,
-                        "server_url": outcome.server_url,
-                        "auth": outcome.auth_kind,
+                        "profile": resolved_profile,
+                        "server_url": normalized_url.as_str(),
+                        "auth": auth_method,
                         "expires_at": outcome.expires_at,
                         "scope": outcome.scope,
                     }))?
                 );
             } else {
                 println!(
-                    "Logged in to {} (profile: {}, auth: {})",
-                    outcome.server_url, outcome.profile, outcome.auth_kind
+                    "Logged in to {normalized_url} (profile: {resolved_profile}, auth: {auth_method})"
                 );
             }
             Ok(ExitCode::SUCCESS)
