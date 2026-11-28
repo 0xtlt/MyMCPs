@@ -2,6 +2,16 @@
 
 Notable project changes are recorded here in English. Sections are organized by UTC merge date, newest first.
 
+## 2026-11-28
+
+### Fixed
+
+- Dialogs scroll again and keep their footer visible when a browser extension such as a password manager adds elements to the page.
+
+### Security
+
+- `url` 2.5.9 (was 2.5.8) fixes a stack overflow on nested `blob:` URLs (RUSTSEC-2026-0592).
+
 ## 2026-11-12
 
 ### Changed

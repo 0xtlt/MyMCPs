@@ -3247,10 +3247,11 @@
 
   /*
    * A form or a fragment that wraps header, body and footer keeps the column layout. It is the
-   * only child apart from the toast region, which app.js moves into the open dialog.
+   * only child apart from the toast region, which app.js moves into the open dialog, and what
+   * browser extensions (password managers) append: so no :last-child here.
    */
-  :is(.dialog, .drawer) > :is(form, [data-fragment]):first-child:is(:last-child, :has(+ [data-toasts]:last-child)),
-  :is(.dialog, .drawer) > [data-fragment]:first-child:is(:last-child, :has(+ [data-toasts]:last-child)) > form:only-child {
+  :is(.dialog, .drawer) > :is(form, [data-fragment]):first-child,
+  :is(.dialog, .drawer) > [data-fragment]:first-child > form:only-child {
     display: flex;
     flex: 1 1 auto;
     flex-direction: column;
