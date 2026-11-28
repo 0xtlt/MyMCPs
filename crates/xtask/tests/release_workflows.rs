@@ -42,6 +42,7 @@ fn release_workflows_publish_their_exact_successful_release_through_the_reusable
         );
         assert!(workflow.contains("if: needs.release.outputs.published == 'true'"));
         assert!(workflow.contains("uses: ./.github/workflows/publish-container.yml"));
+        assert!(workflow.contains("uses: ./.github/workflows/publish-cli.yml"));
         assert!(workflow.contains(&format!("release_channel: {channel}")));
         assert!(workflow.contains("release_tag: ${{ needs.release.outputs.release_tag }}"));
     }
@@ -53,9 +54,13 @@ fn release_workflows_keep_dependency_code_away_from_the_write_token() {
         let workflow = read_workflow(name);
         let jobs = jobs_of(&workflow);
 
-        assert_eq!(job_ids(&jobs), ["validate", "release", "publish-container"]);
+        assert_eq!(
+            job_ids(&jobs),
+            ["validate", "release", "publish-container", "publish-cli"]
+        );
         assert!(has_lines(&workflow, "permissions:\n  contents: read\n\n"));
-        assert_eq!(count(&workflow, "contents: write"), 1);
+        // Only the release job and the reusable publish-cli caller request contents: write.
+        assert_eq!(count(&workflow, "contents: write"), 2);
 
         // Everything that compiles or runs dependencies happens with a
         // read-only token and without credentials left in the checkout.
@@ -79,7 +84,7 @@ fn release_workflows_keep_dependency_code_away_from_the_write_token() {
             "cargo fmt --all --check",
             "cargo clippy --workspace --all-targets --locked -- -D warnings",
             "cargo test --workspace --locked",
-            "cargo build --release --locked --bin mymcps",
+            "cargo build --release --locked --bin mymcps --bin mymcp",
             "cargo audit",
         ] {
             assert!(
@@ -364,9 +369,44 @@ fn pull_requests_and_main_run_the_checks_with_a_read_only_token() {
     );
 
     assert!(tests.contains("run: cargo test --locked -p xtask\n"));
-    // Every crate of the workspace, then the binary the image ships.
+    // Every crate of the workspace, then the binaries we ship.
     assert!(tests.contains("run: cargo test --workspace --locked\n"));
-    assert!(tests.contains("run: cargo build --release --locked --bin mymcps\n"));
+    assert!(tests.contains("run: cargo build --release --locked --bin mymcps --bin mymcp\n"));
+}
+
+#[test]
+fn cli_workflow_builds_all_platforms_read_only_and_uploads_separately() {
+    let workflow = read_workflow("publish-cli.yml");
+    let jobs = jobs_of(&workflow);
+
+    assert_eq!(job_ids(&jobs), ["build", "publish"]);
+    assert!(workflow.contains("workflow_call:"));
+    assert!(has_lines(&workflow, "permissions:\n  contents: read\n\n"));
+    assert_eq!(count(&workflow, "contents: write"), 1);
+
+    let build = job(&jobs, "build");
+    assert!(has_lines(build, "    permissions:\n      contents: read\n"));
+    assert!(build.contains("persist-credentials: false"));
+    assert!(build.contains("ref: refs/tags/${{ inputs.release_tag }}"));
+    assert!(build.contains("cargo build --release --locked --bin mymcp --target \"$TARGET\""));
+    for target in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+    ] {
+        assert!(build.contains(target), "publish-cli.yml missing {target}");
+    }
+
+    let publish = job(&jobs, "publish");
+    assert!(has_lines(publish, "    needs: build\n"));
+    assert!(has_lines(
+        publish,
+        "    permissions:\n      contents: write\n"
+    ));
+    assert!(cargo_commands(publish).is_empty());
+    assert!(publish.contains("gh release upload \"$RELEASE_TAG\" dist/*"));
 }
 
 #[test]

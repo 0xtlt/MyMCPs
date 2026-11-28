@@ -112,7 +112,7 @@ jobs:
           cargo fmt --all --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
-          cargo build --release --locked --bin mymcps
+          cargo build --release --locked --bin mymcps --bin mymcp
           cargo audit
 
   # Holds the write token, so it compiles nothing and runs no dependency code.
@@ -225,6 +225,17 @@ jobs:
       contents: read
       packages: write
     uses: ./.github/workflows/publish-container.yml
+    with:
+      release_channel: nightly
+      release_tag: ${{ needs.release.outputs.release_tag }}
+
+  publish-cli:
+    name: Publish nightly CLI binaries
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-cli.yml
     with:
       release_channel: nightly
       release_tag: ${{ needs.release.outputs.release_tag }}

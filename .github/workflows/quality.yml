@@ -71,5 +71,5 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
-      - name: Build the release binary
-        run: cargo build --release --locked --bin mymcps
+      - name: Build the release binaries
+        run: cargo build --release --locked --bin mymcps --bin mymcp
