@@ -12,6 +12,8 @@ Notable project changes are recorded here in English. Sections are organized by 
 
 ### Changed
 
+- Released version [0.7.0](https://github.com/0xtlt/MyMCPs/releases/tag/v0.7.0).
+
 - Released version [0.6.3](https://github.com/0xtlt/MyMCPs/releases/tag/v0.6.3).
 
 - Released version [0.6.2](https://github.com/0xtlt/MyMCPs/releases/tag/v0.6.2).
