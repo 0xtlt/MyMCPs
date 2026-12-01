@@ -53,6 +53,52 @@ pub fn extract_www_authenticate_params(headers: &HeaderMap) -> WwwAuthenticatePa
     }
 }
 
+/// Every `resource_metadata` the `WWW-Authenticate` fields name, in the
+/// challenges of any scheme, as it is written. It is for looking at what a
+/// response says: discovery only follows the one of
+/// [`extract_www_authenticate_params`].
+pub fn advertised_resource_metadata(headers: &HeaderMap) -> Vec<String> {
+    const NAME: &str = "resource_metadata";
+    let mut advertised = Vec::new();
+    for field in header_fields(headers, WWW_AUTHENTICATE) {
+        // ASCII only, so the offsets are those of the field.
+        let lowercased = field.to_ascii_lowercase();
+        for (start, _) in lowercased.match_indices(NAME) {
+            let rest = field[start + NAME.len()..].trim_start_matches([' ', '\t']);
+            let Some(value) = rest.strip_prefix('=') else {
+                continue;
+            };
+            let value = value.trim_start_matches([' ', '\t']);
+            let value = match value.strip_prefix('"') {
+                Some(quoted) => unquoted(quoted),
+                None => value
+                    .chars()
+                    .take_while(|&character| character != ',' && !is_regexp_space(character))
+                    .collect(),
+            };
+            if !value.is_empty() {
+                advertised.push(value);
+            }
+        }
+    }
+    advertised
+}
+
+/// What a quoted string says, from after its opening quote: to the closing
+/// one, or to the end when there is none.
+fn unquoted(quoted: &str) -> String {
+    let mut value = String::new();
+    let mut characters = quoted.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '"' => break,
+            '\\' => value.extend(characters.next()),
+            _ => value.push(character),
+        }
+    }
+    value
+}
+
 /// What the `WWW-Authenticate` fields say in their `Bearer` challenge, as
 /// the SDK reads a header that holds nothing else. Empty when there is none.
 ///
@@ -603,6 +649,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn lists_the_resource_metadata_of_every_challenge() {
+        let mut headers = header(
+            r#"Bearer resource_metadata="https://a.example/", DPoP Resource_Metadata = "https://b.example/\x\"y""#,
+        );
+        headers.append(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer resource_metadata=https://c.example/, scope=x"),
+        );
+        assert_eq!(
+            advertised_resource_metadata(&headers),
+            [
+                "https://a.example/",
+                "https://b.example/x\"y",
+                "https://c.example/"
+            ]
+        );
+        assert!(advertised_resource_metadata(&header("Basic realm=x")).is_empty());
     }
 
     #[test]

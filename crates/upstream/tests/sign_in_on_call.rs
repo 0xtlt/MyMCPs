@@ -365,6 +365,43 @@ async fn does_not_quote_rejected_metadata_that_the_body_repeats() {
 }
 
 #[tokio::test]
+async fn does_not_quote_rejected_metadata_of_another_challenge() {
+    const SAFE: &str = "https://metadata.example/gmail";
+    const REJECTED: &str = "https://metadata.example/?access%5Ftoken=unknown-value";
+    let core = TestCore::new().await;
+    for scheme in ["Bearer", "DPoP"] {
+        let (upstream, calls) = upstream(&core, move |call| {
+            match call.url.as_str() {
+            MCP_URL if call.json()["method"] == "tools/call" => status(401)
+                .body(format!(r#"{{"resource_metadata":"{REJECTED}"}}"#))
+                .header(
+                    "WWW-Authenticate",
+                    &format!(
+                        r#"Bearer resource_metadata="{SAFE}", {scheme} resource_metadata="{REJECTED}""#
+                    ),
+                )
+                .unwrap(),
+            _ => google_call(call),
+        }
+        });
+        let held = encrypt(&core, "opaque-value");
+        let mut mcp = gmail(&core, |mcp| mcp.oauth_access_token = held).await;
+        let error = call(&upstream, &mut mcp).await.unwrap_err();
+        let saved = find_mcp(&core, mcp.id).await;
+        // Discovery goes by the first challenge alone.
+        assert_eq!(saved.oauth_resource_metadata_url.as_deref(), Some(SAFE));
+        assert!(calls.to(REJECTED).is_empty());
+        for said in [error.to_string(), saved.last_error.unwrap()] {
+            assert!(!said.contains("unknown-value"), "{said}");
+            assert!(
+                said.contains("Response: [REDACTED] | WWW-Authenticate: [REDACTED]"),
+                "{said}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn refuses_named_metadata_in_a_restricted_network() {
     const INTERNAL: &str = "http://169.254.169.254/latest/meta-data";
     let core = TestCore::new().await;

@@ -16,7 +16,7 @@ use mymcps_mcp::client::{
     BoxError, Client, HttpRequest, HttpResponse, HttpSend, StreamableHttpClientTransport,
     StreamableHttpClientTransportOptions, Transport,
 };
-use mymcps_mcp_auth::extract_www_authenticate_params;
+use mymcps_mcp_auth::{advertised_resource_metadata, extract_www_authenticate_params};
 use mymcps_net::{FetchRequest, Fetcher, UpstreamResponseLimits, parse_http_url};
 use mymcps_vine::js;
 use serde::Serialize;
@@ -75,6 +75,9 @@ struct UnauthorizedResponse {
     www_authenticate: String,
     /// Where `WWW-Authenticate` says the protected resource metadata is.
     resource_metadata_url: Option<Url>,
+    /// Every such URL any of its challenges names, `None` for what is not a
+    /// URL and so cannot be looked at.
+    advertised_metadata_urls: Vec<Option<Url>>,
 }
 
 impl UnauthorizedResponse {
@@ -93,12 +96,17 @@ impl UnauthorizedResponse {
                 [],
             )))
         };
-        // A URL that is not requested is not quoted either, and the body can
-        // repeat it, escaped in any way.
+        // A URL that would not be requested is not quoted either, whichever
+        // challenge names it, and the body can repeat it, escaped in any way.
+        let carries_credentials = |url: &Url| url_carries_credentials(encryption, url, mcp);
         let rejected = self
             .resource_metadata_url
             .as_ref()
-            .is_some_and(|url| url_carries_credentials(encryption, url, mcp));
+            .is_some_and(carries_credentials)
+            || self
+                .advertised_metadata_urls
+                .iter()
+                .any(|url| url.as_ref().is_none_or(carries_credentials));
         let body = quoted(&self.body, rejected && !self.body.is_empty());
         let www_authenticate = quoted(&self.www_authenticate, rejected);
         let context: Vec<String> = [
@@ -187,6 +195,10 @@ impl HttpSend for DiagnosticFetch {
                 www_authenticate: response.header("WWW-Authenticate").unwrap_or_default(),
                 resource_metadata_url: extract_www_authenticate_params(response.headers())
                     .resource_metadata_url,
+                advertised_metadata_urls: advertised_resource_metadata(response.headers())
+                    .iter()
+                    .map(|written| response.url().join(written).ok())
+                    .collect(),
             };
             *self
                 .unauthorized
@@ -455,7 +467,7 @@ mod tests {
             let response = UnauthorizedResponse {
                 body: said.clone(),
                 www_authenticate: format!("Bearer realm={said}"),
-                resource_metadata_url: None,
+                ..Default::default()
             };
             let diagnostic = response.diagnostic(&encryption, &mcp);
             for part in ["opaque", "pass", "phrase"] {
