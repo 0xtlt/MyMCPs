@@ -64,6 +64,26 @@ X-MyMCPs-Tool-Mode: lazy
 
 Lazy mode exposes `list_mcps`, `tool_search`, and `call_tool` instead of loading every tool definition at once. The header takes precedence over the instance setting.
 
+### Use from the command line (`mymcp`)
+
+For environments or AI agents without native MCP support, MyMCPs also ships a standalone cross-platform CLI binary (`mymcp`) for macOS, Linux, and Windows:
+
+```sh
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/0xtlt/MyMCPs/main/scripts/install.sh | sh
+
+# Sign in via OAuth (or pass --token-stdin for manual tokens)
+mymcp auth login https://your-domain.example
+
+# Discover MCPs, inspect tool schemas, and invoke tools (add --json for agents)
+mymcp mcps
+mymcp search strava "activities"
+mymcp inspect strava get_activities
+mymcp call strava get_activities --arg limit=5
+```
+
+See [docs/cli.md](docs/cli.md) for Windows installation, multiple profiles, and agent usage.
+
 ### Let an agent manage your MCPs
 
 On the OAuth consent screen, a team admin or owner can tick **Allow this agent to manage your MCPs** (unchecked by default). That connection then also gets tools to list, add, change, delete and test the MCPs of the team, and to get the link that connects an MCP that signs in with OAuth. Secrets are never sent back. Remove the permission from **Access tokens** with **Remove MCP management**, or revoke the connection. See [docs/mcp-management-tools.md](docs/mcp-management-tools.md).

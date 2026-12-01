@@ -4,12 +4,21 @@ Notable project changes are recorded here in English. Sections are organized by 
 
 ## 2026-11-28
 
+### Added
+
+- **`mymcp` CLI**: a standalone cross-platform command-line client (`crates/mymcp`) built and published on GitHub Releases for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`), with shell and PowerShell install scripts (`scripts/install.sh`, `scripts/install.ps1`). Supports `mymcp auth login` (OAuth 2.1 + PKCE with automatic token refresh, or manual access tokens via `--token-stdin`), multiple profiles (`auth list`, `auth status`, `auth switch`, `auth logout`), agent-friendly MCP commands (`mcps`, `tools`, `search`, `inspect`, `call`, `ping`) with `--json` output, cached startup update notifications (disabled automatically in CI, non-TTY, and `--json` mode), and self-updating via `mymcp upgrade` with SHA-256 verification. See [docs/cli.md](docs/cli.md).
+
+### Changed
+
+- Dependencies: updated Rust workspace dependencies in `Cargo.lock` (`sqlx` 0.9.1, `libsqlite3-sys` 0.40.0, `hyper` 1.13.0, `clap` 4.6.10, `rust-embed` 8.14.0, `rustls-pki-types` 1.16.0, `sha2` 0.11.2, and latest compatible patches).
+
 ### Fixed
 
 - Dialogs scroll again and keep their footer visible when a browser extension such as a password manager adds elements to the page.
 
 ### Security
 
+- `libsqlite3-sys` 0.40.0 (via `sqlx` 0.9.1) fixes `RUSTSEC-2026-0459` (SQLite uninitialised memory on crafted `-wal` files); removed the temporary ignore from `.cargo/audit.toml`.
 - `url` 2.5.9 (was 2.5.8) fixes a stack overflow on nested `blob:` URLs (RUSTSEC-2026-0592).
 
 ## 2026-11-12

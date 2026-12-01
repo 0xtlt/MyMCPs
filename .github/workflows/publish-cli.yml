@@ -1,0 +1,215 @@
+name: Publish release CLI binaries
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Exact published Git release tag
+        required: true
+        type: string
+      release_channel:
+        description: Release channel (stable or nightly)
+        required: true
+        type: string
+
+# Read-only by default; only the upload job writes release assets.
+permissions:
+  contents: read
+
+env:
+  # The Rust toolchain of the project: the one the Dockerfile compiles the
+  # image with (crates/xtask checks that they agree).
+  RUST_TOOLCHAIN: 1.99.1
+
+jobs:
+  # Compiles and packages the `mymcp` CLI binary with a read-only token and no
+  # persisted credentials.
+  build:
+    name: Build CLI (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            cross_linux_arm64: false
+            native_smoke_test: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            cross_linux_arm64: true
+            native_smoke_test: false
+          - target: aarch64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+            cross_linux_arm64: false
+            native_smoke_test: true
+          - target: x86_64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+            cross_linux_arm64: false
+            native_smoke_test: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            cross_linux_arm64: false
+            native_smoke_test: true
+    env:
+      RELEASE_CHANNEL: ${{ inputs.release_channel }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Validate release inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          case "$RELEASE_CHANNEL" in
+            stable)
+              tag_pattern='^v[0-9]+\.[0-9]+\.[0-9]+$'
+              ;;
+            nightly)
+              tag_pattern='^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.g[0-9a-f]{7}$'
+              ;;
+            *)
+              echo "Unsupported release channel: $RELEASE_CHANNEL" >&2
+              exit 1
+              ;;
+          esac
+
+          if [[ ! "$RELEASE_TAG" =~ $tag_pattern ]]; then
+            echo "Release tag $RELEASE_TAG is invalid for the $RELEASE_CHANNEL channel." >&2
+            exit 1
+          fi
+
+      - name: Check out the published tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          ref: refs/tags/${{ inputs.release_tag }}
+
+      - name: Set up Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Install Linux ARM64 cross-compiler
+        if: matrix.cross_linux_arm64
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Restore the Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: cli-${{ matrix.target }}
+
+      - name: Build mymcp binary
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin mymcp --target "$TARGET"
+
+      - name: Smoke-test native binary
+        if: matrix.native_smoke_test
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/$TARGET/release/mymcp"
+          if [[ "$TARGET" == *windows* ]]; then
+            bin="${bin}.exe"
+          fi
+          version="$("$bin" --version)"
+          echo "Built: $version"
+          if [[ "$RELEASE_CHANNEL" == "stable" && "$version" != "mymcp ${RELEASE_TAG#v}" ]]; then
+            echo "Binary reported \"$version\", expected \"mymcp ${RELEASE_TAG#v}\"." >&2
+            exit 1
+          fi
+          "$bin" --help >/dev/null
+
+      - name: Package tar.gz archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          asset="mymcp-${RELEASE_TAG}-${TARGET}.tar.gz"
+          tar -C "target/${TARGET}/release" -czf "dist/${asset}" mymcp
+
+      - name: Package zip archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $asset = "mymcp-$env:RELEASE_TAG-$env:TARGET.zip"
+          Compress-Archive -Path "target/$env:TARGET/release/mymcp.exe" -DestinationPath "dist/$asset" -Force
+
+      - name: Upload packaged CLI artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: mymcp-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  # Holds the write token, so it compiles nothing and runs no dependency code:
+  # it only checksums the packaged archives and attaches them to the release.
+  publish:
+    name: Upload CLI binaries to GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - name: Download packaged CLI artifacts
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          pattern: mymcp-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          checksums="mymcp-${RELEASE_TAG}-checksums.txt"
+          LC_ALL=C sha256sum mymcp-* > "$checksums"
+          cat "$checksums"
+
+      - name: Upload assets to GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
+      - name: Summarize published CLI binaries
+        shell: bash
+        run: |
+          {
+            echo "## Published CLI binaries (\`$RELEASE_TAG\`)"
+            echo
+            for file in dist/*; do
+              echo "- \`$(basename "$file")\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

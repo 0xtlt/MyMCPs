@@ -229,7 +229,10 @@ fn the_workflows_install_the_rust_toolchain_the_image_is_compiled_with() {
             );
         }
     }
-    assert_eq!(compiling, 3, "quality, nightly release and stable release");
+    assert_eq!(
+        compiling, 4,
+        "quality, nightly release, stable release and publish-cli"
+    );
 }
 
 #[test]

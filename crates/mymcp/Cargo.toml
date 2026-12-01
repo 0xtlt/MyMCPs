@@ -1,0 +1,40 @@
+[package]
+name = "mymcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Command-line client for MyMCPs gateways"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "mymcp"
+path = "src/main.rs"
+
+[dependencies]
+mymcps-mcp.workspace = true
+mymcps-mcp-auth.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+http.workspace = true
+url.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+rand.workspace = true
+sha2.workspace = true
+flate2 = "1.1"
+tar = { version = "0.4", default-features = false }
+clap = { version = "4", features = ["derive", "env"] }
+futures.workspace = true
+
+[dev-dependencies]
+axum = "0.8"
+tempfile.workspace = true
