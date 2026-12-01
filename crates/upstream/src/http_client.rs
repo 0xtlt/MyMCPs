@@ -8,7 +8,10 @@ use futures::StreamExt;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use mymcps_core::crypto::Encryption;
 use mymcps_core::models::{Mcp, McpAuthType};
-use mymcps_core::redaction::{sanitize_mcp_diagnostic, sanitize_mcp_diagnostic_with};
+use mymcps_core::redaction::{
+    carries_escaped_credentials, sanitize_mcp_diagnostic, sanitize_mcp_diagnostic_with,
+    url_carries_credentials,
+};
 use mymcps_mcp::client::{
     BoxError, Client, HttpRequest, HttpResponse, HttpSend, StreamableHttpClientTransport,
     StreamableHttpClientTransportOptions, Transport,
@@ -78,7 +81,10 @@ impl UnauthorizedResponse {
     /// What the server said, as one redacted sentence. The secrets go before
     /// anything is cut or compacted: a part of one is not recognised.
     fn diagnostic(&self, encryption: &Encryption, mcp: &Mcp) -> String {
-        let quoted = |value: &str| {
+        let quoted = |value: &str, carries_credentials: bool| {
+            if carries_credentials || carries_escaped_credentials(encryption, value, mcp) {
+                return "[REDACTED]".to_owned();
+            }
             compact_diagnostic(Some(&sanitize_mcp_diagnostic_with(
                 encryption,
                 value,
@@ -87,8 +93,14 @@ impl UnauthorizedResponse {
                 [],
             )))
         };
-        let body = quoted(&self.body);
-        let www_authenticate = quoted(&self.www_authenticate);
+        let body = quoted(&self.body, false);
+        // A URL that is not requested is not quoted either.
+        let www_authenticate = quoted(
+            &self.www_authenticate,
+            self.resource_metadata_url
+                .as_ref()
+                .is_some_and(|url| url_carries_credentials(encryption, url, mcp)),
+        );
         let context: Vec<String> = [
             (!body.is_empty()).then(|| format!("Response: {body}")),
             (!www_authenticate.is_empty()).then(|| format!("WWW-Authenticate: {www_authenticate}")),

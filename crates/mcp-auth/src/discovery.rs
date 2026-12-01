@@ -53,18 +53,31 @@ pub fn extract_www_authenticate_params(headers: &HeaderMap) -> WwwAuthenticatePa
     }
 }
 
-/// The `WWW-Authenticate` fields from their first `Bearer` challenge on, as
-/// the SDK reads a header that starts with it. Empty when there is none.
+/// What the `WWW-Authenticate` fields say in their `Bearer` challenge, as
+/// the SDK reads a header that holds nothing else. Empty when there is none.
 fn bearer_challenge(headers: &HeaderMap) -> String {
     let mut elements = Vec::new();
+    let mut of_bearer = false;
     for field in header_fields(headers, WWW_AUTHENTICATE) {
         for element in list_elements(&field) {
-            if !elements.is_empty() || starts_bearer_challenge(element) {
+            if starts_challenge(element) {
+                of_bearer = starts_bearer_challenge(element);
+            }
+            if of_bearer {
                 elements.push(element.to_owned());
             }
         }
     }
     elements.join(", ")
+}
+
+/// Whether an element of the list starts the challenge of a scheme: a token
+/// that no `=` follows, so that it is not the name of a parameter.
+fn starts_challenge(element: &str) -> bool {
+    let rest = element.trim_start_matches(|character: char| {
+        character.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(character)
+    });
+    rest.len() < element.len() && !rest.trim_start_matches([' ', '\t']).starts_with('=')
 }
 
 /// The elements of a comma-separated header. A comma in quotes separates
@@ -85,12 +98,13 @@ fn list_elements(field: &str) -> Vec<&str> {
         .collect()
 }
 
-/// `Bearer` and its first parameter, one space apart. A parameter that is
-/// named `bearer` is not one.
+/// `Bearer` and its first parameter, one or more spaces apart. A parameter
+/// that is named `bearer` is not one.
 fn starts_bearer_challenge(element: &str) -> bool {
-    element.split_once(' ').is_some_and(|(scheme, parameters)| {
-        scheme.eq_ignore_ascii_case("bearer") && !parameters.starts_with([' ', '='])
-    })
+    starts_challenge(element)
+        && element.split_once(' ').is_some_and(|(scheme, parameters)| {
+            scheme.eq_ignore_ascii_case("bearer") && !parameters.trim_start_matches(' ').is_empty()
+        })
 }
 
 /// The first `name="value"` or `name=value` of the header, wherever the name
@@ -500,6 +514,21 @@ mod tests {
             assert_eq!(params.error.as_deref(), Some("invalid_token"));
             assert_eq!(params.scope, None, "{headers:?}");
         }
+        for spaces in ["  ", "     "] {
+            let params = extract_www_authenticate_params(&header(&format!(
+                r#"Bearer{spaces}resource_metadata="{PRM}""#
+            )));
+            assert_eq!(params.resource_metadata_url.unwrap().as_str(), PRM);
+        }
+        for parameter in ["bearer  = x", "bearer =x", "Bearer \t= x"] {
+            assert_eq!(
+                extract_www_authenticate_params(&header(&format!(
+                    r#"Digest realm="x", {parameter}, resource_metadata="{PRM}""#
+                ))),
+                WwwAuthenticateParams::default(),
+                "{parameter}"
+            );
+        }
         // Not a challenge: what another scheme quotes.
         assert_eq!(
             extract_www_authenticate_params(&header(&format!(
@@ -507,5 +536,43 @@ mod tests {
             ))),
             WwwAuthenticateParams::default()
         );
+    }
+
+    #[test]
+    fn leaves_the_parameters_of_a_scheme_that_follows_bearer_to_it() {
+        const FOLLOWING: &str = r#"resource_metadata="https://other.example/prm", scope="other""#;
+        let mut fields = HeaderMap::new();
+        for field in [
+            r#"Bearer error="invalid_token""#.to_owned(),
+            format!("DPoP {FOLLOWING}"),
+        ] {
+            fields.append(WWW_AUTHENTICATE, HeaderValue::from_str(&field).unwrap());
+        }
+        for headers in [
+            header(&format!(
+                r#"Bearer error="invalid_token", DPoP {FOLLOWING}"#
+            )),
+            header(&format!(
+                r#"Bearer error="invalid_token", DPoP   algs = "ES256", {FOLLOWING}"#
+            )),
+            header(&format!(
+                r#"Bearer error="invalid_token", Negotiate dG9rZW4=, {FOLLOWING}"#
+            )),
+            header(&format!(
+                r#"Bearer error="invalid_token", Negotiate, {FOLLOWING}"#
+            )),
+            fields,
+        ] {
+            let params = extract_www_authenticate_params(&headers);
+            assert_eq!(params.resource_metadata_url, None, "{headers:?}");
+            assert_eq!(params.scope, None, "{headers:?}");
+            assert_eq!(params.error.as_deref(), Some("invalid_token"));
+        }
+        // Its own parameters go on, however they are spaced.
+        let params = extract_www_authenticate_params(&header(
+            r#"Bearer realm = "x, DPoP y", error="invalid_token",scope="read""#,
+        ));
+        assert_eq!(params.error.as_deref(), Some("invalid_token"));
+        assert_eq!(params.scope.as_deref(), Some("read"));
     }
 }

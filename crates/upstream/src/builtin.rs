@@ -15,8 +15,8 @@ use mymcps_core::models::Mcp;
 use mymcps_core::secrets::decrypt_environment;
 use serde_json::{Map, Value, json};
 
-use crate::Upstream;
 use crate::http_client::UpstreamTool;
+use crate::{Upstream, UpstreamError};
 
 /// Run the same code for whichever kind of sign-in a definition has, with
 /// its provider.
@@ -106,7 +106,7 @@ trait SignIn: Sized + Send + Sync + 'static {
         upstream: &Upstream,
         definition: &BuiltinMcpDefinition,
         mcp: &mut Mcp,
-    ) -> impl Future<Output = BuiltinResult<Self>> + Send;
+    ) -> impl Future<Output = Result<Self, UpstreamError>> + Send;
 }
 
 impl SignIn for BuiltinToolContext {
@@ -114,14 +114,11 @@ impl SignIn for BuiltinToolContext {
         upstream: &Upstream,
         definition: &BuiltinMcpDefinition,
         mcp: &mut Mcp,
-    ) -> BuiltinResult<Self> {
+    ) -> Result<Self, UpstreamError> {
         if !is_set(&mcp.oauth_access_token) {
-            return Err(not_connected(definition));
+            return Err(not_connected(definition).into());
         }
-        upstream
-            .refresh_oauth_access_token(mcp)
-            .await
-            .map_err(|error| error.into_builtin())?;
+        upstream.refresh_oauth_access_token(mcp).await?;
 
         // The refresh reloads the row, so read the token it left behind.
         let access_token = upstream
@@ -143,7 +140,7 @@ impl SignIn for BuiltinPasswordContext {
         upstream: &Upstream,
         definition: &BuiltinMcpDefinition,
         mcp: &mut Mcp,
-    ) -> BuiltinResult<Self> {
+    ) -> Result<Self, UpstreamError> {
         let username = mcp
             .builtin_username
             .clone()
@@ -152,7 +149,7 @@ impl SignIn for BuiltinPasswordContext {
             .core
             .decrypt_secret(mcp.builtin_password.as_deref());
         let (Some(username), Some(password)) = (username, password) else {
-            return Err(not_connected(definition));
+            return Err(not_connected(definition).into());
         };
         Ok(Self {
             env: upstream.builtin_env.clone(),
@@ -280,7 +277,7 @@ impl Upstream {
         _provider: &BuiltinProvider<C>,
         definition: &BuiltinMcpDefinition,
         mcp: &mut Mcp,
-    ) -> BuiltinResult<Arc<C>> {
+    ) -> Result<Arc<C>, UpstreamError> {
         Ok(Arc::new(C::load(self, definition, mcp).await?))
     }
 
@@ -306,7 +303,10 @@ impl Upstream {
             )));
         }
 
-        let context = self.sign_in(provider, definition, mcp).await?;
+        let context = self
+            .sign_in(provider, definition, mcp)
+            .await
+            .map_err(UpstreamError::into_builtin)?;
         if !is_granted(
             &tool.requires_any_scope,
             granted_scopes(definition, mcp).as_deref(),
@@ -384,7 +384,10 @@ impl Upstream {
                     provider.name
                 )));
             }
-            let context = self.sign_in(provider, &definition, mcp).await?;
+            let context = self
+                .sign_in(provider, &definition, mcp)
+                .await
+                .map_err(UpstreamError::into_builtin)?;
             provider.download_file(reference, context).await
         })
     }
@@ -412,17 +415,20 @@ impl Upstream {
                     provider.name
                 )));
             }
-            let context = self.sign_in(provider, &definition, mcp).await?;
+            let context = self
+                .sign_in(provider, &definition, mcp)
+                .await
+                .map_err(UpstreamError::into_builtin)?;
             provider.upload_target(reference, context).await
         })
     }
 
     /// Fails with an authorization error when the provider must be (re)authorized.
-    pub async fn verify_builtin(&self, mcp: &mut Mcp) -> BuiltinResult<()> {
+    pub async fn verify_builtin(&self, mcp: &mut Mcp) -> Result<(), UpstreamError> {
         let definition = Arc::clone(self.require_builtin_mcp(mcp)?);
         for_provider!(&*definition, |provider| {
             let context = self.sign_in(provider, &definition, mcp).await?;
-            provider.verify(context).await
+            Ok(provider.verify(context).await?)
         })
     }
 }

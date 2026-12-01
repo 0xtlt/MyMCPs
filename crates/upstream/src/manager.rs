@@ -222,11 +222,11 @@ impl Upstream {
         }
     }
 
-    /// Whether a refusal is of the sign-in that is saved now. A renewal can
-    /// be refused once another sign-in took the place of the one it renews:
-    /// `mcp` is then read again, and what was refused says nothing of it.
-    async fn refuses_saved_sign_in(&self, mcp: &mut Mcp, error: &UpstreamError) -> bool {
-        let UpstreamError::RefusedRefresh { basis, .. } = error else {
+    /// Whether a failure is of the sign-in that is saved now. A renewal can
+    /// fail once another sign-in took the place of the one it renews: `mcp`
+    /// is then read again, and what failed says nothing of it.
+    async fn fails_saved_sign_in(&self, mcp: &mut Mcp, error: &UpstreamError) -> bool {
+        let UpstreamError::Renewal { basis, .. } = error else {
             return true;
         };
         // A caller that waited for the renewal of another can hold a row
@@ -246,7 +246,7 @@ impl Upstream {
     ) {
         if mcp.auth_type != McpAuthType::Auto
             || !error.is_sign_in_refused()
-            || !self.refuses_saved_sign_in(mcp, error).await
+            || !self.fails_saved_sign_in(mcp, error).await
         {
             return;
         }
@@ -336,14 +336,17 @@ impl Upstream {
     }
 
     /// Listing built-in tools is local, so health comes from one authenticated
-    /// provider request instead.
-    async fn probe_builtin(&self, mcp: &mut Mcp, held_token: bool) -> ProbeOutcome {
-        match self.verify_builtin(mcp).await {
+    /// provider request instead. `None` as for
+    /// [`probe_connection`](Self::probe_connection).
+    async fn probe_builtin(&self, mcp: &mut Mcp, held_token: bool) -> Option<ProbeOutcome> {
+        Some(match self.verify_builtin(mcp).await {
             Ok(()) => ProbeOutcome::Reached,
+            Err(error) if error.is_superseded() => return None,
+            Err(error) if !self.fails_saved_sign_in(mcp, &error).await => return None,
             // Connect only repairs an OAuth sign-in. A rejected password is
             // an error to fix in the form.
             Err(error)
-                if error.is_authorization_error()
+                if error.is_builtin_authorization_error()
                     && self
                         .builtin_mcp(mcp.builtin_key.as_deref())
                         .is_some_and(|definition| definition.oauth().is_some()) =>
@@ -354,15 +357,16 @@ impl Upstream {
                 }
             }
             Err(error) => ProbeOutcome::Failed(self.diagnostic(&error, mcp)),
-        }
+        })
     }
 
     /// What connecting to an HTTP or npm MCP found. `None`: a renewal of its
-    /// sign-in was dropped or refused and the MCP changed meanwhile, which
+    /// sign-in was dropped or failed and the MCP changed meanwhile, which
     /// says nothing of the MCP as it is now.
     async fn probe_connection(&self, mcp: &mut Mcp, held_token: bool) -> Option<ProbeOutcome> {
         Some(match self.probe(mcp).await {
             Err(error) if error.is_superseded() => return None,
+            Err(error) if !self.fails_saved_sign_in(mcp, &error).await => return None,
             Ok(_) if mcp.transport == McpTransport::Http && mcp.auth_type == McpAuthType::Auto => {
                 self.reached_by_itself(mcp, held_token).await
             }
@@ -375,9 +379,6 @@ impl Upstream {
                     && mcp.auth_type == McpAuthType::Auto
                     && error.is_sign_in_refused() =>
             {
-                if !self.refuses_saved_sign_in(mcp, &error).await {
-                    return None;
-                }
                 ProbeOutcome::SignInRefused {
                     held_token,
                     reason: self.refused_sign_in_reason(mcp, &error),
@@ -404,10 +405,10 @@ impl Upstream {
         let outcome = if mcp.transport == McpTransport::Builtin {
             self.probe_builtin(mcp, held_token).await
         } else {
-            match self.probe_connection(mcp, held_token).await {
-                Some(outcome) => outcome,
-                None => return Ok(()),
-            }
+            self.probe_connection(mcp, held_token).await
+        };
+        let Some(outcome) = outcome else {
+            return Ok(());
         };
         mcp.mark_probed(outcome);
         let basis = basis.after_renewal(mcp);

@@ -316,10 +316,14 @@ async fn neither_saves_nor_requests_named_metadata_that_carries_a_credential() {
         mcp.oauth_access_token = held;
     })
     .await;
-    call(&upstream, &mut mcp).await.unwrap_err();
+    let error = call(&upstream, &mut mcp).await.unwrap_err();
     let mut mcp = find_mcp(&core, mcp.id).await;
     assert!(mcp.health().awaits_sign_in());
     assert_eq!(mcp.oauth_resource_metadata_url, None);
+    for said in [error.to_string(), mcp.last_error.clone().unwrap()] {
+        assert!(!said.contains("paque-value"), "{said}");
+        assert!(said.contains("WWW-Authenticate: [REDACTED]"), "{said}");
+    }
 
     // One that was saved before the MCP held that credential.
     mcp.oauth_resource_metadata_url = Some(format!("{HOST}google-secret"));
@@ -616,12 +620,23 @@ async fn a_refused_renewal_has_to_be_authorized_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_renewal_refused_after_a_new_sign_in_says_nothing_of_it() {
+async fn a_renewal_failed_after_a_new_sign_in_says_nothing_of_it() {
     const TOKEN: &str = "https://oauth2.example/token";
-    for testing in [false, true] {
+    for (testing, refusing) in [(false, true), (true, true), (false, false), (true, false)] {
         let core = TestCore::new().await;
         let gate = Arc::new(Gate::default());
-        let upstream = held_google(&core, gate.clone());
+        let upstream = upstream(&core, {
+            let gate = gate.clone();
+            move |call| {
+                gate.hold(&call.url);
+                // Refused, or out of order.
+                if call.url == TOKEN && !refusing {
+                    return json_status(503, json!({ "error": "temporarily_unavailable" }));
+                }
+                google_call(call)
+            }
+        })
+        .0;
         let (access, refresh) = (encrypt(&core, "access-old"), encrypt(&core, "refresh-old"));
         let mut mcp = gmail(&core, |mcp| {
             enter_client(&core, mcp);
@@ -639,7 +654,7 @@ async fn a_renewal_refused_after_a_new_sign_in_says_nothing_of_it() {
                 upstream.test_and_update_status(&mut mcp).await.unwrap();
             } else {
                 let error = call(&upstream, &mut mcp).await.unwrap_err();
-                assert!(error.is_refused_refresh(), "{error}");
+                assert_eq!(error.is_refused_refresh(), refusing, "{error}");
             }
             mcp
         });
@@ -656,7 +671,11 @@ async fn a_renewal_refused_after_a_new_sign_in_says_nothing_of_it() {
         let held = refused.await.unwrap();
         let saved = find_mcp(&core, id).await;
         for mcp in [held, saved] {
-            assert_eq!(mcp.health(), McpHealth::Ready, "testing: {testing}");
+            assert_eq!(
+                mcp.health(),
+                McpHealth::Ready,
+                "testing: {testing}, refusing: {refusing}"
+            );
             assert_eq!(
                 decrypt(&core, &mcp.oauth_access_token).as_deref(),
                 Some("good-token")

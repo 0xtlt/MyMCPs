@@ -57,12 +57,12 @@ pub enum UpstreamError {
     #[error(transparent)]
     OAuth(Arc<mymcps_mcp_auth::Error>),
 
-    /// The provider refused the saved refresh token (`invalid_grant`): it
-    /// expired or was revoked, and only a new sign-in replaces it. `basis` is
-    /// the sign-in it refused, which may no longer be the one that is saved.
+    /// The access token could not be renewed. `basis` is the sign-in the
+    /// renewal used, which may no longer be the one that is saved: `error`
+    /// then says nothing of the MCP as it is now.
     #[error("{error}")]
-    RefusedRefresh {
-        error: Arc<mymcps_mcp_auth::Error>,
+    Renewal {
+        error: Arc<UpstreamError>,
         basis: Arc<McpOauthBasis>,
     },
 
@@ -132,32 +132,43 @@ impl UpstreamError {
     /// Node app recognised as an `UnauthorizedError`, an
     /// `UpstreamUnauthorizedError` or a Streamable HTTP error with code 401.
     pub fn is_unauthorized(&self) -> bool {
-        match self {
+        match self.cause() {
             Self::Unauthorized(_) => true,
             Self::Client(error) => error.is_unauthorized(),
             _ => false,
         }
     }
 
-    /// What a renewal of the sign-in `basis` failed with.
-    pub(crate) fn from_renewal(error: mymcps_mcp_auth::Error, basis: &McpOauthBasis) -> Self {
-        match error {
-            mymcps_mcp_auth::Error::OAuth(answer)
-                if answer.kind() == OAuthErrorKind::InvalidGrant =>
-            {
-                Self::RefusedRefresh {
-                    error: Arc::new(mymcps_mcp_auth::Error::OAuth(answer)),
-                    basis: Arc::new(basis.clone()),
-                }
-            }
-            error => error.into(),
+    /// The same failure, of a renewal of the sign-in `basis`.
+    pub(crate) fn of_renewal(self, basis: McpOauthBasis) -> Self {
+        Self::Renewal {
+            error: Arc::new(self),
+            basis: Arc::new(basis),
         }
     }
 
-    /// The provider refused the saved refresh token, see
-    /// [`UpstreamError::RefusedRefresh`].
+    /// What failed, whether or not it failed a renewal.
+    fn cause(&self) -> &Self {
+        match self {
+            Self::Renewal { error, .. } => error.cause(),
+            error => error,
+        }
+    }
+
+    /// The provider refused the saved refresh token (`invalid_grant`): it
+    /// expired or was revoked, and only a new sign-in replaces it.
     pub fn is_refused_refresh(&self) -> bool {
-        matches!(self, Self::RefusedRefresh { .. })
+        let Self::Renewal { error, .. } = self else {
+            return false;
+        };
+        matches!(
+            error.cause(),
+            Self::OAuth(error) if matches!(
+                &**error,
+                mymcps_mcp_auth::Error::OAuth(answer)
+                    if answer.kind() == OAuthErrorKind::InvalidGrant
+            )
+        )
     }
 
     /// The saved sign-in, or the want of one, was refused: by the MCP
@@ -170,24 +181,24 @@ impl UpstreamError {
     /// A discovered endpoint was refused by the address guard
     /// (`RestrictedEndpointError`).
     pub fn is_restricted_endpoint(&self) -> bool {
-        matches!(self, Self::RestrictedEndpoint(_))
+        matches!(self.cause(), Self::RestrictedEndpoint(_))
     }
 
     /// The MCP's tailnet could not carry the request, see
     /// [`UpstreamError::Tailnet`].
     pub fn is_tailnet_error(&self) -> bool {
-        matches!(self, Self::Tailnet(_))
+        matches!(self.cause(), Self::Tailnet(_))
     }
 
     /// An OAuth step was dropped because the MCP changed meanwhile, see
     /// [`UpstreamError::Superseded`].
     pub fn is_superseded(&self) -> bool {
-        matches!(self, Self::Superseded(_))
+        matches!(self.cause(), Self::Superseded(_))
     }
 
     /// The error of a built-in MCP, when that is what failed.
     pub fn builtin(&self) -> Option<&BuiltinError> {
-        match self {
+        match self.cause() {
             Self::Builtin(error) => Some(error),
             _ => None,
         }
@@ -215,9 +226,9 @@ impl UpstreamError {
     /// The same failure as the error of a built-in MCP, for the functions
     /// that only fail with one.
     pub(crate) fn into_builtin(self) -> BuiltinError {
-        match self {
-            Self::Builtin(error) => clone_builtin_error(&error),
-            other => BuiltinError::internal(other),
+        match self.builtin() {
+            Some(error) => clone_builtin_error(error),
+            None => BuiltinError::internal(self),
         }
     }
 }

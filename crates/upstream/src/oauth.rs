@@ -1303,7 +1303,18 @@ impl Upstream {
             return Ok(());
         }
         let basis = mcp.oauth_basis();
+        self.renew_oauth_access_token(&mut mcp, &basis)
+            .await
+            .map_err(|error| error.of_renewal(basis))
+    }
 
+    /// Renew the access token of the sign-in `basis`, which is the one of
+    /// `mcp`, unless it is fresh or nothing renews it.
+    async fn renew_oauth_access_token(
+        &self,
+        mcp: &mut Mcp,
+        basis: &McpOauthBasis,
+    ) -> Result<(), UpstreamError> {
         let refresh = self.core.decrypt_secret(mcp.oauth_refresh_token.as_deref());
         let is_fresh = mcp
             .oauth_token_expires_at
@@ -1314,10 +1325,10 @@ impl Upstream {
                 return Ok(());
             };
             let tokens = self
-                .request_builtin_tokens(&mcp, BuiltinGrant::RefreshToken(refresh.clone()))
+                .request_builtin_tokens(mcp, BuiltinGrant::RefreshToken(refresh.clone()))
                 .await?;
             self.save_oauth_tokens(
-                &mut mcp,
+                mcp,
                 IssuedTokens {
                     access_token: tokens.access_token,
                     refresh_token: tokens.refresh_token.or(Some(refresh)),
@@ -1326,12 +1337,12 @@ impl Upstream {
                     scope: None,
                 },
             );
-            self.save_oauth_step(&mut mcp, &basis).await?;
+            self.save_oauth_step(mcp, basis).await?;
             return Ok(());
         }
 
-        let client = self.client_information_from_mcp(&mcp);
-        let authorization_server_url = saved_issuer(&mcp)?.filter(|issuer| !issuer.is_empty());
+        let client = self.client_information_from_mcp(mcp);
+        let authorization_server_url = saved_issuer(mcp)?.filter(|issuer| !issuer.is_empty());
         let (Some(refresh), Some(client), Some(authorization_server_url)) =
             (refresh, client, authorization_server_url)
         else {
@@ -1344,12 +1355,12 @@ impl Upstream {
 
         // The token endpoint is discovered again for every refresh, so it is checked
         // again as well, as is the saved resource indicator.
-        let endpoints = self.oauth_endpoints_for(&mcp).await?;
+        let endpoints = self.oauth_endpoints_for(mcp).await?;
         let metadata = self
-            .metadata_for_authorization_server(&mcp, &authorization_server_url, &endpoints)
+            .metadata_for_authorization_server(mcp, &authorization_server_url, &endpoints)
             .await?;
         require_https_for_client_secret(&metadata, &client)?;
-        let resource = resource_for_mcp(&mcp, mcp.oauth_resource.as_deref())?;
+        let resource = resource_for_mcp(mcp, mcp.oauth_resource.as_deref())?;
         let resource = resource_url(resource.as_deref())?;
         let tokens = refresh_authorization(
             &endpoints,
@@ -1361,11 +1372,10 @@ impl Upstream {
                 resource: resource.as_ref(),
             },
         )
-        .await
-        .map_err(|error| UpstreamError::from_renewal(error, &basis))?;
+        .await?;
 
         self.save_oauth_tokens(
-            &mut mcp,
+            mcp,
             IssuedTokens {
                 access_token: tokens.access_token,
                 refresh_token: tokens.refresh_token,
@@ -1374,7 +1384,7 @@ impl Upstream {
                 scope: tokens.scope,
             },
         );
-        self.save_oauth_step(&mut mcp, &basis).await?;
+        self.save_oauth_step(mcp, basis).await?;
         Ok(())
     }
 }
