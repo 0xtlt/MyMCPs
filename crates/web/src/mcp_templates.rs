@@ -401,7 +401,7 @@ pub const MCP_TEMPLATES: &[McpTemplate] = &[
         values: http(
             "ElevenLabs",
             "Generate speech and voices, and manage voice agents in ElevenLabs.",
-            "https://api.us.elevenlabs.io/v1/mcp",
+            "https://api.elevenlabs.io/v1/mcp",
         ),
     },
     McpTemplate {
@@ -639,7 +639,7 @@ mod tests {
         // Another path of the same server is still that server.
         assert_eq!(icon_of(&http("https://MCP.Stripe.com/v2")), "credit-card");
         assert_eq!(
-            icon_of(&http("https://api.us.elevenlabs.io/v1/mcp")),
+            icon_of(&http("https://api.elevenlabs.io/v1/mcp")),
             "audio-lines"
         );
         assert_eq!(icon_of(&http("https://example.com/mcp")), "plug");
