@@ -2,6 +2,12 @@
 
 Notable project changes are recorded here in English. Sections are organized by UTC merge date, newest first.
 
+## 2026-12-01
+
+### Changed
+
+- Released version [0.6.0](https://github.com/0xtlt/MyMCPs/releases/tag/v0.6.0).
+
 ## 2026-11-28
 
 ### Added
