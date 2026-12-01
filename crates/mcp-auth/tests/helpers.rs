@@ -112,25 +112,33 @@ fn outcome(helper: &str, input: &Value) -> Value {
 }
 
 /// What the port returns where it departs from the SDK on purpose: the SDK
-/// misses a `Bearer` challenge that another scheme precedes.
+/// misses a `Bearer` challenge that another scheme precedes, and reads several
+/// as one.
 fn departure_from_the_sdk(helper: &str, input: &Value) -> Option<Value> {
     if helper != "extractWWWAuthenticateParams" {
         return None;
     }
-    let (resource_metadata_url, scope) =
+    let (resource_metadata_url, scope, error) =
         if *input == json!(r#"Negotiate, Bearer resource_metadata="https://mcp.example/prm""#) {
-            (Some("https://mcp.example/prm"), None)
+            (Some("https://mcp.example/prm"), None, None)
         } else if *input == json!(r#"DPoP algs="ES256", Bearer scope="x""#) {
-            (None, Some("x"))
+            (None, Some("x"), None)
         } else if *input == json!([r#"Basic realm="x""#, r#"Bearer scope="second field""#]) {
-            (None, Some("second field"))
+            (None, Some("second field"), None)
+        } else if *input
+            == json!([
+                r#"Bearer error="invalid_token""#,
+                r#"Bearer scope="second field""#
+            ])
+        {
+            (None, None, Some("invalid_token"))
         } else {
             return None;
         };
     Some(json!({ "returned": {
         "resourceMetadataUrl": resource_metadata_url,
         "scope": scope,
-        "error": null,
+        "error": error,
     } }))
 }
 

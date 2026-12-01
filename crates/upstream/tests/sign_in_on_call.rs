@@ -335,6 +335,36 @@ async fn neither_saves_nor_requests_named_metadata_that_carries_a_credential() {
 }
 
 #[tokio::test]
+async fn does_not_quote_rejected_metadata_that_the_body_repeats() {
+    const NAMED: &str = "https://metadata.example/?access%5Ftoken=unknown-value";
+    let core = TestCore::new().await;
+    for said in [NAMED.to_owned(), NAMED.replace('/', r"\/")] {
+        let (upstream, _) = upstream(&core, move |call| match call.url.as_str() {
+            MCP_URL if call.json()["method"] == "tools/call" => status(401)
+                .body(format!(r#"{{"resource_metadata":"{said}"}}"#))
+                .header(
+                    "WWW-Authenticate",
+                    &format!(r#"Bearer resource_metadata="{NAMED}""#),
+                )
+                .unwrap(),
+            _ => google_call(call),
+        });
+        let held = encrypt(&core, "opaque-value");
+        let mut mcp = gmail(&core, |mcp| mcp.oauth_access_token = held).await;
+        let error = call(&upstream, &mut mcp).await.unwrap_err();
+        let saved = find_mcp(&core, mcp.id).await;
+        assert_eq!(saved.oauth_resource_metadata_url, None);
+        for said in [error.to_string(), saved.last_error.unwrap()] {
+            assert!(!said.contains("unknown-value"), "{said}");
+            assert!(
+                said.contains("Response: [REDACTED] | WWW-Authenticate: [REDACTED]"),
+                "{said}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn refuses_named_metadata_in_a_restricted_network() {
     const INTERNAL: &str = "http://169.254.169.254/latest/meta-data";
     let core = TestCore::new().await;
@@ -684,6 +714,67 @@ async fn a_renewal_failed_after_a_new_sign_in_says_nothing_of_it() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_that_waited_for_a_failed_renewal_is_left_with_the_new_sign_in() {
+    const TOKEN: &str = "https://oauth2.example/token";
+    let core = TestCore::new().await;
+    let gate = Arc::new(Gate::default());
+    let upstream = upstream(&core, {
+        let gate = gate.clone();
+        move |call| {
+            gate.hold(&call.url);
+            if call.url == TOKEN {
+                return json_status(400, json!({ "error": "invalid_grant" }));
+            }
+            google_call(call)
+        }
+    })
+    .0;
+    let (access, refresh) = (encrypt(&core, "access-old"), encrypt(&core, "refresh-old"));
+    let mut started = gmail(&core, |mcp| {
+        enter_client(&core, mcp);
+        mcp.oauth_access_token = access;
+        mcp.oauth_refresh_token = refresh;
+        mcp.oauth_token_expires_at = Some(Timestamp::now() - chrono::Duration::hours(1));
+        mcp.oauth_issuer = Some(ISSUER.into());
+        mcp.status = McpStatus::Ready;
+    })
+    .await;
+    let id = started.id;
+    let mut waited = find_mcp(&core, id).await;
+    gate.arm(TOKEN);
+    let starting = tokio::spawn({
+        let upstream = upstream.clone();
+        async move {
+            call(&upstream, &mut started).await.unwrap_err();
+        }
+    });
+    gate.reached().await;
+    {
+        let mut waiting = Box::pin(call(&upstream, &mut waited));
+        // It joined the renewal, with the row of the sign-in before.
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let mut signed_in = find_mcp(&core, id).await;
+        signed_in.oauth_access_token = encrypt(&core, "good-token");
+        signed_in.oauth_refresh_token = encrypt(&core, "refresh-new");
+        signed_in.oauth_token_expires_at = Some(Timestamp::now() + chrono::Duration::hours(1));
+        signed_in.set_health(McpHealth::Ready);
+        signed_in.save(&*core.db).await.unwrap();
+        gate.release();
+        let error = waiting.await.unwrap_err();
+        assert!(error.is_refused_refresh(), "{error}");
+    }
+    starting.await.unwrap();
+
+    for mcp in [waited, find_mcp(&core, id).await] {
+        assert_eq!(mcp.health(), McpHealth::Ready);
+        assert_eq!(
+            decrypt(&core, &mcp.oauth_access_token).as_deref(),
+            Some("good-token")
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_call_refused_with_the_sign_in_before_says_nothing_of_the_new_one() {
     let core = TestCore::new().await;
@@ -697,8 +788,10 @@ async fn a_call_refused_with_the_sign_in_before_says_nothing_of_the_new_one() {
 
     call(&upstream, &mut before).await.unwrap_err();
     let saved = find_mcp(&core, before.id).await;
-    assert_eq!(saved.health(), McpHealth::Ready);
-    assert_eq!(saved.oauth_support, None);
+    for mcp in [before, saved] {
+        assert_eq!(mcp.health(), McpHealth::Ready);
+        assert_eq!(mcp.oauth_support, None);
+    }
 }
 
 #[tokio::test]

@@ -55,20 +55,30 @@ pub fn extract_www_authenticate_params(headers: &HeaderMap) -> WwwAuthenticatePa
 
 /// What the `WWW-Authenticate` fields say in their `Bearer` challenge, as
 /// the SDK reads a header that holds nothing else. Empty when there is none.
+///
+/// Of several it is one, never parts of each: the first that says where the
+/// protected resource metadata is, or else the first.
 fn bearer_challenge(headers: &HeaderMap) -> String {
-    let mut elements = Vec::new();
+    let mut challenges: Vec<String> = Vec::new();
     let mut of_bearer = false;
     for field in header_fields(headers, WWW_AUTHENTICATE) {
         for element in list_elements(&field) {
             if starts_challenge(element) {
                 of_bearer = starts_bearer_challenge(element);
-            }
-            if of_bearer {
-                elements.push(element.to_owned());
+                if of_bearer {
+                    challenges.push(element.to_owned());
+                }
+            } else if of_bearer && let Some(challenge) = challenges.last_mut() {
+                challenge.push_str(", ");
+                challenge.push_str(element);
             }
         }
     }
-    elements.join(", ")
+    let selected = challenges
+        .iter()
+        .position(|challenge| www_authenticate_field(challenge, "resource_metadata").is_some())
+        .unwrap_or(0);
+    challenges.into_iter().nth(selected).unwrap_or_default()
 }
 
 /// Whether an element of the list starts the challenge of a scheme: a token
@@ -536,6 +546,63 @@ mod tests {
             ))),
             WwwAuthenticateParams::default()
         );
+    }
+
+    #[test]
+    fn reads_one_of_several_bearer_challenges() {
+        const PRM: &str = r#"resource_metadata="https://mcp.example/prm""#;
+        const OTHER: &str = r#"resource_metadata="https://other.example/prm""#;
+        let params = |metadata: Option<&str>, scope: Option<&str>, error: Option<&str>| {
+            WwwAuthenticateParams {
+                resource_metadata_url: metadata.map(|url| Url::parse(url).unwrap()),
+                scope: scope.map(str::to_owned),
+                error: error.map(str::to_owned),
+            }
+        };
+        let named = Some("https://mcp.example/prm");
+        for (challenges, expected) in [
+            (
+                [
+                    format!(r#"Bearer error="first", scope="a", {PRM}"#),
+                    format!(r#"Bearer error="second", {OTHER}"#),
+                ],
+                params(named, Some("a"), Some("first")),
+            ),
+            (
+                [
+                    format!("Bearer {PRM}"),
+                    r#"Bearer error="second", scope="b""#.to_owned(),
+                ],
+                params(named, None, None),
+            ),
+            // The one that names the metadata, without the error of the other.
+            (
+                [
+                    r#"Bearer error="first""#.to_owned(),
+                    format!(r#"bearer scope="b", {PRM}"#),
+                ],
+                params(named, Some("b"), None),
+            ),
+            (
+                [
+                    r#"Bearer error="first""#.to_owned(),
+                    r#"Bearer scope="b""#.to_owned(),
+                ],
+                params(None, None, Some("first")),
+            ),
+        ] {
+            let mut fields = HeaderMap::new();
+            for field in &challenges {
+                fields.append(WWW_AUTHENTICATE, HeaderValue::from_str(field).unwrap());
+            }
+            for headers in [header(&challenges.join(", ")), fields] {
+                assert_eq!(
+                    extract_www_authenticate_params(&headers),
+                    expected,
+                    "{headers:?}"
+                );
+            }
+        }
     }
 
     #[test]

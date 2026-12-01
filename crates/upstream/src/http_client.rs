@@ -93,14 +93,14 @@ impl UnauthorizedResponse {
                 [],
             )))
         };
-        let body = quoted(&self.body, false);
-        // A URL that is not requested is not quoted either.
-        let www_authenticate = quoted(
-            &self.www_authenticate,
-            self.resource_metadata_url
-                .as_ref()
-                .is_some_and(|url| url_carries_credentials(encryption, url, mcp)),
-        );
+        // A URL that is not requested is not quoted either, and the body can
+        // repeat it, escaped in any way.
+        let rejected = self
+            .resource_metadata_url
+            .as_ref()
+            .is_some_and(|url| url_carries_credentials(encryption, url, mcp));
+        let body = quoted(&self.body, rejected && !self.body.is_empty());
+        let www_authenticate = quoted(&self.www_authenticate, rejected);
         let context: Vec<String> = [
             (!body.is_empty()).then(|| format!("Response: {body}")),
             (!www_authenticate.is_empty()).then(|| format!("WWW-Authenticate: {www_authenticate}")),

@@ -282,6 +282,10 @@ impl Upstream {
             let saved = mcp
                 .save_refused_call(&*self.core.db, &basis, challenged_tool.is_some())
                 .await;
+            // The refusal is of a sign-in that is no longer the saved one.
+            if matches!(saved, Ok(false)) {
+                let _ = self.reload(mcp).await;
+            }
             log_call_outcome(mcp.id, saved);
         }
     }
