@@ -277,7 +277,13 @@ fn mcp_payload() -> vine::VineObject {
             .optional(),
         // The saved OAuth client of the team an HTTP MCP signs in with: the id
         // of one, which the handler looks up. Blank is the client ID above.
-        "httpCredentialId" => vine::number().without_decimals().positive().nullable().optional(),
+        // No larger than a number JavaScript holds exactly, which fits an `i64`.
+        "httpCredentialId" => vine::number()
+            .without_decimals()
+            .positive()
+            .max(9_007_199_254_740_991_i64 as f64)
+            .nullable()
+            .optional(),
         "credentialName" => crate::validators::credential::credential_name().optional(),
         // Sign-in of a built-in MCP whose provider issues passwords for apps.
         "builtinUsername" => vine::string().trim().max_length(254).optional(),

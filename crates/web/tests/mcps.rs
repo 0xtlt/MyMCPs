@@ -1742,17 +1742,81 @@ async fn a_saved_oauth_client_is_not_kept_for_another_server() {
         .await
         .id
         .to_string();
-    save_gmail(&app, &admin, mcp.id, &[("httpCredentialId", &id)]).await;
-    save_gmail(
-        &app,
-        &admin,
-        mcp.id,
-        &[("httpUrl", "https://plain.example/mcp")],
-    )
-    .await;
-    let moved = find_mcp(&app, mcp.id).await;
-    assert_eq!(moved.provider_credential_id, None);
-    assert_eq!(moved.oauth_client_id, None);
+    // Neither left out nor sent back by the form, with or without a client ID.
+    let moves: [&[(&str, &str)]; 3] = [
+        &[],
+        &[("httpCredentialId", &id)],
+        &[
+            ("httpCredentialId", &id),
+            ("oauthClientId", ""),
+            ("oauthClientSecret", ""),
+        ],
+    ];
+    for resent in moves {
+        save_gmail(&app, &admin, mcp.id, &[("httpCredentialId", &id)]).await;
+        sign_in_gmail(&app, mcp.id).await;
+        let mut fields = vec![("httpUrl", "https://plain.example/mcp")];
+        fields.extend_from_slice(resent);
+        save_gmail(&app, &admin, mcp.id, &fields).await;
+        let moved = find_mcp(&app, mcp.id).await;
+        assert_eq!(moved.http_url.as_deref(), Some("https://plain.example/mcp"));
+        assert_eq!(moved.provider_credential_id, None, "{resent:?}");
+        assert_eq!(moved.oauth_client_id, None);
+        assert_eq!(moved.oauth_client_secret, None);
+        assert_eq!(moved.oauth_access_token, None);
+        // Back to where it was.
+        save_gmail(&app, &admin, mcp.id, &[]).await;
+    }
+}
+
+#[tokio::test]
+async fn a_saved_oauth_client_changed_while_an_mcp_is_linked_leaves_no_stale_copy() {
+    let app = app_with_an_open_listing().await;
+    let admin = create_admin(&app).await;
+    let mcp = gmail_mcp(&app, &admin).await;
+    let mut credential = save_credential(&app, &admin, mcp.team_id).await;
+    // Assigned with the client as it was, saved after it changed.
+    let mut linked = find_mcp(&app, mcp.id).await;
+    credential.copy_to(&mut linked, &app.core.encryption);
+    credential.client_secret = encrypt(&app, "new-secret").unwrap();
+    let change = credential
+        .save_to_mcps(&app.core.db, &app.core.encryption)
+        .await
+        .unwrap();
+    assert_eq!((change.signed_out, change.updated), (0, 0));
+    assert!(
+        ProviderCredential::save_mcp(&app.core.db, &app.core.encryption, &mut linked)
+            .await
+            .unwrap()
+    );
+    let saved = find_mcp(&app, mcp.id).await;
+    assert_eq!(saved.provider_credential_id, Some(credential.id));
+    assert_eq!(
+        decrypt(&app, &saved.oauth_client_secret).as_deref(),
+        Some("new-secret")
+    );
+
+    // Deleted meanwhile, it is not linked at all.
+    let mut other = gmail_mcp(&app, &admin).await;
+    let mut gone = ProviderCredential {
+        client_id: "gone-client".into(),
+        name: "Gone".into(),
+        provider: credential.provider.clone(),
+        team_id: credential.team_id,
+        client_secret: credential.client_secret.clone(),
+        created_by: admin.id,
+        ..Default::default()
+    };
+    gone.insert(&*app.core.db).await.unwrap();
+    gone.copy_to(&mut other, &app.core.encryption);
+    assert!(gone.delete_unused(&*app.core.db).await.unwrap());
+    assert!(
+        !ProviderCredential::save_mcp(&app.core.db, &app.core.encryption, &mut other)
+            .await
+            .unwrap()
+    );
+    let unlinked = find_mcp(&app, other.id).await;
+    assert_eq!(unlinked.oauth_client_id, None);
 }
 
 #[tokio::test]
@@ -1774,6 +1838,14 @@ async fn refuses_a_saved_oauth_client_of_another_team() {
         ),
         ("new".into(), "id=\"edit-mcp-http-credential-error\""),
         ("-1".into(), "id=\"edit-mcp-http-credential-error\""),
+        (
+            "9223372036854775808".into(),
+            "id=\"edit-mcp-http-credential-error\"",
+        ),
+        (
+            "99999999999999999999999".into(),
+            "id=\"edit-mcp-http-credential-error\"",
+        ),
     ] {
         let response = save_gmail(&app, &admin, mcp.id, &[("httpCredentialId", &id)]).await;
         assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -1840,10 +1912,11 @@ async fn a_change_of_a_saved_oauth_client_reaches_its_http_mcps() {
 
     // Never signed in: it goes on answering without an account.
     credential.client_id = "renamed-client".into();
-    credential
+    let change = credential
         .save_to_mcps(&app.core.db, &app.core.encryption)
         .await
         .unwrap();
+    assert_eq!((change.signed_out, change.updated), (0, 0));
     let renamed = find_mcp(&app, mcp.id).await;
     assert_eq!(renamed.oauth_client_id.as_deref(), Some("renamed-client"));
     assert_eq!(renamed.status, McpStatus::Ready);

@@ -99,6 +99,23 @@ pub enum AssignError {
     Database(#[from] sqlx::Error),
 }
 
+fn http_credential_refusal() -> ValidationError {
+    ValidationError::single(
+        "httpCredentialId",
+        "credential",
+        "Choose an OAuth client saved for this team, or enter one",
+    )
+}
+
+/// Save an assigned MCP, with its saved OAuth client as it is now.
+pub(crate) async fn save_assigned(core: &Core, mcp: &mut Mcp) -> Result<(), AssignError> {
+    if ProviderCredential::save_mcp(&core.db, &core.encryption, mcp).await? {
+        Ok(())
+    } else {
+        Err(http_credential_refusal().into())
+    }
+}
+
 fn npm_env_refusal(field: String, message: impl Into<String>) -> ValidationError {
     ValidationError::single(field, "npmEnvironment", message)
 }
@@ -352,12 +369,19 @@ fn assign_http_oauth_client(
         return;
     }
     let typed_secret = filled(&payload.oauth_client_secret);
+    // The form sends back the client it was linked to. Like one entered by
+    // hand, it was chosen for the server it had then.
+    let carried = moved
+        && credential
+            .is_some_and(|credential| Some(credential.id) == before.provider_credential_id);
+    let credential = credential.filter(|_| !carried);
     // A form without these fields keeps the saved client of the team.
     let unlinks = before.provider_credential_id.is_some()
         && (moved || payload.http_credential_id.is_some() || payload.oauth_client_id.is_some());
     let entered = payload
         .oauth_client_id
         .as_ref()
+        .filter(|_| !carried)
         .or(unlinks.then_some(&None));
     if let Some(credential) = credential {
         let secret = credential.secret(&core.encryption);
@@ -875,12 +899,7 @@ pub async fn assign_mcp_from_payload(
             match ProviderCredential::find_in_team(&*core.db, mcp.team_id, id).await? {
                 Some(credential) => Some(credential),
                 None => {
-                    return Err(ValidationError::single(
-                        "httpCredentialId",
-                        "credential",
-                        "Choose an OAuth client saved for this team, or enter one",
-                    )
-                    .into());
+                    return Err(http_credential_refusal().into());
                 }
             }
         }
@@ -1396,7 +1415,11 @@ pub async fn store(
         team_id: team.id(),
         ..Default::default()
     };
-    match assign_mcp_from_payload(&state.upstream, &mut mcp, &payload, None).await {
+    let mut assigned = assign_mcp_from_payload(&state.upstream, &mut mcp, &payload, None).await;
+    if assigned.is_ok() {
+        assigned = save_assigned(&state.core, &mut mcp).await;
+    }
+    match assigned {
         Ok(()) => {}
         Err(AssignError::Refused(error)) => {
             return Ok(refused_create(
@@ -1410,7 +1433,6 @@ pub async fn store(
         }
         Err(AssignError::Database(error)) => return Err(error.into()),
     }
-    mcp.insert(&*state.core.db).await?;
 
     state
         .upstream
@@ -1493,7 +1515,12 @@ pub async fn update(
         .clone()
         .filter(|package| saved.transport == McpTransport::Npm && !package.is_empty());
     let mut mcp = saved.clone();
-    match assign_mcp_from_payload(&state.upstream, &mut mcp, &payload, Some(saved.id)).await {
+    let mut assigned =
+        assign_mcp_from_payload(&state.upstream, &mut mcp, &payload, Some(saved.id)).await;
+    if assigned.is_ok() {
+        assigned = save_assigned(&state.core, &mut mcp).await;
+    }
+    match assigned {
         Ok(()) => {}
         Err(AssignError::Refused(error)) => {
             let form = McpForm::refused(FormValues::from_input(&input), &error)
@@ -1510,7 +1537,6 @@ pub async fn update(
         || (mcp.entered_oauth_client().is_some()
             && (mcp.oauth_client_secret != saved.oauth_client_secret
                 || mcp.provider_credential_id != saved.provider_credential_id));
-    mcp.save(&*state.core.db).await?;
     // Another package must not start in what the previous one left behind.
     if previous_npm_package.is_some() && previous_npm_package != mcp.npm_package {
         discard_sandbox(&state.upstream, mcp.id).await;
