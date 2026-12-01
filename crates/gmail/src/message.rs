@@ -11,7 +11,7 @@ use mymcps_builtin::BuiltinToolContext;
 use mymcps_builtin::arguments::to_iso;
 use mymcps_icloud_mail::HtmlConversion;
 use mymcps_icloud_mail::html::HtmlConverter;
-use mymcps_icloud_mail::message::tidy_text;
+use mymcps_icloud_mail::message::{decode_part_text, tidy_text};
 use mymcps_vine::js;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -32,8 +32,28 @@ const NOT_CONVERTED: &str =
 const NOT_INLINE: &str =
     "Gmail does not return the text of this message with it, so its text is missing.";
 
+const HEADERS_ONLY: &str = "Only the headers of this message were read: its thread is too large. Use get_message for its text and attachments.";
+const TOO_LARGE: &str =
+    "This message is larger than MyMCPs reads at once, so its text and attachments are missing.";
+
 /// What a summary of a message needs, as Gmail names the headers.
 pub const SUMMARY_HEADERS: [&str; 4] = ["From", "To", "Cc", "Subject"];
+
+/// The headers a reply needs besides, and the fields they are returned in.
+const REPLY_HEADERS: [(&str, &str); 4] = [
+    ("Bcc", "bcc"),
+    ("Reply-To", "reply_to"),
+    ("Message-ID", "rfc822_message_id"),
+    ("In-Reply-To", "in_reply_to"),
+];
+
+/// Every header the tools read.
+pub fn all_headers() -> impl Iterator<Item = &'static str> {
+    SUMMARY_HEADERS
+        .into_iter()
+        .chain(REPLY_HEADERS.map(|(header, _)| header))
+        .chain(["References"])
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,14 +116,53 @@ impl Part {
             })
     }
 
+    /// Text of the message itself, as far as the tools read it.
+    fn is_body(&self) -> bool {
+        !self.is_attachment()
+            && ["text/plain", "text/html"]
+                .iter()
+                .any(|kind| self.mime_type.eq_ignore_ascii_case(kind))
+    }
+
+    /// What the part holds, when it came with the message, can be decoded,
+    /// and is not blank.
+    fn content(&self) -> Option<String> {
+        let bytes = decode(self.body.data.as_deref()?)?;
+        let text = decode_part_text(&bytes, self.header("Content-Type").unwrap_or_default());
+        (!js::trim(&text).is_empty()).then_some(text)
+    }
+
+    /// The first body of this kind that has content, with that content.
+    fn find_body(&self, kind: &str) -> Option<(&Part, String)> {
+        if self.is_multipart() {
+            return self.parts.iter().find_map(|part| part.find_body(kind));
+        }
+        if !self.is_body() || !self.mime_type.eq_ignore_ascii_case(kind) {
+            return None;
+        }
+        Some((self, self.content()?))
+    }
+
+    /// The body to read. Of alternatives, the plain text unless it is missing:
+    /// some senders leave it empty, and Gmail stores a large one separately.
+    fn body(&self) -> Option<(&Part, String)> {
+        if self.is_multipart() && !self.mime_type.eq_ignore_ascii_case("multipart/alternative") {
+            return self.parts.iter().find_map(Part::body);
+        }
+        self.find_body("text/plain")
+            .or_else(|| self.find_body("text/html"))
+    }
+
+    fn is_multipart(&self) -> bool {
+        self.mime_type
+            .to_ascii_lowercase()
+            .starts_with("multipart/")
+    }
+
     /// Every part that carries content of its own. An attached message counts
     /// as one part: its inner parts are not this message's body.
     fn leaves(&self) -> Vec<&Part> {
-        if self
-            .mime_type
-            .to_ascii_lowercase()
-            .starts_with("multipart/")
-        {
+        if self.is_multipart() {
             return self.parts.iter().flat_map(Part::leaves).collect();
         }
         vec![self]
@@ -192,12 +251,7 @@ pub fn message_summary(message: &Message) -> Map<String, Value> {
 /// The headers a reply needs, which a list of messages leaves out.
 fn insert_threading(message: &Message, into: &mut Map<String, Value>) {
     let payload = &message.payload;
-    for (header, field) in [
-        ("Bcc", "bcc"),
-        ("Reply-To", "reply_to"),
-        ("Message-ID", "rfc822_message_id"),
-        ("In-Reply-To", "in_reply_to"),
-    ] {
+    for (header, field) in REPLY_HEADERS {
         if let Some(value) = payload.header(header) {
             insert_cut(into, field, js::trim(value), MAX_HEADER_CHARS);
         }
@@ -234,67 +288,82 @@ fn insert_attachments(leaves: &[&Part], into: &mut Map<String, Value>) {
     }
 }
 
-/// The text of the part, and whether the converter already cut it. `Err` says
+/// The text of a message, and whether the converter already cut it. `Err` says
 /// why there is none.
-async fn part_text(
+async fn body_text(
     context: &BuiltinToolContext,
-    part: &Part,
+    message: &Message,
+    leaves: &[&Part],
     max_chars: usize,
 ) -> Result<(String, bool), &'static str> {
     // One at a time, whatever the MCP: a conversion takes a thread.
     static CONVERTER: LazyLock<HtmlConverter> = LazyLock::new(HtmlConverter::default);
 
-    let Some(data) = &part.body.data else {
-        return if part.body.attachment_id.is_some() {
+    let Some((part, mut text)) = message.payload.body() else {
+        // Blank text is no text. Text that is stored separately, or that
+        // cannot be decoded, is missing.
+        let is_missing = leaves.iter().any(|part| {
+            part.is_body()
+                && match part.body.data.as_deref().unwrap_or_default() {
+                    "" => part.body.attachment_id.is_some(),
+                    data => decode(data).is_none(),
+                }
+        });
+        return if is_missing {
             Err(NOT_INLINE)
         } else {
             Ok((String::new(), false))
         };
     };
-    let bytes = decode(data).ok_or(NOT_INLINE)?;
     if !part.mime_type.eq_ignore_ascii_case("text/html") {
-        return Ok((String::from_utf8_lossy(&bytes).into_owned(), false));
+        return Ok((text, false));
     }
 
-    let is_cut = bytes.len() > MAX_HTML_BYTES;
-    let html = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_HTML_BYTES)]).into_owned();
+    let is_cut = text.len() > MAX_HTML_BYTES;
+    text.truncate(text.floor_char_boundary(MAX_HTML_BYTES));
     let conversion = context
         .env
         .extension::<HtmlConversion>()
         .map_or_else(HtmlConversion::default, |conversion| *conversion);
     // Converted text is tidied below: keep more of it than is returned.
     let converted = CONVERTER
-        .html_to_text(html, max_chars * 4, conversion)
+        .html_to_text(text, max_chars * 4, conversion)
         .await
         .ok_or(NOT_CONVERTED)?;
     Ok((converted.text, is_cut || converted.is_truncated))
 }
 
+/// A summary with the headers a reply needs.
+fn message_headers(message: &Message) -> Map<String, Value> {
+    let mut headers = message_summary(message);
+    // The text says the same, and more.
+    headers.remove("snippet");
+    insert_threading(message, &mut headers);
+    headers
+}
+
 /// A whole message: its summary, the headers a reply needs, at most
-/// `max_chars` of its text, and its attachments.
+/// `max_chars` of its text, and its attachments. Nothing is decoded for no
+/// characters at all.
 pub async fn message_details(
     context: &BuiltinToolContext,
     message: &Message,
     max_chars: usize,
 ) -> Map<String, Value> {
-    let mut details = message_summary(message);
-    // The text says the same, and more.
-    details.remove("snippet");
-    insert_threading(message, &mut details);
-
+    let mut details = message_headers(message);
     let leaves = message.payload.leaves();
-    let text_part = |kind: &str| {
-        leaves.iter().copied().find(|part| {
-            // Some senders leave the plain text of an HTML message empty.
-            part.body.size > 0 && !part.is_attachment() && part.mime_type.eq_ignore_ascii_case(kind)
-        })
-    };
-    let body = text_part("text/plain").or_else(|| text_part("text/html"));
-    let text = match body {
-        Some(part) => part_text(context, part, max_chars).await,
-        None => Ok((String::new(), false)),
-    };
-    match text {
+    if max_chars == 0 {
+        details.insert("text".into(), json!(""));
+        if leaves
+            .iter()
+            .any(|part| part.is_body() && part.body.size > 0)
+        {
+            details.insert("text_truncated".into(), json!(true));
+        }
+        insert_attachments(&leaves, &mut details);
+        return details;
+    }
+    match body_text(context, message, &leaves, max_chars).await {
         Ok((text, was_cut)) => {
             let text = tidy_text(&text);
             let (kept, is_cut) = cut(&text, max_chars);
@@ -309,5 +378,20 @@ pub async fn message_details(
         }
     }
     insert_attachments(&leaves, &mut details);
+    details
+}
+
+/// A message of which only the headers are known, because it is too large
+/// itself or because its thread is.
+pub fn message_without_content(message: &Message, is_too_large: bool) -> Map<String, Value> {
+    let mut details = message_headers(message);
+    details.insert("text".into(), json!(""));
+    details.insert("text_truncated".into(), json!(true));
+    let warning = if is_too_large {
+        TOO_LARGE
+    } else {
+        HEADERS_ONLY
+    };
+    details.insert("warning".into(), json!(warning));
     details
 }

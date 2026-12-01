@@ -2,7 +2,7 @@
 
 mod support;
 
-use mymcps_gmail::testing::{FakeGmail, gmail_context, google_failure, google_json};
+use mymcps_gmail::testing::{ACCESS_TOKEN, FakeGmail, gmail_context, google_failure, google_json};
 use mymcps_net::CannedResponse;
 use serde_json::json;
 use support::{Gmail, provider};
@@ -16,7 +16,7 @@ async fn refusal_for(
 
 #[tokio::test]
 async fn explains_what_to_do_about_a_refusal() {
-    let cases: [(u16, &str, &str, &str, &str); 8] = [
+    let cases: [(u16, &str, &str, &str, &str); 10] = [
         (
             403,
             "PERMISSION_DENIED",
@@ -71,7 +71,21 @@ async fn explains_what_to_do_about_a_refusal() {
             "INVALID_ARGUMENT",
             "invalidArgument",
             "Invalid label: Nope",
-            "",
+            "Google does not accept an argument",
+        ),
+        (
+            409,
+            "ABORTED",
+            "aborted",
+            "Label name exists or conflicts",
+            "a label needs a name that neither another label nor Gmail uses",
+        ),
+        (
+            503,
+            "UNAVAILABLE",
+            "backendError",
+            "Backend Error",
+            "check first whether it was applied",
         ),
     ];
     for (status, code, reason, message, hint) in cases {
@@ -80,9 +94,10 @@ async fn explains_what_to_do_about_a_refusal() {
         assert!(!error.is_authorization_error(), "{reason}: {error}");
         let said = error.to_string();
         assert!(
-            said.starts_with(&format!("Gmail refused the request: {message}")),
+            said.starts_with(&format!("Gmail refused the request: HTTP {status} ({code}")),
             "{said}"
         );
+        assert!(!said.contains(message), "{said}");
         assert!(said.contains(hint), "{reason}: {said}");
     }
 }
@@ -132,16 +147,55 @@ async fn verifying_fails_when_the_api_is_not_enabled() {
 }
 
 #[tokio::test]
-async fn a_refusal_without_json_names_its_status_and_a_long_one_is_cut() {
-    let error =
-        refusal_for(|| CannedResponse::new(http::StatusCode::BAD_GATEWAY).body("<html>")).await;
-    assert_eq!(error.to_string(), "Gmail refused the request: HTTP 502");
-    let error =
-        refusal_for(|| google_failure(400, "INVALID_ARGUMENT", "x", &"é".repeat(2000))).await;
+async fn a_refusal_never_repeats_what_google_wrote() {
+    let echo = format!("Bearer {ACCESS_TOKEN} to: bob@example.com");
+    for answer in [
+        google_failure(400, "INVALID_ARGUMENT", "invalidArgument", &echo),
+        google_failure(400, &echo, &echo, &echo),
+        google_failure(400, ACCESS_TOKEN, ACCESS_TOKEN, ACCESS_TOKEN),
+        CannedResponse::new(http::StatusCode::BAD_REQUEST).body(echo.clone()),
+        google_json(&json!({ "error": echo }), 400),
+        google_json(&json!({ "error": { "status": { "x": echo } } }), 400),
+    ] {
+        let body = answer.clone();
+        let said = refusal_for(move || body.clone()).await.to_string();
+        assert!(
+            said.starts_with("Gmail refused the request: HTTP 400"),
+            "{said}"
+        );
+        for private in [ACCESS_TOKEN, "Bearer", "bob@example.com"] {
+            assert!(!said.contains(private), "{said}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_names_its_status_and_the_known_reasons_once() {
+    let error = refusal_for(|| google_failure(403, "PERMISSION_DENIED", "forbidden", "No.")).await;
     assert_eq!(
         error.to_string(),
-        format!("Gmail refused the request: {}", "é".repeat(500))
+        "Gmail refused the request: HTTP 403 (PERMISSION_DENIED, forbidden)"
     );
+    let error =
+        refusal_for(|| CannedResponse::new(http::StatusCode::IM_A_TEAPOT).body("<html>")).await;
+    assert_eq!(error.to_string(), "Gmail refused the request: HTTP 418");
+}
+
+#[tokio::test]
+async fn verifying_needs_a_profile_that_names_an_account() {
+    for answer in [
+        CannedResponse::new(http::StatusCode::OK),
+        google_json(&json!({}), 200),
+        google_json(&json!({ "emailAddress": " " }), 200),
+        google_json(&json!({ "emailAddress": null }), 200),
+    ] {
+        let gmail = Gmail::new(FakeGmail::responding(move |_| Some(answer.clone()))).await;
+        let error = provider(&gmail.definition)
+            .verify(gmail_context(gmail.env.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Gmail did not return the profile");
+    }
 }
 
 #[tokio::test]
@@ -181,9 +235,7 @@ async fn refuses_an_answer_larger_than_it_reads() {
         ))
     }))
     .await;
-    let said = gmail
-        .refusal("get_thread", json!({ "thread_id": "18thread" }))
-        .await;
+    let said = gmail.refusal("list_threads", json!({})).await;
     assert!(
         said.starts_with("Gmail answered with more text than MyMCPs reads at once."),
         "{said}"

@@ -107,6 +107,31 @@ fn needs_one_permission_for_each_kind_of_tool() {
     }
 }
 
+#[test]
+fn sends_a_draft_with_both_the_permission_to_send_and_one_to_write_drafts() {
+    let tool = DEFINITION.tool("send_draft").unwrap();
+    for (granted, missing) in [
+        (vec![SEND_SCOPE, COMPOSE_SCOPE], None),
+        (vec![SEND_SCOPE, MODIFY_SCOPE], None),
+        (
+            vec![SEND_SCOPE, READ_SCOPE],
+            Some(&[COMPOSE_SCOPE, MODIFY_SCOPE][..]),
+        ),
+        (vec![COMPOSE_SCOPE, MODIFY_SCOPE], Some(&[SEND_SCOPE][..])),
+        (vec![], Some(&[SEND_SCOPE][..])),
+    ] {
+        let granted: Vec<String> = granted.into_iter().map(str::to_owned).collect();
+        assert_eq!(tool.missing_scopes(Some(&granted)), missing, "{granted:?}");
+    }
+    assert_eq!(tool.missing_scopes(None), None);
+    for tool in DEFINITION.tools() {
+        assert_eq!(
+            tool.also_requires_any_scope.is_empty(),
+            tool.name != "send_draft"
+        );
+    }
+}
+
 fn names(list: Option<&Value>) -> BTreeSet<String> {
     match list {
         Some(Value::Array(names)) => names

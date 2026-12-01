@@ -4,7 +4,6 @@ mod support;
 
 use http::Method;
 use mymcps_gmail::testing::{FakeGmail, GmailTestRequest};
-use mymcps_gmail::{COMPOSE_SCOPE, MODIFY_SCOPE, SEND_SCOPE};
 use serde_json::{Value, json};
 use support::Gmail;
 
@@ -30,7 +29,8 @@ async fn lists_and_reads_drafts() {
     let requests = gmail.fake.requests();
     assert_eq!(requests[0].query("q"), ["to:ada"]);
     assert_eq!(requests[1].path(), "drafts/r-12");
-    assert_eq!(requests[1].query("format"), ["metadata"]);
+    // Gmail documents no other parameter here.
+    assert_eq!(requests[1].url.query(), Some("format=metadata"));
 
     let draft = gmail
         .call("get_draft", json!({ "draft_id": "r-12" }))
@@ -197,6 +197,10 @@ async fn moves_a_message_to_the_trash_and_back() {
             (request.method.clone(), request.path()),
             (Method::POST, path)
         );
+        assert_eq!(request.url.query(), None);
+        assert_eq!(request.json, None);
+        assert_eq!(request.header("content-type"), None);
+        assert_eq!(request.header("content-length").as_deref(), Some("0"));
     }
 }
 
@@ -232,7 +236,7 @@ async fn sends_a_message_and_a_draft() {
 }
 
 #[tokio::test]
-async fn sends_to_no_one_neither_a_message_nor_a_draft_it_may_not_write() {
+async fn sends_nothing_without_a_recipient() {
     let gmail = Gmail::new(FakeGmail::new()).await;
     assert_eq!(
         gmail
@@ -243,22 +247,7 @@ async fn sends_to_no_one_neither_a_message_nor_a_draft_it_may_not_write() {
             .await,
         "Add at least one recipient in to, cc, or bcc"
     );
-    let error = gmail
-        .call_with(&[SEND_SCOPE], "send_draft", json!({ "draft_id": "r-12" }))
-        .await
-        .unwrap_err();
-    assert!(error.is_tool_error());
-    assert!(error.to_string().contains(COMPOSE_SCOPE), "{error}");
     assert!(gmail.fake.requests().is_empty());
-
-    gmail
-        .call_with(
-            &[SEND_SCOPE, MODIFY_SCOPE],
-            "send_draft",
-            json!({ "draft_id": "r-12" }),
-        )
-        .await
-        .unwrap();
 }
 
 #[tokio::test]

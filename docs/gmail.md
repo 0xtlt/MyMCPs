@@ -61,7 +61,7 @@ Keep `gmail.readonly` checked: MyMCPs needs it, `gmail.compose`, or `gmail.modif
 
 After turning write access on, select **Re-authorize** in the MCP's dialog and allow the new permissions; until then, these tools are refused. Turning it off takes effect at once, except for reading drafts, which changes nothing.
 
-Mail is written by strangers, and may hold instructions meant for an agent that reads it. To read every send before it happens, set `send_message` and `send_draft` to **Asks** under [Tool approvals](tool-approvals.md), or leave `gmail.send` unchecked and send the drafts yourself.
+Mail is written by strangers, and may hold instructions meant for an agent that reads it. To review mail before it is sent, set `send_message` to **Asks** under [Tool approvals](tool-approvals.md): the approver sees the exact recipients, subject, and body of the call. A `send_draft` call only passes a `draft_id`, so **Asks** on it lets the approver allow or refuse the send, but does not show them what the draft says or who receives it, and the draft can still be edited until it is sent. When every message must be reviewed, set `send_draft` to **Asks** and deny what you have not read in Gmail, or leave `gmail.send` unchecked and send the drafts yourself.
 
 ## Tools
 
@@ -97,7 +97,7 @@ A message has a plain `text` and, optionally, an `html` version of it. To answer
 
 - **Attachments** are listed, and neither downloaded nor sent. `update_draft` removes those of the draft it replaces.
 - **Addresses** are written without display names, 50 at most in each of `to`, `cc`, and `bcc`, and mail is sent from the address of the account.
-- **Size.** A page holds 50 results at most. A message returns 20,000 characters of text by default and 100,000 at most, and a thread 50 messages and 100,000 characters together. What is cut is flagged.
+- **Size.** A page holds 50 results at most. A message returns 20,000 characters of text by default and 100,000 at most, and a thread 50 messages and 100,000 characters together. What is cut is flagged. Of a thread too large to read at once, the messages are read one by one, the newest first, until that limit; `warning` says which ones come with their headers only.
 - **HTML mail** without a text version is converted to text.
 - **Deleting.** No tool deletes a message permanently: the Trash keeps it for 30 days.
 - **Quotas.** Google limits [how often the API is called](https://developers.google.com/workspace/gmail/api/reference/quota) and how many messages an account sends a day.

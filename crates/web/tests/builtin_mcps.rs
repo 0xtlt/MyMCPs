@@ -1887,3 +1887,54 @@ async fn gmail_asks_google_for_the_permissions_allowed_and_checks_them_with_the_
     assert_eq!(tools.len(), 17);
     assert!(tools.iter().all(|tool| !tool.starts_with("send_")));
 }
+
+#[tokio::test]
+async fn gmail_lists_and_runs_send_draft_with_the_same_permissions() {
+    let (app, calls) = app_answering(|call| match call.path().as_str() {
+        "/gmail/v1/users/me/drafts/send" => {
+            json_status(200, json!({ "id": "18sent", "threadId": "18thread" }))
+        }
+        _ => not_found(),
+    })
+    .await;
+    let admin = create_admin(&app).await;
+    let scope = |name: &str| format!("https://www.googleapis.com/auth/gmail.{name}");
+    for (granted, allowed) in [
+        (vec!["send"], false),
+        (vec!["readonly", "send"], false),
+        (vec!["compose", "modify"], false),
+        (vec!["send", "compose"], true),
+        (vec!["send", "modify"], true),
+    ] {
+        let scopes: Vec<String> = granted.iter().map(|name| scope(name)).collect();
+        let token = encrypt(&app, "google-access-token");
+        let mut mcp = create_mcp(&app, admin.id, |mcp| {
+            mcp.name = "Gmail".into();
+            mcp.slug = format!("gmail-{}", granted.join("-"));
+            mcp.transport = McpTransport::Builtin;
+            mcp.builtin_key = Some("gmail".into());
+            mcp.builtin_write_enabled = true;
+            mcp.status = McpStatus::Ready;
+            mcp.oauth_access_token = token;
+            mcp.oauth_scopes = Some(scopes.join(" "));
+        })
+        .await;
+        let upstream = &app.state.upstream;
+        let is_listed = upstream
+            .list_builtin_tools(&mcp)
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == "send_draft");
+        assert_eq!(is_listed, allowed, "{granted:?}");
+
+        let before = calls.with_path("/gmail/v1/users/me/drafts/send").len();
+        let arguments = json!({ "draft_id": "r-12" }).as_object().cloned();
+        let result = upstream
+            .call_builtin_tool(&mut mcp, "send_draft", arguments)
+            .await
+            .unwrap();
+        assert_eq!(result.get("isError").is_none(), allowed, "{result}");
+        let sent = calls.with_path("/gmail/v1/users/me/drafts/send").len() - before;
+        assert_eq!(sent, usize::from(allowed), "{granted:?}");
+    }
+}

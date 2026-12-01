@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::Url;
 
-use crate::validators::FAILURE_VALIDATOR;
+use crate::validators::{FAILURE_VALIDATOR, is_id};
 
 /// Every path is one of the connected account's.
 const ACCOUNT_URL: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -19,8 +19,75 @@ const ACCOUNT_URL: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// A thread comes with the text of all its messages, and none of their attachments.
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-/// Most of Google's own explanation that is passed on, in characters.
-const MAX_MESSAGE_CHARS: usize = 500;
+
+/// The statuses and reasons of Google that are passed on. Anything else in a
+/// refusal is left out: Google can repeat in it what the request held, its
+/// credentials included.
+const KNOWN_REASONS: [&str; 48] = [
+    // google.rpc.Code
+    "ABORTED",
+    "ALREADY_EXISTS",
+    "CANCELLED",
+    "DATA_LOSS",
+    "DEADLINE_EXCEEDED",
+    "FAILED_PRECONDITION",
+    "INTERNAL",
+    "INVALID_ARGUMENT",
+    "NOT_FOUND",
+    "OUT_OF_RANGE",
+    "PERMISSION_DENIED",
+    "RESOURCE_EXHAUSTED",
+    "UNAUTHENTICATED",
+    "UNAVAILABLE",
+    "UNIMPLEMENTED",
+    "UNKNOWN",
+    // google.api.ErrorReason
+    "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+    "BILLING_DISABLED",
+    "CONSUMER_INVALID",
+    "CONSUMER_SUSPENDED",
+    "RATE_LIMIT_EXCEEDED",
+    "SERVICE_DISABLED",
+    // The reasons of the Gmail API
+    "accessNotConfigured",
+    "authError",
+    "backendError",
+    "badRequest",
+    "conflict",
+    "dailyLimitExceeded",
+    "delegationDenied",
+    "domainPolicy",
+    "duplicate",
+    "failedPrecondition",
+    "forbidden",
+    "insufficientPermissions",
+    "internalError",
+    "invalid",
+    "invalidArgument",
+    "invalidParameter",
+    "limitExceeded",
+    "notFound",
+    "parseError",
+    "quotaExceeded",
+    "rateLimitExceeded",
+    "required",
+    "uploadTooLarge",
+    "userRateLimitExceeded",
+    "unknownError",
+    "unsupportedMediaType",
+];
+
+/// `/<collection>/<id>`. Every ID in a path goes through here, those Google
+/// returned like those agents pass: one that could change where the request
+/// goes is refused.
+pub fn resource_path(collection: &str, id: &str) -> BuiltinResult<String> {
+    if !is_id(id) {
+        return Err(BuiltinError::tool(
+            "Gmail returned an ID that MyMCPs does not accept in a request",
+        ));
+    }
+    Ok(format!("/{collection}/{id}"))
+}
 
 /// `path`, with these parameters as its query.
 pub fn with_query(path: &str, parameters: &[(&str, &str)]) -> String {
@@ -36,7 +103,6 @@ pub fn with_query(path: &str, parameters: &[(&str, &str)]) -> String {
 /// The `error` of a refusal, as `FAILURE_VALIDATOR` leaves it.
 #[derive(Debug, Default, Deserialize)]
 struct Failure {
-    message: Option<String>,
     status: Option<String>,
     #[serde(default)]
     errors: Vec<Reason>,
@@ -55,21 +121,35 @@ struct Reason {
 }
 
 impl Failure {
-    fn has(&self, wanted: &[&str]) -> bool {
+    /// The status, then the reasons.
+    fn reasons(&self) -> impl Iterator<Item = &str> {
         let status = self.status.as_deref();
         let reasons = self
             .errors
             .iter()
             .chain(&self.details)
             .filter_map(|reason| reason.reason.as_deref());
-        status
-            .into_iter()
-            .chain(reasons)
-            .any(|reason| wanted.contains(&reason))
+        status.into_iter().chain(reasons)
+    }
+
+    fn has(&self, wanted: &[&str]) -> bool {
+        self.reasons().any(|reason| wanted.contains(&reason))
+    }
+
+    /// Those of [`KNOWN_REASONS`] it gives, each once.
+    fn known_reasons(&self) -> Vec<&'static str> {
+        let mut known = Vec::new();
+        for reason in self.reasons() {
+            let listed = KNOWN_REASONS.iter().find(|known| **known == reason);
+            if let Some(reason) = listed.filter(|reason| !known.contains(*reason)) {
+                known.push(*reason);
+            }
+        }
+        known
     }
 }
 
-/// What to do about a refusal, when Google's own words do not say.
+/// What to do about a refusal.
 fn hint(failure: &Failure, status: u16) -> Option<&'static str> {
     if failure.has(&["SERVICE_DISABLED", "accessNotConfigured"]) {
         return Some(
@@ -83,6 +163,7 @@ fn hint(failure: &Failure, status: u16) -> Option<&'static str> {
     }
     if failure.has(&[
         "RESOURCE_EXHAUSTED",
+        "RATE_LIMIT_EXCEEDED",
         "rateLimitExceeded",
         "quotaExceeded",
         "userRateLimitExceeded",
@@ -106,6 +187,21 @@ fn hint(failure: &Failure, status: u16) -> Option<&'static str> {
             "Use an ID the list tools return now: one changes or disappears when a draft is sent, or a message or a label deleted.",
         );
     }
+    if status == 409 || failure.has(&["ABORTED", "ALREADY_EXISTS"]) {
+        return Some(
+            "It conflicts with what the account holds now: a label needs a name that neither another label nor Gmail uses.",
+        );
+    }
+    if status == 400 || failure.has(&["INVALID_ARGUMENT", "invalidArgument"]) {
+        return Some(
+            "Google does not accept an argument: check the IDs, the labels with list_labels, the query, the page_token, and the addresses.",
+        );
+    }
+    if status >= 500 {
+        return Some(
+            "Gmail failed for now. Try again in a moment; for a change or a send, check first whether it was applied.",
+        );
+    }
     None
 }
 
@@ -124,16 +220,15 @@ async fn gmail_failure(response: &mut FetchResponse) -> BuiltinError {
         );
     }
 
-    let message = failure
-        .message
-        .as_deref()
-        .filter(|message| !message.is_empty())
-        .map(|message| message.chars().take(MAX_MESSAGE_CHARS).collect::<String>())
-        .unwrap_or_else(|| format!("HTTP {status}"));
-    let hint = hint(&failure, status)
-        .map(|hint| format!(" {hint}"))
-        .unwrap_or_default();
-    BuiltinError::tool(format!("Gmail refused the request: {message}{hint}"))
+    let mut said = format!("Gmail refused the request: HTTP {status}");
+    let reasons = failure.known_reasons();
+    if !reasons.is_empty() {
+        said.push_str(&format!(" ({})", reasons.join(", ")));
+    }
+    if let Some(hint) = hint(&failure, status) {
+        said.push_str(&format!(". {hint}"));
+    }
+    BuiltinError::tool(said)
 }
 
 /// How to call the Gmail API.
@@ -159,6 +254,14 @@ impl GmailRequest {
         }
     }
 
+    /// A `POST` without a body.
+    pub fn action() -> Self {
+        Self {
+            method: Method::POST,
+            body: None,
+        }
+    }
+
     pub fn put(body: Value) -> Self {
         Self {
             method: Method::PUT,
@@ -174,39 +277,70 @@ impl GmailRequest {
     }
 }
 
-fn fetch_failure(error: FetchError, changes: bool) -> BuiltinError {
-    match error {
+/// Why there is no answer.
+enum Failed {
+    /// It is larger than [`MAX_RESPONSE_BYTES`].
+    TooLarge,
+    Other(BuiltinError),
+}
+
+impl From<BuiltinError> for Failed {
+    fn from(error: BuiltinError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<Failed> for BuiltinError {
+    fn from(failed: Failed) -> Self {
+        match failed {
+            Failed::TooLarge => BuiltinError::tool(
+                "Gmail answered with more text than MyMCPs reads at once. Ask for fewer results.",
+            ),
+            Failed::Other(error) => error,
+        }
+    }
+}
+
+fn fetch_failure(error: FetchError, changes: bool) -> Failed {
+    let error = match error {
         FetchError::Timeout if changes => BuiltinError::tool(
             "Gmail did not respond in time. The change may still have been applied, and a message sent: check before retrying.",
         ),
         FetchError::Timeout => BuiltinError::tool(
             "Gmail did not respond in time. Try again, or ask for fewer results.",
         ),
-        FetchError::ResponseTooLarge { .. } => BuiltinError::tool(
-            "Gmail answered with more text than MyMCPs reads at once. Read the messages of a long thread one by one with get_message.",
-        ),
+        FetchError::ResponseTooLarge { .. } => return Failed::TooLarge,
         error => error.into(),
-    }
+    };
+    Failed::Other(error)
 }
 
-/// Call the Gmail API as the connected Google sign-in. `path` starts with a
-/// slash, below the account, and may hold a query. An empty answer is `null`.
-pub async fn gmail_request(
+async fn fetch(
     context: &BuiltinToolContext,
     path: &str,
     request: GmailRequest,
-) -> BuiltinResult<Value> {
+) -> Result<Value, Failed> {
     let GmailRequest { method, body } = request;
     let changes = method != Method::GET;
+    let is_post = method == Method::POST;
     let url = Url::parse(&format!("{ACCOUNT_URL}{path}")).map_err(BuiltinError::internal)?;
 
     let mut fetch = FetchRequest::new(method, url)
-        .header("Accept", "application/json")?
-        .header("Authorization", &format!("Bearer {}", context.access_token))?;
+        .header("Accept", "application/json")
+        .and_then(|fetch| {
+            fetch.header("Authorization", &format!("Bearer {}", context.access_token))
+        })
+        .map_err(BuiltinError::from)?;
     if let Some(body) = &body {
         fetch = fetch
-            .header("Content-Type", "application/json")?
-            .body(serde_json::to_string(body)?);
+            .header("Content-Type", "application/json")
+            .map_err(BuiltinError::from)?
+            .body(serde_json::to_string(body).map_err(BuiltinError::from)?);
+    } else if is_post {
+        // Google answers 411 to a POST that does not say how long it is.
+        fetch = fetch
+            .header("Content-Length", "0")
+            .map_err(BuiltinError::from)?;
     }
 
     let limits = UpstreamResponseLimits {
@@ -221,7 +355,7 @@ pub async fn gmail_request(
         .map_err(|error| fetch_failure(error, changes))?;
 
     if !response.ok() {
-        return Err(gmail_failure(&mut response).await);
+        return Err(gmail_failure(&mut response).await.into());
     }
     let text = response
         .text()
@@ -230,7 +364,17 @@ pub async fn gmail_request(
     if text.trim().is_empty() {
         return Ok(Value::Null);
     }
-    Ok(serde_json::from_str(&text)?)
+    Ok(serde_json::from_str(&text).map_err(BuiltinError::from)?)
+}
+
+/// Call the Gmail API as the connected Google sign-in. `path` starts with a
+/// slash, below the account, and may hold a query. An empty answer is `null`.
+pub async fn gmail_request(
+    context: &BuiltinToolContext,
+    path: &str,
+    request: GmailRequest,
+) -> BuiltinResult<Value> {
+    Ok(fetch(context, path, request).await?)
 }
 
 /// [`gmail_request`], with the answer as `T`. `what` names it when it is not one.
@@ -241,6 +385,23 @@ pub async fn gmail_answer<T: DeserializeOwned>(
     what: &str,
 ) -> BuiltinResult<T> {
     let answer = gmail_request(context, path, request).await?;
+    read_answer(answer, what)
+}
+
+/// [`gmail_answer`] to a `GET`, or `None` when it is too large to read.
+pub async fn gmail_answer_within_limit<T: DeserializeOwned>(
+    context: &BuiltinToolContext,
+    path: &str,
+    what: &str,
+) -> BuiltinResult<Option<T>> {
+    match fetch(context, path, GmailRequest::get()).await {
+        Ok(answer) => read_answer(answer, what).map(Some),
+        Err(Failed::TooLarge) => Ok(None),
+        Err(Failed::Other(error)) => Err(error),
+    }
+}
+
+fn read_answer<T: DeserializeOwned>(answer: Value, what: &str) -> BuiltinResult<T> {
     serde_json::from_value(answer)
         .map_err(|_| BuiltinError::tool(format!("Gmail did not return {what}")))
 }

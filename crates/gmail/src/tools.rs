@@ -11,8 +11,13 @@ use mymcps_icloud_mail::message::unique_addresses;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::api::{GmailRequest, gmail_answer, gmail_request, with_query};
-use crate::message::{Message, SUMMARY_HEADERS, message_details, message_summary, snippet};
+use crate::api::{
+    GmailRequest, gmail_answer, gmail_answer_within_limit, gmail_request, resource_path, with_query,
+};
+use crate::message::{
+    Message, SUMMARY_HEADERS, all_headers, message_details, message_summary,
+    message_without_content, snippet,
+};
 use crate::mime::Mail;
 use crate::validators::{
     COMPOSITION_VALIDATOR, CREATE_LABEL_VALIDATOR, DELETE_LABEL_VALIDATOR, DRAFT_VALIDATOR,
@@ -30,6 +35,9 @@ const READ_SCOPES: [&str; 2] = [READ_SCOPE, MODIFY_SCOPE];
 const DRAFT_SCOPES: [&str; 1] = [COMPOSE_SCOPE];
 const MODIFY_SCOPES: [&str; 1] = [MODIFY_SCOPE];
 const SEND_SCOPES: [&str; 1] = [SEND_SCOPE];
+/// Google sends a draft for whoever may write drafts: its permission to send
+/// does not cover it. MyMCPs asks for both.
+const SEND_DRAFT_SCOPES: [&str; 2] = [COMPOSE_SCOPE, MODIFY_SCOPE];
 
 const DEFAULT_PAGE_SIZE: u64 = 20;
 const DEFAULT_TEXT_CHARS: usize = 20_000;
@@ -276,8 +284,7 @@ fn get_profile_tool() -> Tool {
         input_schema(Map::new(), &[]),
         &NO_ARGUMENTS_VALIDATOR,
         |_: NoArguments, context: Context| async move {
-            let profile: Profile =
-                gmail_answer(&context, "/profile", GmailRequest::get(), "the profile").await?;
+            let profile = read_profile(&context).await?;
             Ok(json!({
                 "email_address": profile.email_address,
                 "messages_total": profile.messages_total,
@@ -290,10 +297,20 @@ fn get_profile_tool() -> Tool {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Profile {
+pub(crate) struct Profile {
     email_address: String,
     messages_total: Option<u64>,
     threads_total: Option<u64>,
+}
+
+/// The profile of the account. An answer that names no account is not one.
+pub(crate) async fn read_profile(context: &BuiltinToolContext) -> BuiltinResult<Profile> {
+    let profile: Profile =
+        gmail_answer(context, "/profile", GmailRequest::get(), "the profile").await?;
+    if profile.email_address.trim().is_empty() {
+        return Err(BuiltinError::tool("Gmail did not return the profile"));
+    }
+    Ok(profile)
 }
 
 #[derive(Debug, Deserialize)]
@@ -409,33 +426,48 @@ fn page_json(name: &str, entries: Vec<Value>, next_page_token: Option<String>) -
     Value::Object(result)
 }
 
-/// The path of `id` in a collection, with no more than its summary asked for.
-fn summary_path(collection: &str, id: &str) -> String {
+/// The path of a message, with no more than its summary asked for.
+fn message_summary_path(id: &str) -> BuiltinResult<String> {
     let mut parameters = vec![("format", "metadata")];
     parameters.extend(SUMMARY_HEADERS.map(|header| ("metadataHeaders", header)));
-    with_query(&format!("/{collection}/{id}"), &parameters)
+    Ok(with_query(&resource_path("messages", id)?, &parameters))
 }
 
-async fn message_entry(context: &BuiltinToolContext, id: &str) -> BuiltinResult<Value> {
-    let message: Message = gmail_answer(
-        context,
-        &summary_path("messages", id),
-        GmailRequest::get(),
-        "a message",
-    )
-    .await?;
+/// The path of a draft, without its content. Gmail takes no list of headers here.
+fn draft_summary_path(id: &str) -> BuiltinResult<String> {
+    Ok(with_query(
+        &resource_path("drafts", id)?,
+        &[("format", "metadata")],
+    ))
+}
+
+/// The path of something, with everything it holds.
+fn full_path(collection: &str, id: &str) -> BuiltinResult<String> {
+    Ok(with_query(
+        &resource_path(collection, id)?,
+        &[("format", "full")],
+    ))
+}
+
+async fn message_entry(context: &BuiltinToolContext, path: &str) -> BuiltinResult<Value> {
+    let message: Message = gmail_answer(context, path, GmailRequest::get(), "a message").await?;
     Ok(Value::Object(message_summary(&message)))
 }
 
-async fn draft_entry(context: &BuiltinToolContext, id: &str) -> BuiltinResult<Value> {
-    let draft: Draft = gmail_answer(
-        context,
-        &summary_path("drafts", id),
-        GmailRequest::get(),
-        "a draft",
-    )
-    .await?;
+async fn draft_entry(context: &BuiltinToolContext, path: &str) -> BuiltinResult<Value> {
+    let draft: Draft = gmail_answer(context, path, GmailRequest::get(), "a draft").await?;
     Ok(draft_json(&draft.id, message_summary(&draft.message)))
+}
+
+/// The path of each entry of a page. They are all checked before any is requested.
+fn entry_paths(
+    page: &Page,
+    path: impl Fn(&str) -> BuiltinResult<String>,
+) -> BuiltinResult<Vec<String>> {
+    page.messages
+        .iter()
+        .map(|listed| path(&listed.id))
+        .collect()
 }
 
 fn list_messages_tool() -> Tool {
@@ -453,8 +485,8 @@ fn list_messages_tool() -> Tool {
             )
             .await?;
             let mut messages = Vec::new();
-            for listed in page.messages.chunks(CONCURRENT_REQUESTS) {
-                let entries = listed.iter().map(|listed| message_entry(&context, &listed.id));
+            for paths in entry_paths(&page, message_summary_path)?.chunks(CONCURRENT_REQUESTS) {
+                let entries = paths.iter().map(|path| message_entry(&context, path));
                 messages.extend(try_join_all(entries).await?);
             }
             Ok(page_json("messages", messages, page.next_page_token))
@@ -484,7 +516,7 @@ fn get_message_tool() -> Tool {
         |input: GetMessage, context: Context| async move {
             let message: Message = gmail_answer(
                 &context,
-                &format!("/messages/{}?format=full", input.message_id),
+                &full_path("messages", &input.message_id)?,
                 GmailRequest::get(),
                 "the message",
             )
@@ -533,7 +565,7 @@ struct GetThread {
 fn get_thread_tool() -> Tool {
     BuiltinTool::new(
         "get_thread",
-        format!("Read a thread: its messages from the oldest to the newest, each with its headers, its text, and the names of its attachments. Of a long thread, the newest messages are returned, and `messages_truncated` is set. The texts take {MAX_THREAD_CHARS} characters together at most: use get_message to read one that was cut in full. {TRUNCATED_FIELDS} {UNTRUSTED_CONTENT}"),
+        format!("Read a thread: its messages from the oldest to the newest, each with its headers, its text, and the names of its attachments. Of a long thread, the newest messages are returned, and `messages_truncated` is set. The texts take {MAX_THREAD_CHARS} characters together at most: use get_message to read one that was cut in full. When the thread is too large to read at once, `warning` is set on the messages whose content was left out. {TRUNCATED_FIELDS} {UNTRUSTED_CONTENT}"),
         input_schema(
             properties([
                 ("thread_id", id_property("thread", "list_threads or list_messages")),
@@ -566,32 +598,69 @@ fn get_thread_tool() -> Tool {
     .requires_any_scope(&READ_SCOPES)
 }
 
-async fn get_thread(context: &BuiltinToolContext, input: GetThread) -> BuiltinResult<Value> {
-    #[derive(Deserialize)]
-    struct Thread {
-        id: String,
-        #[serde(default)]
-        messages: Vec<Message>,
-    }
-    let thread: Thread = gmail_answer(
-        context,
-        &format!("/threads/{}?format=full", input.thread_id),
-        GmailRequest::get(),
-        "the thread",
-    )
-    .await?;
+#[derive(Deserialize)]
+struct Thread {
+    id: String,
+    #[serde(default)]
+    messages: Vec<Message>,
+}
 
+impl Thread {
+    /// The newest messages, the newest first.
+    fn newest(&self, max: usize) -> impl Iterator<Item = &Message> {
+        self.messages.iter().rev().take(max)
+    }
+}
+
+/// How many characters of its text a message takes.
+fn text_chars(details: &Map<String, Value>) -> usize {
+    let text = details.get("text").and_then(Value::as_str);
+    text.map_or(0, |text| text.chars().count())
+}
+
+async fn get_thread(context: &BuiltinToolContext, input: GetThread) -> BuiltinResult<Value> {
     let max_messages = input.max_messages.unwrap_or(DEFAULT_THREAD_MESSAGES);
     let max_chars = input.max_chars.unwrap_or(DEFAULT_THREAD_MESSAGE_CHARS);
+    let path = full_path("threads", &input.thread_id)?;
+    let whole: Option<Thread> = gmail_answer_within_limit(context, &path, "the thread").await?;
+
+    // The newest messages get the characters there are.
     let mut left = MAX_THREAD_CHARS;
     let mut messages = Vec::new();
-    // The newest messages get the characters there are.
-    for message in thread.messages.iter().rev().take(max_messages) {
-        let details = message_details(context, message, max_chars.min(left)).await;
-        let text = details.get("text").and_then(Value::as_str);
-        left -= text.map_or(0, |text| text.chars().count()).min(left);
-        messages.push(Value::Object(details));
-    }
+    let thread = match whole {
+        Some(thread) => {
+            for message in thread.newest(max_messages) {
+                let details = message_details(context, message, max_chars.min(left)).await;
+                left -= text_chars(&details).min(left);
+                messages.push(Value::Object(details));
+            }
+            thread
+        }
+        // Too large to read at once: its headers, then its messages one by one
+        // for as long as there are characters left.
+        None => {
+            let thread = thread_headers(context, &input.thread_id).await?;
+            let paths = thread
+                .newest(max_messages)
+                .map(|message| full_path("messages", &message.id))
+                .collect::<BuiltinResult<Vec<_>>>()?;
+            for (message, path) in thread.newest(max_messages).zip(paths) {
+                let details = if left == 0 {
+                    message_without_content(message, false)
+                } else {
+                    let full: Option<Message> =
+                        gmail_answer_within_limit(context, &path, "a message").await?;
+                    match full {
+                        Some(full) => message_details(context, &full, max_chars.min(left)).await,
+                        None => message_without_content(message, true),
+                    }
+                };
+                left -= text_chars(&details).min(left);
+                messages.push(Value::Object(details));
+            }
+            thread
+        }
+    };
     messages.reverse();
 
     let mut result = Map::new();
@@ -602,6 +671,14 @@ async fn get_thread(context: &BuiltinToolContext, input: GetThread) -> BuiltinRe
     }
     result.insert("messages".to_owned(), json!(messages));
     Ok(Value::Object(result))
+}
+
+/// A thread with the headers of its messages, and not their content.
+async fn thread_headers(context: &BuiltinToolContext, id: &str) -> BuiltinResult<Thread> {
+    let mut parameters = vec![("format", "metadata")];
+    parameters.extend(all_headers().map(|header| ("metadataHeaders", header)));
+    let path = with_query(&resource_path("threads", id)?, &parameters);
+    gmail_answer(context, &path, GmailRequest::get(), "the thread").await
 }
 
 // ------------------------------------------------------------------- drafts
@@ -642,8 +719,8 @@ fn list_drafts_tool() -> Tool {
             )
             .await?;
             let mut drafts = Vec::new();
-            for listed in page.messages.chunks(CONCURRENT_REQUESTS) {
-                let entries = listed.iter().map(|listed| draft_entry(&context, &listed.id));
+            for paths in entry_paths(&page, draft_summary_path)?.chunks(CONCURRENT_REQUESTS) {
+                let entries = paths.iter().map(|path| draft_entry(&context, path));
                 drafts.extend(try_join_all(entries).await?);
             }
             Ok(page_json("drafts", drafts, page.next_page_token))
@@ -673,7 +750,7 @@ fn get_draft_tool() -> Tool {
         |input: GetDraft, context: Context| async move {
             let draft: Draft = gmail_answer(
                 &context,
-                &format!("/drafts/{}?format=full", input.draft_id),
+                &full_path("drafts", &input.draft_id)?,
                 GmailRequest::get(),
                 "the draft",
             )
@@ -725,7 +802,7 @@ fn update_draft_tool() -> Tool {
         |input: UpdateDraft, context: Context| async move {
             let draft: Draft = gmail_answer(
                 &context,
-                &format!("/drafts/{}", input.draft_id),
+                &resource_path("drafts", &input.draft_id)?,
                 GmailRequest::put(json!({ "message": input.composition.resource() })),
                 "the draft it saved",
             )
@@ -758,7 +835,7 @@ fn delete_draft_tool() -> Tool {
         |input: DraftInput, context: Context| async move {
             gmail_request(
                 &context,
-                &format!("/drafts/{}", input.draft_id),
+                &resource_path("drafts", &input.draft_id)?,
                 GmailRequest::delete(),
             )
             .await?;
@@ -819,7 +896,7 @@ async fn change_labels(
     }
     gmail_request(
         context,
-        &format!("/{collection}/{}/modify", input.id),
+        &format!("{}/modify", resource_path(collection, &input.id)?),
         GmailRequest::post(json!({ "addLabelIds": added, "removeLabelIds": removed })),
     )
     .await
@@ -894,8 +971,8 @@ async fn move_message(
 ) -> BuiltinResult<Value> {
     let answer = gmail_request(
         context,
-        &format!("/messages/{}/{action}", input.message_id),
-        GmailRequest::post(json!({})),
+        &format!("{}/{action}", resource_path("messages", &input.message_id)?),
+        GmailRequest::action(),
     )
     .await?;
     changed_message(answer)
@@ -1007,7 +1084,7 @@ fn delete_label_tool() -> Tool {
         |input: DeleteLabel, context: Context| async move {
             gmail_request(
                 &context,
-                &format!("/labels/{}", input.label_id),
+                &resource_path("labels", &input.label_id)?,
                 GmailRequest::delete(),
             )
             .await?;
@@ -1053,21 +1130,10 @@ fn send_message_tool() -> Tool {
 fn send_draft_tool() -> Tool {
     BuiltinTool::new(
         "send_draft",
-        "Send a draft as it is to its recipients. The draft is deleted once it is sent. Sending cannot be undone.",
+        "Send a draft as it is to its recipients. Only its ID is passed, so whoever approves the call is not shown its recipients, subject, or text: use send_message when they should review these. The draft is deleted once it is sent. Sending cannot be undone.",
         draft_schema(),
         &DRAFT_VALIDATOR,
         |input: DraftInput, context: Context| async move {
-            // Google sends a draft for whoever may write drafts: its permission
-            // to send does not cover it.
-            if let Some(granted) = &context.granted_scopes
-                && !granted
-                    .iter()
-                    .any(|scope| scope == COMPOSE_SCOPE || scope == MODIFY_SCOPE)
-            {
-                return Err(BuiltinError::tool(format!(
-                    "send_draft also needs the Gmail permission \"{COMPOSE_SCOPE}\" or \"{MODIFY_SCOPE}\", which was not granted. Re-authorize this MCP in MyMCPs and keep that permission checked."
-                )));
-            }
             let message: Message = gmail_answer(
                 &context,
                 "/drafts/send",
@@ -1080,4 +1146,5 @@ fn send_draft_tool() -> Tool {
     )
     .write()
     .requires_any_scope(&SEND_SCOPES)
+    .also_requires_any_scope(&SEND_DRAFT_SCOPES)
 }

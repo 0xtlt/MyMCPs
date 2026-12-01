@@ -24,8 +24,6 @@ pub mod testing;
 pub mod tools;
 pub mod validators;
 
-use api::{GmailRequest, gmail_request};
-
 /// The key of the MCP: the `builtin_key` of its rows.
 pub const KEY: &str = "gmail";
 
@@ -46,7 +44,7 @@ pub fn definition() -> BuiltinMcpDefinition {
         "Gmail",
         tools::gmail_tools(),
         |context: Arc<BuiltinToolContext>| async move {
-            gmail_request(&context, "/profile", GmailRequest::get()).await?;
+            tools::read_profile(&context).await?;
             Ok(())
         },
     );

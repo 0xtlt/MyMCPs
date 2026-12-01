@@ -12,6 +12,7 @@ use mymcps_builtin::arguments::{
 use mymcps_icloud_mail::message::is_address;
 use mymcps_vine as vine;
 use serde_json::{Value, json};
+use vine::js::JsRegex;
 use vine::{Rule, Schema, Validator, VineArray};
 
 /// The bounds the tools advertise, and the schemas below enforce.
@@ -40,6 +41,13 @@ pub const MESSAGE_LIST_VISIBILITIES: [&str; 2] = ["show", "hide"];
 /// What Gmail names a message, a thread, a draft, or a label. It ends up in a
 /// request path.
 const ID_PATTERN: &str = r"^[A-Za-z0-9_-]{1,128}$";
+
+/// Whether `id` may be part of a request path, wherever it comes from.
+pub fn is_id(id: &str) -> bool {
+    static ID: LazyLock<JsRegex> =
+        LazyLock::new(|| vine::js::regex(ID_PATTERN, "").expect("static regex"));
+    ID.test(id)
+}
 
 fn id(tool: &str) -> VineArgument {
     pattern(ID_PATTERN, &format!("an ID, as returned by {tool}"))
@@ -268,11 +276,11 @@ pub static DELETE_LABEL_VALIDATOR: LazyLock<Validator> =
 
 /// The body of a response Google sent with an error status. `errors` carries
 /// the old reasons, such as `accessNotConfigured`, and `details` the new ones,
-/// such as `SERVICE_DISABLED`.
+/// such as `SERVICE_DISABLED`. Its
+/// `message` is left out: it can repeat what the request held.
 pub static FAILURE_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
     vine::global().create(vine::object! {
         "error" => vine::object! {
-            "message" => vine::string().optional(),
             "status" => vine::string().optional(),
             "errors" => vine::array(vine::object! {
                 "reason" => vine::string().optional(),

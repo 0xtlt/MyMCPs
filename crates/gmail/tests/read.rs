@@ -2,6 +2,8 @@
 
 mod support;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE;
 use mymcps_gmail::testing::{FakeGmail, fixtures, google_json};
 use serde_json::{Value, json};
 use support::Gmail;
@@ -241,7 +243,7 @@ async fn says_why_there_is_no_text() {
                 .contains("its text is missing")
         );
     }
-    // Bytes that are not UTF-8 do not lose the rest of the text.
+    // Bytes that are not UTF-8, in no charset that is known, do not lose the rest of the text.
     let latin = json!({ "mimeType": "text/plain", "body": { "size": 4, "data": "Y2Fm6Q" } });
     let gmail = holding(vec![latin]).await;
     assert_eq!(read(&gmail, 500).await["text"], "caf\u{fffd}");
@@ -266,6 +268,235 @@ async fn lists_and_reads_threads() {
     assert_eq!(thread.get("messages_truncated"), None);
     assert_eq!(thread["messages"][0]["id"], "18a");
     assert_eq!(thread["messages"][1]["text"], "On déjeune ?\n\nBob");
+}
+
+#[tokio::test]
+async fn prefers_html_that_came_with_the_message_to_text_that_did_not() {
+    let separate =
+        json!({ "mimeType": "text/plain", "body": { "attachmentId": "A", "size": 900_000 } });
+    let broken = json!({ "mimeType": "text/plain", "body": { "size": 10, "data": "not base64!" } });
+    for plain in [
+        separate,
+        broken,
+        fixtures::text_part("text/plain", ""),
+        fixtures::text_part("text/plain", " \r\n"),
+    ] {
+        let alternative = json!({
+            "mimeType": "multipart/alternative",
+            "parts": [plain, {
+                "mimeType": "multipart/related",
+                "parts": [fixtures::text_part("text/html", "<p>Bonjour</p>")],
+            }],
+        });
+        let footer = fixtures::text_part("text/plain", "Unsubscribe");
+        let gmail = holding(vec![alternative, footer]).await;
+        let message = read(&gmail, 500).await;
+        assert_eq!(message["text"], "Bonjour");
+        assert_eq!(message.get("warning"), None);
+    }
+}
+
+#[tokio::test]
+async fn reads_text_in_the_charset_it_declares() {
+    let part = |mime_type: &str, charset: &str, bytes: &[u8]| {
+        json!({
+            "mimeType": mime_type,
+            "headers": [{ "name": "Content-Type", "value": format!("{mime_type}; charset=\"{charset}\"") }],
+            "body": { "size": bytes.len(), "data": URL_SAFE.encode(bytes) },
+        })
+    };
+    for (mime_type, charset, bytes, text) in [
+        ("text/plain", "ISO-8859-1", &b"caf\xe9"[..], "café"),
+        (
+            "text/html",
+            "windows-1252",
+            b"<p>caf\xe9 \x80</p>",
+            "café €",
+        ),
+        ("text/plain", "ISO-2022-JP", b"\x1b$BF|K\\\x1b(B", "日本"),
+        // Already converted by Google, under the original header.
+        ("text/plain", "ISO-8859-1", "café".as_bytes(), "café"),
+        ("text/plain", "x-unheard-of", b"caf\xe9", "caf\u{fffd}"),
+    ] {
+        let gmail = holding(vec![part(mime_type, charset, bytes)]).await;
+        assert_eq!(read(&gmail, 500).await["text"], text, "{charset}");
+    }
+}
+
+#[tokio::test]
+async fn an_id_google_returns_never_changes_where_a_request_goes() {
+    for id in [
+        "../drafts",
+        "..",
+        "18a/trash",
+        "18a?format=raw",
+        "18a%2f..",
+        " 18a",
+        "18a\n",
+        "",
+        "é",
+    ] {
+        for (tool, list) in [("list_messages", "messages"), ("list_drafts", "drafts")] {
+            // After enough others for it to be in another batch of requests.
+            let mut entries: Vec<Value> =
+                (0..10).map(|n| json!({ "id": format!("18{n}") })).collect();
+            entries.push(json!({ "id": id }));
+            let page = json!({ list: entries });
+            let gmail = Gmail::new(FakeGmail::responding(move |_| {
+                Some(google_json(&page, 200))
+            }))
+            .await;
+            let said = gmail.refusal(tool, json!({})).await;
+            assert_eq!(
+                said, "Gmail returned an ID that MyMCPs does not accept in a request",
+                "{tool} {id:?}"
+            );
+            assert_eq!(gmail.fake.requests().len(), 1, "{tool} {id:?}");
+        }
+    }
+}
+
+/// A thread that is too large to read at once, whose messages are `full`.
+async fn too_large_thread(
+    ids: Vec<String>,
+    full: impl Fn(&str) -> Value + Send + Sync + 'static,
+) -> Gmail {
+    Gmail::new(FakeGmail::responding(move |request| {
+        let format = request.query("format");
+        if request.path() == "threads/18thread" {
+            let messages: Vec<Value> = ids
+                .iter()
+                .map(|id| {
+                    let mut message = fixtures::message_of(id, vec![]);
+                    message["payload"].as_object_mut().unwrap().remove("parts");
+                    message
+                })
+                .collect();
+            let mut thread = json!({ "id": "18thread", "messages": messages });
+            if format == ["full"] {
+                thread["filler"] = json!("x".repeat(17 * 1024 * 1024));
+            }
+            return Some(google_json(&thread, 200));
+        }
+        let id = request.path().strip_prefix("messages/")?;
+        Some(google_json(&full(id), 200))
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn reads_a_thread_too_large_to_read_at_once_message_by_message() {
+    let ids = (0..8).map(|index| format!("m{index}")).collect();
+    let gmail = too_large_thread(ids, |id| {
+        let mut message = fixtures::message_of(
+            id,
+            vec![fixtures::text_part("text/plain", &"x".repeat(30_000))],
+        );
+        if id == "m6" {
+            message["filler"] = json!("x".repeat(17 * 1024 * 1024));
+        }
+        message
+    })
+    .await;
+    let thread = gmail
+        .call(
+            "get_thread",
+            json!({ "thread_id": "18thread", "max_messages": 7, "max_chars": 20_000 }),
+        )
+        .await
+        .unwrap();
+
+    let requests = gmail.fake.requests();
+    let paths: Vec<&str> = requests.iter().map(|request| request.path()).collect();
+    // The newest messages, until the characters are used up: m1 is not read.
+    assert_eq!(
+        paths,
+        [
+            "threads/18thread",
+            "threads/18thread",
+            "messages/m7",
+            "messages/m6",
+            "messages/m5",
+            "messages/m4",
+            "messages/m3",
+            "messages/m2",
+        ]
+    );
+    assert_eq!(requests[1].query("format"), ["metadata"]);
+    assert_eq!(
+        requests[1].query("metadataHeaders"),
+        [
+            "From",
+            "To",
+            "Cc",
+            "Subject",
+            "Bcc",
+            "Reply-To",
+            "Message-ID",
+            "In-Reply-To",
+            "References"
+        ]
+    );
+    assert_eq!(requests[2].query("format"), ["full"]);
+
+    assert_eq!(thread["messages_total"], 8);
+    assert_eq!(thread["messages_truncated"], true);
+    let messages = thread["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 7);
+    assert_eq!(messages[6]["text"].as_str().unwrap().len(), 20_000);
+    assert_eq!(messages[6].get("warning"), None);
+    for (index, warning) in [(0, "Only the headers"), (5, "larger than MyMCPs reads")] {
+        let message = &messages[index];
+        assert_eq!(message["subject"], "Déjeuner");
+        assert_eq!(message["rfc822_message_id"], "<m2@mail.example.com>");
+        assert_eq!(message["text"], "");
+        assert_eq!(message["text_truncated"], true);
+        assert_eq!(message.get("attachments"), None);
+        let said = message["warning"].as_str().unwrap();
+        assert!(said.contains(warning), "{said}");
+    }
+}
+
+#[tokio::test]
+async fn an_id_in_a_too_large_thread_is_checked_before_any_message_is_read() {
+    let ids = vec!["../drafts".to_owned(), "m1".to_owned()];
+    let gmail = too_large_thread(ids, fixtures::message).await;
+    let said = gmail
+        .refusal("get_thread", json!({ "thread_id": "18thread" }))
+        .await;
+    assert_eq!(
+        said,
+        "Gmail returned an ID that MyMCPs does not accept in a request"
+    );
+    assert_eq!(gmail.fake.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn decodes_nothing_once_the_text_of_a_thread_is_used_up() {
+    let gmail = Gmail::new(FakeGmail::responding(|request| {
+        let long = fixtures::text_part("text/plain", &"x".repeat(30_000));
+        // Reading it would warn that it cannot be decoded.
+        let broken =
+            json!({ "mimeType": "text/html", "body": { "size": 10, "data": "not base64!" } });
+        let mut messages = vec![fixtures::message_of("m0", vec![broken])];
+        messages.extend(
+            (1..=5).map(|index| fixtures::message_of(&format!("m{index}"), vec![long.clone()])),
+        );
+        (request.path() == "threads/18thread")
+            .then(|| google_json(&json!({ "id": "18thread", "messages": messages }), 200))
+    }))
+    .await;
+    let thread = gmail
+        .call(
+            "get_thread",
+            json!({ "thread_id": "18thread", "max_chars": 20_000 }),
+        )
+        .await
+        .unwrap();
+    let oldest = &thread["messages"][0];
+    assert_eq!(oldest["text"], "");
+    assert_eq!(oldest["text_truncated"], true);
+    assert_eq!(oldest.get("warning"), None);
 }
 
 #[tokio::test]
