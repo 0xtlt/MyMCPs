@@ -108,7 +108,7 @@ ENV APP_ENV=production \
 # one of those keeps working. The data directory is created private to that
 # user, which is what a new volume starts from.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates dumb-init \
+  && apt-get install -y --no-install-recommends ca-certificates dumb-init libatomic1 \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd --gid 1000 mymcps \
   && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin mymcps \

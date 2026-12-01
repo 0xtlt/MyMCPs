@@ -8,6 +8,11 @@ Notable project changes are recorded here in English. Sections are organized by 
 
 - Released version [0.6.0](https://github.com/0xtlt/MyMCPs/releases/tag/v0.6.0).
 
+### Fixed
+
+- **Image**: install `libatomic1` in the Debian runtime image so Node.js 26 (`node`) starts cleanly for npm MCPs.
+- **CLI release workflow**: switch macOS CLI builds from retired `macos-14` to `macos-latest`.
+
 ## 2026-11-28
 
 ### Added

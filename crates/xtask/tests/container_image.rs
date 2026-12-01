@@ -484,7 +484,7 @@ fn the_image_runs_the_server_as_the_user_and_in_the_paths_of_earlier_images() {
     assert!(has(
         "HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \\\n  CMD [\"mymcps\", \"healthcheck\"]\n"
     ));
-    assert!(runtime.contains(" ca-certificates dumb-init \\\n"));
+    assert!(runtime.contains(" ca-certificates dumb-init libatomic1 \\\n"));
 
     // An init that reaps the processes of npm MCPs, then the server itself: there is
     // no entrypoint script. The server sets its umask, reads or creates its
