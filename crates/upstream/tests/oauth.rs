@@ -547,7 +547,7 @@ async fn refuses_a_provider_that_neither_registers_nor_reads_metadata_documents(
 
         assert_eq!(
             error.to_string(),
-            "This OAuth provider does not support automatic client registration"
+            "This OAuth provider does not support automatic client registration. Create an OAuth client there with the redirect URI https://mymcps.example/mcps/oauth/callback, then enter its Client ID and Client Secret under Custom OAuth client"
         );
     }
 }

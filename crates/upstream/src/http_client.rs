@@ -6,16 +6,22 @@ use std::sync::{Arc, Mutex, PoisonError};
 use async_trait::async_trait;
 use futures::StreamExt;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
+use mymcps_core::crypto::Encryption;
 use mymcps_core::models::{Mcp, McpAuthType};
-use mymcps_core::redaction::sanitize_mcp_diagnostic;
+use mymcps_core::redaction::{
+    carries_escaped_credentials, sanitize_mcp_diagnostic, sanitize_mcp_diagnostic_with,
+    url_carries_credentials,
+};
 use mymcps_mcp::client::{
     BoxError, Client, HttpRequest, HttpResponse, HttpSend, StreamableHttpClientTransport,
     StreamableHttpClientTransportOptions, Transport,
 };
+use mymcps_mcp_auth::{advertised_resource_metadata, extract_www_authenticate_params};
 use mymcps_net::{FetchRequest, Fetcher, UpstreamResponseLimits, parse_http_url};
 use mymcps_vine::js;
 use serde::Serialize;
 use serde_json::Value;
+use url::Url;
 
 use crate::Upstream;
 use crate::allowlisted_client::{mcp_client_info_for_url, upstream_identity_headers};
@@ -45,6 +51,7 @@ impl From<&mymcps_mcp::Tool> for UpstreamTool {
 pub struct ConnectedHttpUpstream {
     pub client: Client,
     pub transport: StreamableHttpClientTransport,
+    unauthorized: Arc<Mutex<Option<UnauthorizedResponse>>>,
 }
 
 impl ConnectedHttpUpstream {
@@ -56,10 +63,66 @@ impl ConnectedHttpUpstream {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+/// The most characters of a response that are looked at to quote it, once
+/// the secrets in it are gone.
+const QUOTED_RESPONSE_CHARS: usize = 8 * 1024;
+
+/// What a server said when it answered 401, as it said it: the body is only
+/// bounded by what the fetch reads of an error. It can quote secrets.
+#[derive(Clone, Default)]
 struct UnauthorizedResponse {
     body: String,
     www_authenticate: String,
+    /// Where `WWW-Authenticate` says the protected resource metadata is.
+    resource_metadata_url: Option<Url>,
+    /// Every such URL any of its challenges names, `None` for what is not a
+    /// URL and so cannot be looked at.
+    advertised_metadata_urls: Vec<Option<Url>>,
+}
+
+impl UnauthorizedResponse {
+    /// What the server said, as one redacted sentence. The secrets go before
+    /// anything is cut or compacted: a part of one is not recognised.
+    fn diagnostic(&self, encryption: &Encryption, mcp: &Mcp) -> String {
+        let quoted = |value: &str, carries_credentials: bool| {
+            if carries_credentials || carries_escaped_credentials(encryption, value, mcp) {
+                return "[REDACTED]".to_owned();
+            }
+            compact_diagnostic(Some(&sanitize_mcp_diagnostic_with(
+                encryption,
+                value,
+                mcp,
+                QUOTED_RESPONSE_CHARS,
+                [],
+            )))
+        };
+        // A URL that would not be requested is not quoted either, whichever
+        // challenge names it, and the body can repeat it, escaped in any way.
+        let carries_credentials = |url: &Url| url_carries_credentials(encryption, url, mcp);
+        let rejected = self
+            .resource_metadata_url
+            .as_ref()
+            .is_some_and(carries_credentials)
+            || self
+                .advertised_metadata_urls
+                .iter()
+                .any(|url| url.as_ref().is_none_or(carries_credentials));
+        let body = quoted(&self.body, rejected && !self.body.is_empty());
+        let www_authenticate = quoted(&self.www_authenticate, rejected);
+        let context: Vec<String> = [
+            (!body.is_empty()).then(|| format!("Response: {body}")),
+            (!www_authenticate.is_empty()).then(|| format!("WWW-Authenticate: {www_authenticate}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let diagnostic = if context.is_empty() {
+            "MCP server returned HTTP 401 Unauthorized.".to_owned()
+        } else {
+            format!("MCP server returned HTTP 401. {}", context.join(" | "))
+        };
+        sanitize_mcp_diagnostic(encryption, &diagnostic, mcp)
+    }
 }
 
 /// The first `units` UTF-16 code units of a text, as `String.prototype.slice`
@@ -128,10 +191,14 @@ impl HttpSend for DiagnosticFetch {
             // The body is kept once read, so the transport still gets it.
             let body = response.text().await.unwrap_or_default();
             let details = UnauthorizedResponse {
-                body: compact_diagnostic(Some(&body)),
-                www_authenticate: compact_diagnostic(
-                    response.header("WWW-Authenticate").as_deref(),
-                ),
+                body,
+                www_authenticate: response.header("WWW-Authenticate").unwrap_or_default(),
+                resource_metadata_url: extract_www_authenticate_params(response.headers())
+                    .resource_metadata_url,
+                advertised_metadata_urls: advertised_resource_metadata(response.headers())
+                    .iter()
+                    .map(|written| response.url().join(written).ok())
+                    .collect(),
             };
             *self
                 .unauthorized
@@ -312,27 +379,35 @@ impl Upstream {
             let Some(details) = details else {
                 return Err(error.into());
             };
-            let context: Vec<String> = [
-                (!details.body.is_empty()).then(|| format!("Response: {}", details.body)),
-                (!details.www_authenticate.is_empty())
-                    .then(|| format!("WWW-Authenticate: {}", details.www_authenticate)),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            let diagnostic = if context.is_empty() {
-                "MCP server returned HTTP 401 Unauthorized.".to_owned()
-            } else {
-                format!("MCP server returned HTTP 401. {}", context.join(" | "))
-            };
-            return Err(UpstreamError::Unauthorized(sanitize_mcp_diagnostic(
-                &self.core.encryption,
-                &diagnostic,
-                mcp,
-            )));
+            return Err(UpstreamError::Unauthorized(
+                details.diagnostic(&self.core.encryption, mcp),
+            ));
         }
 
-        Ok(ConnectedHttpUpstream { client, transport })
+        Ok(ConnectedHttpUpstream {
+            client,
+            transport,
+            unauthorized,
+        })
+    }
+
+    /// The failure of a tool call that the server answered HTTP 401, with
+    /// what it said, and where it said its protected resource metadata is.
+    pub(crate) fn unauthorized_call(
+        &self,
+        connected: &ConnectedHttpUpstream,
+        mcp: &Mcp,
+    ) -> (UpstreamError, Option<Url>) {
+        let details = connected
+            .unauthorized
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_default();
+        (
+            UpstreamError::Unauthorized(details.diagnostic(&self.core.encryption, mcp)),
+            details.resource_metadata_url,
+        )
     }
 
     /// The tools of an HTTP MCP: connect, ask, close.
@@ -373,6 +448,33 @@ mod tests {
             compact_diagnostic(Some(&astral)),
             format!("{}…", "😀".repeat(119))
         );
+    }
+
+    #[test]
+    fn redacts_a_response_before_it_is_cut_or_compacted() {
+        let encryption = Encryption::new(mymcps_core::config::TEST_APP_KEY);
+        // Cut by the limit of a quote, and broken by the whitespace it
+        // collapses.
+        for (secret, filler) in [
+            ("opaque-access-token-value", 230),
+            ("pass  phrase\twith   spaces", 0),
+        ] {
+            let mcp = Mcp {
+                oauth_access_token: mymcps_core::secrets::encrypt_secret(&encryption, Some(secret)),
+                ..Default::default()
+            };
+            let said = format!("{}{secret} refused", "x".repeat(filler));
+            let response = UnauthorizedResponse {
+                body: said.clone(),
+                www_authenticate: format!("Bearer realm={said}"),
+                ..Default::default()
+            };
+            let diagnostic = response.diagnostic(&encryption, &mcp);
+            for part in ["opaque", "pass", "phrase"] {
+                assert!(!diagnostic.contains(part), "{part} in {diagnostic}");
+            }
+            assert!(diagnostic.contains("[REDACT"), "{diagnostic}");
+        }
     }
 
     #[test]

@@ -13,14 +13,17 @@ use mymcps_builtin::oauth::{
 use mymcps_core::crypto::random_base64url;
 use mymcps_core::models::{Mcp, McpAuthType, McpOauthBasis, McpTransport};
 use mymcps_core::public_url::PublicUrlError;
+use mymcps_core::redaction::url_carries_credentials;
 use mymcps_core::{Config, Timestamp};
 use mymcps_mcp_auth::{
-    AuthorizationServerMetadata, AuthorizationServerMetadataOptions, ExchangeAuthorizationOptions,
-    HttpFetch, HttpFetchError, HttpRequest, HttpResponse, OAuthClientInformationMixed,
-    OAuthMetadata, OAuthServerInfo, RefreshAuthorizationOptions, RegisterClientOptions,
+    AuthorizationServerMetadata, AuthorizationServerMetadataOptions, ClientAuthMethod,
+    ExchangeAuthorizationOptions, HttpFetch, HttpFetchError, HttpRequest, HttpResponse,
+    OAuthClientInformationMixed, OAuthMetadata, OAuthProtectedResourceMetadata, OAuthServerInfo,
+    ProtectedResourceMetadataOptions, RefreshAuthorizationOptions, RegisterClientOptions,
     ServerInfoOptions, StartAuthorizationOptions, check_resource_allowed,
-    discover_authorization_server_metadata, discover_oauth_server_info, exchange_authorization,
-    refresh_authorization, register_client, resource_url_from_server_url, start_authorization,
+    discover_authorization_server_metadata, discover_oauth_protected_resource_metadata,
+    discover_oauth_server_info, exchange_authorization, refresh_authorization, register_client,
+    resource_url_from_server_url, select_client_auth_method, start_authorization,
 };
 use mymcps_net::{
     DiscoveredEndpointGuard, FetchError, FetchRequest, Fetcher, RestrictedEndpointError,
@@ -56,6 +59,16 @@ const MAX_ACCESS_TOKEN_LIFETIME_SECONDS: f64 = 100.0 * 365.0 * 24.0 * 60.0 * 60.
 pub const OAUTH_CLIENT_METADATA_PATH: &str = "/oauth/client-metadata.json";
 
 const OAUTH_CALLBACK_PATH: &str = "/mcps/oauth/callback";
+
+/// How long a test waits to learn whether a server offers an OAuth sign-in.
+const OAUTH_SUPPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Google only issues a refresh token to a request that asks for offline
+/// access, and again only when the person is asked to consent again. Without
+/// one, the sign-in ends with its first access token, after an hour.
+const GOOGLE_AUTHORIZATION_HOST: &str = "accounts.google.com";
+const GOOGLE_AUTHORIZATION_PARAMETERS: [(&str, &str); 2] =
+    [("access_type", "offline"), ("prompt", "consent")];
 
 /// The URL of the document that names this instance to a provider, which is
 /// also its client ID there. A provider fetches it, and only over HTTPS: the
@@ -296,6 +309,43 @@ async fn validate_oauth_metadata(
     Ok(())
 }
 
+/// A client secret is sent as it is, and RFC 6749 (Section 2.3.1) only lets
+/// it go over TLS: a token endpoint on plain HTTP gets no request with one.
+/// Checked again with the metadata of every request, which the provider
+/// serves anew.
+fn require_https_for_client_secret(
+    metadata: &AuthorizationServerMetadata,
+    client: &OAuthClientInformationMixed,
+) -> Result<(), UpstreamError> {
+    let has_secret = client
+        .client_secret
+        .as_deref()
+        .is_some_and(|secret| !secret.is_empty());
+    let supported = metadata
+        .token_endpoint_auth_methods_supported()
+        .unwrap_or_default();
+    if !has_secret || select_client_auth_method(client, supported) == ClientAuthMethod::None {
+        return Ok(());
+    }
+    let endpoint = parse_http_url(metadata.token_endpoint(), "OAuth token endpoint")?;
+    if endpoint.scheme() == "https" {
+        return Ok(());
+    }
+    Err(UpstreamError::other(
+        "The OAuth token endpoint must use HTTPS to be sent a Client Secret",
+    ))
+}
+
+/// Whether a protected resource metadata document names the provider of the
+/// MCP. One for another resource is not about it, and Connect refuses it.
+fn names_provider_of(mcp: &Mcp, metadata: &OAuthProtectedResourceMetadata) -> bool {
+    metadata
+        .authorization_servers
+        .as_ref()
+        .is_some_and(|servers| !servers.is_empty())
+        && resource_for_mcp(mcp, Some(&metadata.resource)).is_ok()
+}
+
 /// RFC 8707 resource indicator for the tokens of an MCP: its URL or a parent of
 /// it. A resource server must not name another API as the audience, or the
 /// provider would issue tokens for that API and the gateway hand them to this MCP.
@@ -416,6 +466,17 @@ fn fallback_metadata(mcp: &Mcp, issuer: &str) -> Option<AuthorizationServerMetad
     )
 }
 
+fn ask_google_for_offline_access(authorization_url: &mut Url) {
+    if authorization_url.host_str() != Some(GOOGLE_AUTHORIZATION_HOST) {
+        return;
+    }
+    for (name, value) in GOOGLE_AUTHORIZATION_PARAMETERS {
+        if !authorization_url.query_pairs().any(|(key, _)| key == name) {
+            authorization_url.query_pairs_mut().append_pair(name, value);
+        }
+    }
+}
+
 /// Whether the provider redirects to a loopback URL the admin must paste back.
 /// The loopback URI, when one is required, lives on the allowlisted-client map.
 pub fn uses_pasted_oauth_callback(mcp: &Mcp) -> bool {
@@ -530,6 +591,44 @@ impl Upstream {
         })
     }
 
+    /// The protected resource metadata at the URL a refused tool call named
+    /// (RFC 9728 Section 5.1), when it is there and names the provider of
+    /// this MCP. Otherwise the well-known locations are looked at, as for a
+    /// server that names none. The URL is the server's choice: one that
+    /// carries a credential is not requested, and an address the guard
+    /// refuses ends the flow, as it does for any other endpoint.
+    async fn challenged_metadata(
+        &self,
+        mcp: &Mcp,
+        server_url: &Url,
+        endpoints: &OAuthEndpoints,
+    ) -> Result<Option<OAuthProtectedResourceMetadata>, UpstreamError> {
+        const LABEL: &str = "OAuth protected resource metadata URL";
+        let Some(url) = present(&mcp.oauth_resource_metadata_url)
+            .and_then(|url| parse_http_url(url, LABEL).ok())
+            .filter(|url| !url_carries_credentials(&self.core.encryption, url, mcp))
+        else {
+            return Ok(None);
+        };
+        endpoints.assert_allowed(&url, LABEL).await?;
+        let found = discover_oauth_protected_resource_metadata(
+            endpoints,
+            server_url,
+            ProtectedResourceMetadataOptions {
+                protocol_version: None,
+                resource_metadata_url: Some(url),
+            },
+        )
+        .await;
+        match found {
+            Ok(metadata) => Ok(names_provider_of(mcp, &metadata).then_some(metadata)),
+            Err(error) => match error.downcast_fetch_error::<RestrictedEndpointError>() {
+                Some(refused) => Err(refused.clone().into()),
+                None => Ok(None),
+            },
+        }
+    }
+
     async fn discover_oauth_context(
         &self,
         mcp: &Mcp,
@@ -538,10 +637,14 @@ impl Upstream {
         let server_url = parse_http_url(mcp.http_url.as_deref().unwrap_or_default(), "MCP URL")?;
         let mut discovery_error: Option<String> = None;
 
+        let options = ServerInfoOptions {
+            resource_metadata: self
+                .challenged_metadata(mcp, &server_url, endpoints)
+                .await?,
+            ..Default::default()
+        };
         let server_info: Option<OAuthServerInfo> =
-            match discover_oauth_server_info(endpoints, &server_url, ServerInfoOptions::default())
-                .await
-            {
+            match discover_oauth_server_info(endpoints, &server_url, options).await {
                 Ok(server_info) => Some(server_info),
                 Err(error) => {
                     // A refused address is not a provider without discovery: no fallback.
@@ -630,7 +733,7 @@ impl Upstream {
         let resource = resource_for_mcp(mcp, resource)?;
         let joined = |scopes: Option<&[String]>| scopes.map(|scopes| scopes.join(" "));
         let scope = [
-            mcp.oauth_scopes
+            mcp.oauth_requested_scopes
                 .as_deref()
                 .map(|scopes| js::trim(scopes).to_owned()),
             joined(
@@ -650,6 +753,33 @@ impl Upstream {
             resource,
             scope,
         })
+    }
+
+    /// Whether the server of an HTTP MCP publishes the OAuth provider that
+    /// signs people in to it (RFC 9728). `None`: it could not be told.
+    pub(crate) async fn offers_oauth(&self, mcp: &Mcp) -> Option<bool> {
+        let lookup = async {
+            let endpoints = self.oauth_endpoints_for(mcp).await.ok()?;
+            let server_url = parse_http_url(mcp.http_url.as_deref()?, "MCP URL").ok()?;
+            if let Ok(Some(_)) = self.challenged_metadata(mcp, &server_url, &endpoints).await {
+                return Some(true);
+            }
+            match discover_oauth_protected_resource_metadata(
+                &endpoints,
+                &server_url,
+                ProtectedResourceMetadataOptions::default(),
+            )
+            .await
+            {
+                Ok(metadata) => Some(names_provider_of(mcp, &metadata)),
+                Err(mymcps_mcp_auth::Error::ProtectedResourceMetadataNotImplemented) => Some(false),
+                Err(_) => None,
+            }
+        };
+        tokio::time::timeout(OAUTH_SUPPORT_TIMEOUT, lookup)
+            .await
+            .ok()
+            .flatten()
     }
 
     async fn metadata_for_authorization_server(
@@ -707,9 +837,6 @@ impl Upstream {
         mcp.oauth_redirect_uri = Some(redirect_uri.to_owned());
         mcp.oauth_authorize_url = Some(authorize_url);
         mcp.oauth_token_url = Some(token_url);
-        if let Some(scope) = &context.scope {
-            mcp.oauth_scopes = Some(scope.clone());
-        }
         mcp.oauth_client_auth_method = client.token_endpoint_auth_method.clone();
         mcp.oauth_client_id = Some(client.client_id.clone());
 
@@ -822,6 +949,7 @@ impl Upstream {
         }
 
         let basis = mcp.oauth_basis();
+        let requested_scopes = mcp.oauth_requested_scopes.clone();
         let endpoints = self.oauth_endpoints_for(mcp).await?;
         let redirect_uri = self.oauth_redirect_uri(mcp)?;
         let context = self.discover_oauth_context(mcp, &endpoints).await?;
@@ -852,9 +980,13 @@ impl Upstream {
                     .is_none_or(str::is_empty)
                 {
                     return Err(UpstreamError::other(if existing_client.is_some() {
-                        "The OAuth redirect origin changed, but this provider does not support automatic client registration"
+                        format!(
+                            "The OAuth redirect origin changed, but this provider does not support automatic client registration. Add the redirect URI {redirect_uri} to its OAuth client, then enter the Client ID and Client Secret again under Custom OAuth client"
+                        )
                     } else {
-                        "This OAuth provider does not support automatic client registration"
+                        format!(
+                            "This OAuth provider does not support automatic client registration. Create an OAuth client there with the redirect URI {redirect_uri}, then enter its Client ID and Client Secret under Custom OAuth client"
+                        )
                     }));
                 }
 
@@ -887,9 +1019,10 @@ impl Upstream {
             }
         };
 
+        require_https_for_client_secret(&context.metadata, &client)?;
         let state = random_base64url(24);
         let resource = resource_url(context.resource.as_deref())?;
-        let authorization = start_authorization(
+        let mut authorization = start_authorization(
             &issuer,
             StartAuthorizationOptions {
                 metadata: Some(&context.metadata),
@@ -900,6 +1033,7 @@ impl Upstream {
                 resource: resource.as_ref(),
             },
         )?;
+        ask_google_for_offline_access(&mut authorization.authorization_url);
 
         // The provider is discovered again from metadata the MCP serves. A refresh
         // token kept across a change of provider or client would later be posted to
@@ -919,7 +1053,10 @@ impl Upstream {
         }
 
         self.save_oauth_configuration(mcp, &context, &client, &redirect_uri, registered)?;
-        self.save_oauth_step(mcp, &basis).await?;
+        let saved = mcp
+            .save_if_start_holds(&*self.core.db, &basis, requested_scopes.as_deref())
+            .await?;
+        self.finish_oauth_step(mcp, saved).await?;
         start_oauth_session(
             session,
             mcp,
@@ -1003,6 +1140,7 @@ impl Upstream {
         let metadata = self
             .metadata_for_authorization_server(mcp, &oauth.authorization_server_url, &endpoints)
             .await?;
+        require_https_for_client_secret(&metadata, &client)?;
         let resource = resource_for_mcp(mcp, oauth.resource.as_deref())?;
         let resource = resource_url(resource.as_deref())?;
         let tokens = exchange_authorization(
@@ -1019,6 +1157,8 @@ impl Upstream {
         )
         .await?;
 
+        // Never keep the scopes of an earlier authorization for these tokens.
+        mcp.oauth_scopes = None;
         self.save_oauth_tokens(
             mcp,
             IssuedTokens {
@@ -1030,6 +1170,7 @@ impl Upstream {
             },
         );
         // Signed in, not tested yet: the caller tests it next.
+        mcp.forget_oauth_challenge();
         mcp.mark_untested();
         self.save_oauth_step(mcp, &basis).await?;
         Ok(())
@@ -1052,12 +1193,17 @@ impl Upstream {
         mcp: &mut Mcp,
         basis: &McpOauthBasis,
     ) -> Result<(), UpstreamError> {
-        if mcp.save_if_basis_holds(&*self.core.db, basis).await? {
+        let saved = mcp.save_if_basis_holds(&*self.core.db, basis).await?;
+        self.finish_oauth_step(mcp, saved).await
+    }
+
+    async fn finish_oauth_step(&self, mcp: &mut Mcp, saved: bool) -> Result<(), UpstreamError> {
+        if saved {
             return Ok(());
         }
         let _ = self.reload(mcp).await;
         Err(UpstreamError::Superseded(
-            "The MCP was changed while its OAuth sign-in was running (its address, its network or its sign-in), so the result was dropped. Connect it again".to_owned(),
+            "The MCP was changed while its OAuth sign-in was running (its address, its network, its scopes or its sign-in), so the result was dropped. Connect it again".to_owned(),
         ))
     }
 
@@ -1157,7 +1303,18 @@ impl Upstream {
             return Ok(());
         }
         let basis = mcp.oauth_basis();
+        self.renew_oauth_access_token(&mut mcp, &basis)
+            .await
+            .map_err(|error| error.of_renewal(basis))
+    }
 
+    /// Renew the access token of the sign-in `basis`, which is the one of
+    /// `mcp`, unless it is fresh or nothing renews it.
+    async fn renew_oauth_access_token(
+        &self,
+        mcp: &mut Mcp,
+        basis: &McpOauthBasis,
+    ) -> Result<(), UpstreamError> {
         let refresh = self.core.decrypt_secret(mcp.oauth_refresh_token.as_deref());
         let is_fresh = mcp
             .oauth_token_expires_at
@@ -1168,10 +1325,10 @@ impl Upstream {
                 return Ok(());
             };
             let tokens = self
-                .request_builtin_tokens(&mcp, BuiltinGrant::RefreshToken(refresh.clone()))
+                .request_builtin_tokens(mcp, BuiltinGrant::RefreshToken(refresh.clone()))
                 .await?;
             self.save_oauth_tokens(
-                &mut mcp,
+                mcp,
                 IssuedTokens {
                     access_token: tokens.access_token,
                     refresh_token: tokens.refresh_token.or(Some(refresh)),
@@ -1180,12 +1337,12 @@ impl Upstream {
                     scope: None,
                 },
             );
-            self.save_oauth_step(&mut mcp, &basis).await?;
+            self.save_oauth_step(mcp, basis).await?;
             return Ok(());
         }
 
-        let client = self.client_information_from_mcp(&mcp);
-        let authorization_server_url = saved_issuer(&mcp)?.filter(|issuer| !issuer.is_empty());
+        let client = self.client_information_from_mcp(mcp);
+        let authorization_server_url = saved_issuer(mcp)?.filter(|issuer| !issuer.is_empty());
         let (Some(refresh), Some(client), Some(authorization_server_url)) =
             (refresh, client, authorization_server_url)
         else {
@@ -1198,11 +1355,12 @@ impl Upstream {
 
         // The token endpoint is discovered again for every refresh, so it is checked
         // again as well, as is the saved resource indicator.
-        let endpoints = self.oauth_endpoints_for(&mcp).await?;
+        let endpoints = self.oauth_endpoints_for(mcp).await?;
         let metadata = self
-            .metadata_for_authorization_server(&mcp, &authorization_server_url, &endpoints)
+            .metadata_for_authorization_server(mcp, &authorization_server_url, &endpoints)
             .await?;
-        let resource = resource_for_mcp(&mcp, mcp.oauth_resource.as_deref())?;
+        require_https_for_client_secret(&metadata, &client)?;
+        let resource = resource_for_mcp(mcp, mcp.oauth_resource.as_deref())?;
         let resource = resource_url(resource.as_deref())?;
         let tokens = refresh_authorization(
             &endpoints,
@@ -1217,7 +1375,7 @@ impl Upstream {
         .await?;
 
         self.save_oauth_tokens(
-            &mut mcp,
+            mcp,
             IssuedTokens {
                 access_token: tokens.access_token,
                 refresh_token: tokens.refresh_token,
@@ -1226,7 +1384,7 @@ impl Upstream {
                 scope: tokens.scope,
             },
         );
-        self.save_oauth_step(&mut mcp, &basis).await?;
+        self.save_oauth_step(mcp, basis).await?;
         Ok(())
     }
 }

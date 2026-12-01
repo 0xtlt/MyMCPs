@@ -4,6 +4,10 @@ Notable project changes are recorded here in English. Sections are organized by 
 
 ## 2026-12-01
 
+### Added
+
+- **Custom OAuth client** of an HTTP MCP: the edit dialog takes the Client ID, Client Secret and scopes of an OAuth client, for providers without automatic client registration such as Google, and shows the redirect URI to allow. The scopes entered are kept apart from those the provider grants.
+
 ### Changed
 
 - Released version [0.6.1](https://github.com/0xtlt/MyMCPs/releases/tag/v0.6.1).
@@ -14,6 +18,15 @@ Notable project changes are recorded here in English. Sections are organized by 
 
 - **Image**: install `libatomic1` in the Debian runtime image so Node.js 26 (`node`) starts cleanly for npm MCPs.
 - **CLI release workflow**: switch macOS CLI builds from retired `macos-14` to `macos-latest`.
+- **OAuth sign-in on tool calls**: HTTP MCPs with **Auto** authentication whose server lists its tools to anyone and only asks for an account when one is called, such as Google's hosted Gmail MCP, can be connected. A tool call answered HTTP 401, or a sign-in the provider no longer renews (`invalid_grant`), makes the MCP wait for its sign-in, **Test connection** no longer reports such an MCP as ready, and **Connect** or **Re-authorize** is offered. **Test connection** also detects a server that offers OAuth before any call is refused. **Connect** finds the provider by the metadata the refused call names, and otherwise at the well-known locations. The `Bearer` challenge is found among those of other schemes, without the parameters of a scheme that follows it, and a renewal that fails after a new sign-in does not affect it.
+- **Agents** are told when a call fails for want of a sign-in or because saved credentials were refused, instead of only `Upstream tool call failed`.
+- **Google sign-in of HTTP MCPs** asks for offline access, so it is renewed instead of ending after an hour.
+
+### Security
+
+- **OAuth Client Secrets** of HTTP MCPs are only sent to an HTTPS token endpoint, and one typed in a form that is refused is no longer sent back to the browser.
+- **OAuth metadata URLs** named by a refused request are neither saved, requested nor shown when they carry a credential.
+- **Refused upstream requests** (HTTP 401): credentials in the answer are redacted before it is shortened, so a part of one is no longer shown.
 
 ## 2026-11-28
 

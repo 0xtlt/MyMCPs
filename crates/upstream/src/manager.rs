@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 
-use mymcps_core::models::{Mcp, McpAuthType, McpTransport, ProbeOutcome};
-use mymcps_core::redaction::sanitize_mcp_diagnostic;
+use mymcps_core::models::{Mcp, McpAuthType, McpOauthSupport, McpTransport, ProbeOutcome};
+use mymcps_core::redaction::{sanitize_mcp_diagnostic, url_carries_credentials};
 use mymcps_mcp::client::ClientError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use url::Url;
 
 use crate::Upstream;
 use crate::approvals::with_approval_notes;
@@ -135,6 +136,12 @@ impl Upstream {
     /// An HTTP or npm MCP has [`Mcp::tool_timeout`] to answer the call, after
     /// it connected or started. Without an answer by then the call fails with
     /// [`UpstreamError::ToolTimeout`].
+    ///
+    /// A server that answers HTTP 401 fails it with
+    /// [`UpstreamError::Unauthorized`], and the MCP then waits for an OAuth
+    /// sign-in when it signs in by itself: a server may list its tools to
+    /// anyone and only ask for an account when one is called, which no test
+    /// of the connection shows.
     pub async fn call_tool(
         &self,
         mcp: &mut Mcp,
@@ -146,18 +153,40 @@ impl Upstream {
         match mcp.transport {
             McpTransport::Builtin => Ok(self.call_builtin_tool(mcp, tool_name, arguments).await?),
             McpTransport::Http => {
-                let connected = self.connect_http_upstream(mcp).await?;
+                let connected = match self.connect_http_upstream(mcp).await {
+                    Ok(connected) => connected,
+                    Err(error) => {
+                        self.note_refused_call(mcp, &error, None).await;
+                        return Err(error);
+                    }
+                };
                 let result = connected
                     .client
                     .call_tool_within(tool_name, Some(arguments.unwrap_or_default()), timeout)
                     .await;
                 connected.close().await;
-                result.map_err(|error| match &error {
-                    ClientError::Mcp(answer) if answer.is_timeout_after(timeout) => {
-                        timed_out(McpTransport::Http)
+                match result {
+                    Ok(result) => {
+                        if result.get("isError") != Some(&Value::Bool(true)) {
+                            self.note_accepted_call(mcp, tool_name).await;
+                        }
+                        Ok(result)
                     }
-                    _ => error.into(),
-                })
+                    Err(ClientError::Mcp(answer)) if answer.is_timeout_after(timeout) => {
+                        Err(timed_out(McpTransport::Http))
+                    }
+                    Err(error) if error.is_unauthorized() => {
+                        let (error, resource_metadata_url) =
+                            self.unauthorized_call(&connected, mcp);
+                        let challenge = ToolChallenge {
+                            tool_name,
+                            resource_metadata_url,
+                        };
+                        self.note_refused_call(mcp, &error, Some(challenge)).await;
+                        Err(error)
+                    }
+                    Err(error) => Err(error.into()),
+                }
             }
             McpTransport::Npm => self
                 .node
@@ -172,15 +201,156 @@ impl Upstream {
         }
     }
 
+    fn holds_access_token(&self, mcp: &Mcp) -> bool {
+        self.core
+            .decrypt_secret(mcp.oauth_access_token.as_deref())
+            .is_some()
+    }
+
+    /// Why an MCP that signs in by itself was refused, as its dialog says it.
+    fn refused_sign_in_reason(&self, mcp: &Mcp, error: &UpstreamError) -> String {
+        match error {
+            UpstreamError::Unauthorized(details) => {
+                self.diagnostic(&format!("OAuth token rejected. {details}"), mcp)
+            }
+            error if error.is_refused_refresh() => self.diagnostic(
+                &format!("The OAuth provider refused to renew the sign-in (invalid_grant). Re-authorize this MCP. {error}"),
+                mcp,
+            ),
+            _ => "OAuth token was rejected by the MCP server (HTTP 401). Re-authorize this MCP."
+                .to_owned(),
+        }
+    }
+
+    /// Whether a failure is of the sign-in that is saved now. A renewal can
+    /// fail once another sign-in took the place of the one it renews: `mcp`
+    /// is then read again, and what failed says nothing of it.
+    async fn fails_saved_sign_in(&self, mcp: &mut Mcp, error: &UpstreamError) -> bool {
+        let UpstreamError::Renewal { basis, .. } = error else {
+            return true;
+        };
+        // A caller that waited for the renewal of another can hold a row
+        // older than the one that was renewed.
+        mcp.oauth_basis() == **basis
+            || (self.reload(mcp).await.is_ok() && mcp.oauth_basis() == **basis)
+    }
+
+    /// Save that a tool call was refused for want of an OAuth sign-in.
+    /// `challenge`: the server had answered the handshake, so that a test
+    /// of the connection would not find it.
+    async fn note_refused_call(
+        &self,
+        mcp: &mut Mcp,
+        error: &UpstreamError,
+        challenge: Option<ToolChallenge<'_>>,
+    ) {
+        if mcp.auth_type != McpAuthType::Auto
+            || !error.is_sign_in_refused()
+            || !self.fails_saved_sign_in(mcp, error).await
+        {
+            return;
+        }
+        let basis = mcp.probe_basis();
+        let known = |mcp: &Mcp| {
+            (
+                mcp.health(),
+                mcp.oauth_support,
+                mcp.oauth_challenged_tool.clone(),
+                mcp.oauth_resource_metadata_url.clone(),
+            )
+        };
+        let before = known(mcp);
+        mcp.mark_probed(ProbeOutcome::SignInRefused {
+            held_token: self.holds_access_token(mcp),
+            reason: self.refused_sign_in_reason(mcp, error),
+        });
+        let challenged_tool = challenge.as_ref().map(|challenge| challenge.tool_name);
+        if let Some(tool_name) = challenged_tool {
+            mcp.challenge_oauth(tool_name);
+        }
+        let metadata_url = challenge
+            .and_then(|challenge| challenge.resource_metadata_url)
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .filter(|url| !url_carries_credentials(&self.core.encryption, url, mcp))
+            .map(String::from)
+            .filter(|url| url.len() <= MAX_RESOURCE_METADATA_URL_BYTES);
+        if metadata_url.is_some() {
+            mcp.oauth_resource_metadata_url = metadata_url;
+        }
+        // Every call of an MCP nobody connected yet ends here.
+        if known(mcp) != before {
+            let saved = mcp
+                .save_refused_call(&*self.core.db, &basis, challenged_tool.is_some())
+                .await;
+            // The refusal is of a sign-in that is no longer the saved one.
+            if matches!(saved, Ok(false)) {
+                let _ = self.reload(mcp).await;
+            }
+            log_call_outcome(mcp.id, saved);
+        }
+    }
+
+    /// Save that the tool whose call was refused is accepted after all. A
+    /// call of another tool says nothing of it: a server may serve some of
+    /// its tools to anyone.
+    async fn note_accepted_call(&self, mcp: &mut Mcp, tool_name: &str) {
+        if mcp.auth_type != McpAuthType::Auto
+            || mcp.oauth_support != Some(McpOauthSupport::Challenged)
+            || mcp.oauth_challenged_tool.as_deref() != Some(tool_name)
+        {
+            return;
+        }
+        let basis = mcp.probe_basis();
+        mcp.forget_oauth_challenge();
+        mcp.mark_probed(ProbeOutcome::Reached);
+        let saved = mcp.save_probe_result(&*self.core.db, &basis).await;
+        log_call_outcome(mcp.id, saved);
+    }
+
+    /// What a test that reached an MCP that signs in by itself says of its
+    /// sign-in: listing the tools does not show whether calling them is
+    /// refused. Looks for the provider of one that holds no sign-in, and
+    /// keeps what a tool call showed.
+    async fn reached_by_itself(&self, mcp: &mut Mcp, held_token: bool) -> ProbeOutcome {
+        if !held_token {
+            match self.offers_oauth(mcp).await {
+                Some(true) => {
+                    mcp.oauth_support.get_or_insert(McpOauthSupport::Offered);
+                }
+                // A server that stopped offering a sign-in. One that refused
+                // a call need not publish the metadata where it is looked for.
+                Some(false) if mcp.oauth_support == Some(McpOauthSupport::Offered) => {
+                    mcp.oauth_support = None;
+                }
+                Some(false) | None => {}
+            }
+        }
+        if mcp.oauth_support != Some(McpOauthSupport::Challenged) {
+            return ProbeOutcome::Reached;
+        }
+        let health = mcp.health();
+        ProbeOutcome::SignInRefused {
+            held_token,
+            reason: health
+                .reason()
+                .filter(|_| health.awaits_sign_in())
+                .unwrap_or("The MCP server lists its tools, but refused a tool call with the saved sign-in (HTTP 401). Re-authorize this MCP.")
+                .to_owned(),
+        }
+    }
+
     /// Listing built-in tools is local, so health comes from one authenticated
-    /// provider request instead.
-    async fn probe_builtin(&self, mcp: &mut Mcp, held_token: bool) -> ProbeOutcome {
-        match self.verify_builtin(mcp).await {
+    /// provider request instead. `None` as for
+    /// [`probe_connection`](Self::probe_connection).
+    async fn probe_builtin(&self, mcp: &mut Mcp, held_token: bool) -> Option<ProbeOutcome> {
+        Some(match self.verify_builtin(mcp).await {
             Ok(()) => ProbeOutcome::Reached,
+            Err(error) if error.is_superseded() => return None,
+            Err(error) if !self.fails_saved_sign_in(mcp, &error).await => return None,
             // Connect only repairs an OAuth sign-in. A rejected password is
             // an error to fix in the form.
             Err(error)
-                if error.is_authorization_error()
+                if error.is_builtin_authorization_error()
                     && self
                         .builtin_mcp(mcp.builtin_key.as_deref())
                         .is_some_and(|definition| definition.oauth().is_some()) =>
@@ -191,15 +361,19 @@ impl Upstream {
                 }
             }
             Err(error) => ProbeOutcome::Failed(self.diagnostic(&error, mcp)),
-        }
+        })
     }
 
     /// What connecting to an HTTP or npm MCP found. `None`: a renewal of its
-    /// sign-in was dropped because the MCP changed meanwhile, which says
-    /// nothing of the MCP as it is now.
+    /// sign-in was dropped or failed and the MCP changed meanwhile, which
+    /// says nothing of the MCP as it is now.
     async fn probe_connection(&self, mcp: &mut Mcp, held_token: bool) -> Option<ProbeOutcome> {
         Some(match self.probe(mcp).await {
             Err(error) if error.is_superseded() => return None,
+            Err(error) if !self.fails_saved_sign_in(mcp, &error).await => return None,
+            Ok(_) if mcp.transport == McpTransport::Http && mcp.auth_type == McpAuthType::Auto => {
+                self.reached_by_itself(mcp, held_token).await
+            }
             Ok(_) => ProbeOutcome::Reached,
             // Only an MCP that signs in by itself can be given a sign-in by
             // Connect. A static credential that is refused is an error to
@@ -207,15 +381,12 @@ impl Upstream {
             Err(error)
                 if mcp.transport == McpTransport::Http
                     && mcp.auth_type == McpAuthType::Auto
-                    && error.is_unauthorized() =>
+                    && error.is_sign_in_refused() =>
             {
-                let reason = if let UpstreamError::Unauthorized(details) = &error {
-                    self.diagnostic(&format!("OAuth token rejected. {details}"), mcp)
-                } else {
-                    "OAuth token was rejected by the MCP server (HTTP 401). Re-authorize this MCP."
-                        .to_owned()
-                };
-                ProbeOutcome::SignInRefused { held_token, reason }
+                ProbeOutcome::SignInRefused {
+                    held_token,
+                    reason: self.refused_sign_in_reason(mcp, &error),
+                }
             }
             Err(error) => ProbeOutcome::Failed(self.diagnostic(&error, mcp)),
         })
@@ -234,17 +405,14 @@ impl Upstream {
     /// Fails only when the row cannot be saved.
     pub async fn test_and_update_status(&self, mcp: &mut Mcp) -> Result<(), UpstreamError> {
         let basis = mcp.probe_basis();
-        let held_token = self
-            .core
-            .decrypt_secret(mcp.oauth_access_token.as_deref())
-            .is_some();
+        let held_token = self.holds_access_token(mcp);
         let outcome = if mcp.transport == McpTransport::Builtin {
             self.probe_builtin(mcp, held_token).await
         } else {
-            match self.probe_connection(mcp, held_token).await {
-                Some(outcome) => outcome,
-                None => return Ok(()),
-            }
+            self.probe_connection(mcp, held_token).await
+        };
+        let Some(outcome) = outcome else {
+            return Ok(());
         };
         mcp.mark_probed(outcome);
         let basis = basis.after_renewal(mcp);
@@ -257,6 +425,24 @@ impl Upstream {
             let _ = self.reload(mcp).await;
         }
         Ok(())
+    }
+}
+
+/// The longest URL of protected resource metadata that is kept.
+const MAX_RESOURCE_METADATA_URL_BYTES: usize = 2048;
+
+/// A tool call that a server answered HTTP 401 after the handshake.
+struct ToolChallenge<'a> {
+    tool_name: &'a str,
+    /// Where the answer said the protected resource metadata is.
+    resource_metadata_url: Option<Url>,
+}
+
+/// What a call showed is not saved when the MCP changed while it ran. The
+/// call has its answer either way.
+fn log_call_outcome(mcp_id: i64, saved: Result<bool, sqlx::Error>) {
+    if let Err(error) = saved {
+        tracing::warn!(%error, mcp_id, "Could not save what a tool call showed");
     }
 }
 

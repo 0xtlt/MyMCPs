@@ -90,9 +90,15 @@ On the OAuth consent screen, a team admin or owner can tick **Allow this agent t
 
 ### Upstream OAuth MCPs
 
-For providers that support MCP OAuth discovery and dynamic client registration, choose **OAuth** when adding the server, save it, then select **Connect OAuth**. Set `APP_URL` to the instance's public HTTPS URL so callback URLs are generated correctly.
+For providers that support MCP OAuth discovery and dynamic client registration, keep **Auto** when adding the server, save it, then select **Connect**. Set `APP_URL` to the instance's public HTTPS URL so callback URLs are generated correctly.
 
 A provider without dynamic client registration that reads Client ID Metadata Documents (ElevenLabs, for one) is connected the same way: MyMCPs names itself by the document it serves at `APP_URL/oauth/client-metadata.json`, which the provider fetches. That needs `APP_URL` to be an HTTPS address the provider can reach, so it does not work from `localhost`.
+
+A provider with neither, such as Google (`https://gmailmcp.googleapis.com/mcp/v1`), needs your own OAuth client:
+
+1. Create one with the provider that allows the redirect URI `APP_URL/mcps/oauth/callback`. For Google, it is a **Web application** client in a Google Cloud project with the API enabled.
+2. In the MCP's edit dialog, open **Custom OAuth client**, enter its Client ID, Client Secret and, if needed, scopes, and save.
+3. Select **Connect**.
 
 The Figma remote MCP (`https://mcp.figma.com/mcp`) only registers client names on its first-party allowlist, and only with a localhost redirect. MyMCPs detects that URL and registers as `Codex` there automatically. **Connect** opens Figma in a new tab; after you approve access, that tab lands on a `http://localhost:…/callback?code=…` address that fails to load. Copy it from the address bar and paste it into **Callback address** in the MCP's edit dialog. Later requests to that host are also sent as Codex. This depends on Figma's allowlist and can stop working if Figma tightens it.
 

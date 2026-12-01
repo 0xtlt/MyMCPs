@@ -294,6 +294,7 @@ async fn run(call: &Value, fetch: &Replay<'_>) -> Result<Value, Error> {
                 &url(call, "serverUrl").unwrap(),
                 ServerInfoOptions {
                     resource_metadata_url: url(call, "resourceMetadataUrl"),
+                    ..Default::default()
                 },
             )
             .await?;
@@ -316,6 +317,7 @@ async fn run(call: &Value, fetch: &Replay<'_>) -> Result<Value, Error> {
                 &server_url,
                 ServerInfoOptions {
                     resource_metadata_url: params.resource_metadata_url.clone(),
+                    ..Default::default()
                 },
             )
             .await?;
@@ -457,11 +459,34 @@ fn describe(error: &Error) -> Value {
 #[tokio::test]
 async fn makes_the_requests_of_the_sdk_and_ends_as_it_does() {
     let fixture: Value = serde_json::from_str(include_str!("fixtures/scenarios.json")).unwrap();
-    let cases = fixture["cases"].as_array().unwrap();
+    let mut cases = fixture["cases"].as_array().unwrap().clone();
     assert!(cases.len() > 400);
+    // The port departs from the SDK on purpose: it reads the `Bearer`
+    // challenge another scheme or a run of spaces hides from the SDK, and
+    // leaves the parameters of a scheme that follows to that one.
+    const NAMED: &str = "https://mcp.example/meta/prm";
+    const WELL_KNOWN: &str = "https://mcp.example/.well-known/oauth-protected-resource/mcp";
+    let mut departs = |name: &str, requested: &str, param: &str, value: Value| {
+        let departure = cases
+            .iter_mut()
+            .find(|case| case["name"] == format!("after a 401: {name}"))
+            .unwrap();
+        departure["requests"][1]["url"] = json!(requested);
+        departure["returned"]["params"][param] = value;
+    };
+    let metadata = "resourceMetadataUrl";
+    departs("two header fields", NAMED, metadata, json!(NAMED));
+    departs("two spaces after the scheme", NAMED, metadata, json!(NAMED));
+    departs(
+        "two header fields, Bearer first",
+        WELL_KNOWN,
+        metadata,
+        Value::Null,
+    );
+    departs("a value before the comma", WELL_KNOWN, "error", Value::Null);
 
     let mut failures = Vec::new();
-    for case in cases {
+    for case in &cases {
         let name = case["name"].as_str().unwrap();
         let call = &case["call"];
         let replay = Replay::new(case["requests"].as_array().unwrap());

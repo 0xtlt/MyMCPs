@@ -101,7 +101,7 @@ fn external_link(href: &str, label: &str) -> Markup {
 }
 
 /// A value to enter on the provider's site, with a button that copies it.
-fn copy_field(label: &str, value: &str, copy_label: &str) -> Markup {
+pub(super) fn copy_field(label: &str, value: &str, copy_label: &str) -> Markup {
     html! {
         div class="field" {
             span class="field__label" { (label) }
@@ -395,7 +395,6 @@ fn shared_client_fields(fields: &BuiltinFields, oauth: &OauthGuide) -> Markup {
             .render())
         (Field::new(format!("{prefix}-client-secret"), "oauthClientSecret", html! { "Client Secret" })
             .password()
-            .value(&values.oauth_client_secret)
             .help(html! { "Encrypted at rest and only sent to the provider." })
             .error(form.error("oauthClientSecret"))
             .render())
@@ -469,7 +468,6 @@ fn oauth_steps(fields: &BuiltinFields, guide: &SetupGuide, oauth: &OauthGuide) -
                 .render())
             (Field::new(format!("{prefix}-client-secret"), "oauthClientSecret", secret_label)
                 .password()
-                .value(&values.oauth_client_secret)
                 .help(html! { "Encrypted at rest and only sent to the provider." })
                 .error(form.error("oauthClientSecret"))
                 .render())

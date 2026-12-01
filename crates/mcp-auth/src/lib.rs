@@ -164,7 +164,7 @@ pub use client::{
 pub use discovery::{
     AuthorizationServerMetadataOptions, DiscoveryUrl, LATEST_PROTOCOL_VERSION, OAuthServerInfo,
     ProtectedResourceMetadataOptions, ServerInfoOptions, WwwAuthenticateParams,
-    build_discovery_urls, discover_authorization_server_metadata,
+    advertised_resource_metadata, build_discovery_urls, discover_authorization_server_metadata,
     discover_oauth_protected_resource_metadata, discover_oauth_server_info,
     extract_www_authenticate_params,
 };

@@ -24,7 +24,7 @@ pub use instance_setting::{GatewayToolMode, InstanceSetting, McpLogLevel};
 pub use invite::Invite;
 pub use mcp::{
     AWAITING_SIGN_IN_ERROR, DEFAULT_TOOL_TIMEOUT_SECONDS, Mcp, McpAuthType, McpHealth,
-    McpOauthBasis, McpProbeBasis, McpStatus, McpTransport, ProbeOutcome,
+    McpOauthBasis, McpOauthSupport, McpProbeBasis, McpStatus, McpTransport, ProbeOutcome,
 };
 pub use mcp_call_log::{CallErrorCategory, CallOutcome, McpCallLog};
 pub use oauth::{OauthAuthorizationCode, OauthClient};

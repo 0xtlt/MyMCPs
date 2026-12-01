@@ -6,6 +6,7 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
+use url::Url;
 
 use crate::crypto::Encryption;
 use crate::models::Mcp;
@@ -319,6 +320,73 @@ pub fn sanitize_mcp_diagnostic_with<'a>(
     sanitize_diagnostic_with(raw, limit, sensitive)
 }
 
+/// Whether a URL an upstream chose carries a credential: a saved one of this
+/// MCP, however the URL writes it, or anything shaped like one. It is what
+/// [`sanitize_mcp_diagnostic`] would redact, so such a URL is neither saved
+/// nor requested.
+pub fn url_carries_credentials(encryption: &Encryption, url: &Url, mcp: &Mcp) -> bool {
+    let readings = url_readings(url.as_str());
+    contain_secret(&readings, &known_secret_variants(encryption, mcp))
+        || readings
+            .iter()
+            .any(|text| redact_pattern_credentials(text, false) != *text)
+}
+
+/// Whether a text an upstream sent still carries a saved credential of this
+/// MCP once those [`sanitize_mcp_diagnostic`] recognises are gone: one that
+/// is escaped in part, which no exact replacement finds.
+pub fn carries_escaped_credentials(encryption: &Encryption, text: &str, mcp: &Mcp) -> bool {
+    let variants = known_secret_variants(encryption, mcp);
+    let mut rest = text.to_owned();
+    for secret in &variants {
+        if rest.contains(secret) {
+            rest = rest.replace(secret, "\0");
+        }
+    }
+    contain_secret(&url_readings(&rest), &variants)
+}
+
+fn known_secret_variants(encryption: &Encryption, mcp: &Mcp) -> Vec<String> {
+    let known = mcp_sensitive_values(encryption, mcp);
+    exact_secret_variants(known.iter().map(String::as_str))
+}
+
+/// A text as it is written, as its escapes read, and as the form it can be
+/// reads: a query (`Url::query_pairs`) writes a space as `+`, which is not
+/// what an escaped `+` is.
+fn url_readings(written: &str) -> [String; 4] {
+    let decoded = percent_decode(written);
+    let spaced = decoded.replace('+', " ");
+    let form = percent_decode(&written.replace('+', " "));
+    [written.to_owned(), decoded, spaced, form]
+}
+
+/// In any case: a URL lowercases its host, and writes escapes in either.
+fn contain_secret(texts: &[String], secrets: &[String]) -> bool {
+    let secrets: Vec<String> = secrets.iter().map(|secret| secret.to_lowercase()).collect();
+    texts.iter().any(|text| {
+        let lowercased = text.to_lowercase();
+        secrets.iter().any(|secret| lowercased.contains(secret))
+    })
+}
+
+/// Every escape of a URL decoded. Anything malformed stays as written.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = bytes
+            .get(index + 1..index + 3)
+            .filter(|_| bytes[index] == b'%')
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        decoded.push(escaped.unwrap_or(bytes[index]));
+        index += if escaped.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -470,6 +538,65 @@ mod tests {
             assert!(!sanitized.contains(leaked), "{leaked} in {sanitized}");
         }
         assert!(sanitized.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn finds_credentials_in_a_url_however_it_writes_them() {
+        let encryption = Encryption::new(TEST_APP_KEY);
+        let encrypted = |value| encrypt_secret(&encryption, Some(value));
+        let mcp = Mcp {
+            oauth_access_token: encrypted("Opaque/Access+Value é"),
+            oauth_client_secret: encrypted("ClientValue"),
+            oauth_refresh_token: encrypted("form one+two&three"),
+            ..Default::default()
+        };
+        let carries =
+            |url: &str| url_carries_credentials(&encryption, &Url::parse(url).unwrap(), &mcp);
+        for url in [
+            "https://meta.example/Opaque/Access+Value%20%C3%A9",
+            "https://meta.example/?q=Opaque%2FAccess%2BValue+%C3%A9",
+            "https://meta.example/%4fpaque%2faccess%2bvalue%20%c3%a9",
+            "https://meta.example/%zz?q=%43lientValue",
+            // A form, where `+` is a space and `%2B` is not.
+            "https://meta.example/?q=%66orm+one%2Btwo%26three",
+            "https://meta.example/?%66orm+one%2btwo%26three=x",
+            "https://meta.example/?q=%66orm%20one%2Btwo%26three",
+            "https://ClientValue.meta.example/",
+            "https://meta.example/#ClientValue",
+            // Shaped like one.
+            "https://user:pass@meta.example/",
+            "https://meta.example/?access_token=anything",
+            "https://meta.example/?access%5Ftoken%3Danything",
+        ] {
+            assert!(carries(url), "{url}");
+        }
+        for url in [
+            "https://meta.example/.well-known/oauth-protected-resource/mcp",
+            "https://meta.example:8443/mcp?resource=gmail&version=1",
+            "http://[::1]:8080/%zz",
+        ] {
+            assert!(!carries(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn finds_the_credentials_a_text_escapes_in_part() {
+        let encryption = Encryption::new(TEST_APP_KEY);
+        let mcp = Mcp {
+            oauth_access_token: encrypt_secret(&encryption, Some("opaque value+x")),
+            ..Default::default()
+        };
+        let carries = |text: &str| carries_escaped_credentials(&encryption, text, &mcp);
+        for text in [
+            r#"Bearer error_uri="https://meta.example/%6Fpaque%20value%2Bx""#,
+            "see https://meta.example/?q=%6fpaque+value%2bx",
+        ] {
+            assert!(carries(text), "{text}");
+        }
+        // An exact one is replaced where it is, and the rest is kept.
+        for text in ["said opaque value+x, 100%", "Bearer realm=\"a+b\""] {
+            assert!(!carries(text), "{text}");
+        }
     }
 
     #[test]

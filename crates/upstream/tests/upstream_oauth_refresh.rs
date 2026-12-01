@@ -192,7 +192,11 @@ async fn shares_refresh_failures_then_releases_the_failed_operation_for_a_later_
     // Every caller is told why the one renewal failed.
     for result in &results {
         let error = result.as_ref().unwrap_err();
-        assert!(matches!(error, UpstreamError::OAuth(_)), "{error:?}");
+        assert!(
+            matches!(error, UpstreamError::Renewal { error, .. } if matches!(**error, UpstreamError::OAuth(_))),
+            "{error:?}"
+        );
+        assert!(!error.is_refused_refresh());
     }
     // Nobody goes on with the token that could not be renewed, and it stays saved.
     for caller in &callers {
