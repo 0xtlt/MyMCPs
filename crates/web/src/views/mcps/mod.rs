@@ -156,7 +156,7 @@ impl McpView {
             has_oauth_client_secret: (builtin || mcp.entered_oauth_client().is_some())
                 && is_set(&mcp.oauth_client_secret),
             oauth_requested_scopes: mcp.oauth_requested_scopes.clone(),
-            provider_credential_id: mcp.provider_credential_id.filter(|_| builtin),
+            provider_credential_id: mcp.provider_credential_id,
             builtin_username: mcp.builtin_username.clone().filter(|_| builtin),
             has_builtin_password: is_set(&mcp.builtin_password),
             builtin_permissions: words(&mcp.builtin_permissions),

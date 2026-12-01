@@ -7,6 +7,7 @@ Notable project changes are recorded here in English. Sections are organized by 
 ### Added
 
 - **Custom OAuth client** of an HTTP MCP: the edit dialog takes the Client ID, Client Secret and scopes of an OAuth client, for providers without automatic client registration such as Google, and shows the redirect URI to allow. The scopes entered are kept apart from those the provider grants.
+- **Saved OAuth clients** of the **Credentials** page can be selected for an HTTP MCP with **Auto** authentication, under **Custom OAuth client**. A change of the saved client applies to every MCP that uses it.
 
 ### Changed
 

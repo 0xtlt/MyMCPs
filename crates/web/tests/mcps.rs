@@ -13,14 +13,15 @@ mod mcps_support;
 use http::StatusCode;
 use mcps_support::*;
 use mymcps_core::models::{
-    InstanceSetting, Mcp, McpAuthType, McpOauthSupport, McpStatus, McpTransport, User,
+    InstanceSetting, Mcp, McpAuthType, McpOauthSupport, McpStatus, McpTransport,
+    ProviderCredential, User,
 };
 use mymcps_core::secrets::{EnvironmentInput, merge_environment};
 use mymcps_node::{NodeRunner, NodeRuntime};
 use mymcps_upstream::Upstream;
 use mymcps_web::AppState;
 use mymcps_web::state::builtins;
-use mymcps_web::testing::factories::{create_admin, create_mcp, create_member};
+use mymcps_web::testing::factories::{create_admin, create_mcp, create_member, create_team};
 use mymcps_web::testing::{TestApp, TestResponse};
 use serde_json::json;
 
@@ -1608,6 +1609,279 @@ async fn reopens_the_dialog_once_an_oauth_client_was_entered() {
             "{fields:?}"
         );
     }
+}
+
+/// A saved OAuth client of a team, with the secret "saved-secret".
+async fn save_credential(app: &TestApp, admin: &User, team_id: i64) -> ProviderCredential {
+    let mut credential = ProviderCredential {
+        team_id,
+        provider: "google".into(),
+        name: "Workspace".into(),
+        client_id: "saved-client".into(),
+        client_secret: encrypt(app, "saved-secret").unwrap(),
+        created_by: admin.id,
+        ..Default::default()
+    };
+    credential.insert(&*app.core.db).await.unwrap();
+    credential
+}
+
+/// An MCP that offers a sign-in, not linked to a saved OAuth client.
+async fn gmail_mcp(app: &TestApp, admin: &User) -> Mcp {
+    create_mcp(app, admin.id, |mcp| {
+        mcp.name = "Gmail".into();
+        mcp.http_url = Some("https://gmail.example/mcp".into());
+        mcp.oauth_support = Some(McpOauthSupport::Offered);
+        mcp.oauth_redirect_uri = Some("https://old.example/cb".into());
+    })
+    .await
+}
+
+async fn save_gmail(app: &TestApp, admin: &User, id: i64, fields: &[(&str, &str)]) -> TestResponse {
+    let mut form = http_form(&[("name", "Gmail"), ("httpUrl", "https://gmail.example/mcp")]);
+    for (name, value) in fields {
+        form.retain(|(existing, _)| existing != name);
+        form.push((name, value));
+    }
+    from_script(app.put(&format!("/mcps/{id}")))
+        .login_as(admin)
+        .csrf()
+        .form(&form)
+        .send()
+        .await
+}
+
+async fn sign_in_gmail(app: &TestApp, id: i64) {
+    let mut mcp = find_mcp(app, id).await;
+    mcp.oauth_access_token = encrypt(app, "token");
+    mcp.save(&*app.core.db).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_http_mcp_uses_a_saved_oauth_client() {
+    let app = app_with_an_open_listing().await;
+    let admin = create_admin(&app).await;
+    let mcp = gmail_mcp(&app, &admin).await;
+    // Nothing to select yet.
+    let dialog = edit_dialog(&app, &admin, mcp.id).await;
+    assert!(!dialog.contains("httpCredentialId"));
+
+    let credential = save_credential(&app, &admin, mcp.team_id).await;
+    let id = credential.id.to_string();
+    let dialog = edit_dialog(&app, &admin, mcp.id).await;
+    assert!(dialog.contains(&format!(
+        "<option value=\"\">Enter manually</option><option value=\"{id}\">Workspace (Google)</option>"
+    )));
+    assert!(dialog.contains("aria-controls=\"edit-mcp-oauth-client\""));
+
+    let chosen = [("httpCredentialId", id.as_str()), ("oauthScopes", "read")];
+    let response = save_gmail(&app, &admin, mcp.id, &chosen).await;
+    assert_eq!(response.flashed("editingMcpId"), Some(json!(mcp.id)));
+    let saved = find_mcp(&app, mcp.id).await;
+    assert_eq!(saved.provider_credential_id, Some(credential.id));
+    assert_eq!(saved.oauth_client_id.as_deref(), Some("saved-client"));
+    assert_eq!(
+        decrypt(&app, &saved.oauth_client_secret).as_deref(),
+        Some("saved-secret")
+    );
+    assert_eq!(saved.oauth_redirect_uri, None);
+    assert_eq!(saved.oauth_requested_scopes.as_deref(), Some("read"));
+    // It was never refused for want of an account.
+    assert_eq!(saved.status, McpStatus::Ready);
+    assert!(!saved.oauth_required);
+
+    let dialog = edit_dialog(&app, &admin, mcp.id).await;
+    assert!(dialog.contains(&format!("<option value=\"{id}\" selected>")));
+    assert!(!dialog.contains("aria-controls=\"edit-mcp-oauth-client\""));
+    assert!(
+        dialog.contains("<div class=\"grid grid--2\" data-show-when=\"httpCredentialId=\" hidden>")
+    );
+    assert!(dialog.contains("name=\"oauthScopes\""));
+    assert!(dialog.contains(&format!(
+        "href=\"/mcps/{}/oauth/start\">Connect</a>",
+        mcp.id
+    )));
+    // The client is not the one of the manual fields.
+    assert!(!dialog.contains("saved-secret") && !dialog.contains("saved-client"));
+    assert!(!dialog.contains("leave blank to keep"));
+
+    // Saved as it is, or without the field, it stays connected.
+    sign_in_gmail(&app, mcp.id).await;
+    for fields in [&chosen[..], &[]] {
+        let response = save_gmail(&app, &admin, mcp.id, fields).await;
+        assert_eq!(response.flashed("editingMcpId"), None);
+        let kept = find_mcp(&app, mcp.id).await;
+        assert_eq!(kept.provider_credential_id, Some(credential.id));
+        assert!(kept.oauth_access_token.is_some());
+    }
+
+    // It is only for a sign-in with OAuth.
+    save_gmail(
+        &app,
+        &admin,
+        mcp.id,
+        &[
+            ("authType", "bearer"),
+            ("authBearer", "token"),
+            ("httpCredentialId", &id),
+        ],
+    )
+    .await;
+    let bearer = find_mcp(&app, mcp.id).await;
+    assert_eq!(bearer.auth_type, McpAuthType::Bearer);
+    assert_eq!(bearer.provider_credential_id, None);
+    assert_eq!(bearer.oauth_client_secret, None);
+}
+
+#[tokio::test]
+async fn a_saved_oauth_client_is_not_kept_for_another_server() {
+    let app = app_with_an_open_listing().await;
+    let admin = create_admin(&app).await;
+    let mcp = gmail_mcp(&app, &admin).await;
+    let id = save_credential(&app, &admin, mcp.team_id)
+        .await
+        .id
+        .to_string();
+    save_gmail(&app, &admin, mcp.id, &[("httpCredentialId", &id)]).await;
+    save_gmail(
+        &app,
+        &admin,
+        mcp.id,
+        &[("httpUrl", "https://plain.example/mcp")],
+    )
+    .await;
+    let moved = find_mcp(&app, mcp.id).await;
+    assert_eq!(moved.provider_credential_id, None);
+    assert_eq!(moved.oauth_client_id, None);
+}
+
+#[tokio::test]
+async fn refuses_a_saved_oauth_client_of_another_team() {
+    let app = app_with_an_open_listing().await;
+    let admin = create_admin(&app).await;
+    let mcp = gmail_mcp(&app, &admin).await;
+    save_credential(&app, &admin, mcp.team_id).await;
+    let other_team = create_team(&app, "Other").await;
+    let other = save_credential(&app, &admin, other_team.id).await;
+    for (id, message) in [
+        (
+            other.id.to_string(),
+            "Choose an OAuth client saved for this team, or enter one",
+        ),
+        (
+            "999".into(),
+            "Choose an OAuth client saved for this team, or enter one",
+        ),
+        ("new".into(), "id=\"edit-mcp-http-credential-error\""),
+        ("-1".into(), "id=\"edit-mcp-http-credential-error\""),
+    ] {
+        let response = save_gmail(&app, &admin, mcp.id, &[("httpCredentialId", &id)]).await;
+        assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
+        let refused = response.text();
+        assert!(refused.contains(message), "{refused}");
+        // In sight, with the fields to enter a client instead.
+        assert!(!refused.contains("aria-controls=\"edit-mcp-oauth-client\""));
+        assert!(
+            refused.contains("<div class=\"grid grid--2\" data-show-when=\"httpCredentialId=\">")
+        );
+        let saved = find_mcp(&app, mcp.id).await;
+        assert_eq!(saved.provider_credential_id, None);
+        assert_eq!(saved.oauth_client_id, None);
+    }
+}
+
+#[tokio::test]
+async fn entering_a_client_again_drops_the_saved_one() {
+    let app = app_with_an_open_listing().await;
+    let admin = create_admin(&app).await;
+    let mcp = gmail_mcp(&app, &admin).await;
+    let credential = save_credential(&app, &admin, mcp.team_id).await;
+    let id = credential.id.to_string();
+    for (client_id, secret) in [
+        ("", ""),
+        ("saved-client", ""),
+        ("manual-client", "manual-secret"),
+    ] {
+        save_gmail(&app, &admin, mcp.id, &[("httpCredentialId", &id)]).await;
+        sign_in_gmail(&app, mcp.id).await;
+        save_gmail(
+            &app,
+            &admin,
+            mcp.id,
+            &[
+                ("httpCredentialId", ""),
+                ("oauthClientId", client_id),
+                ("oauthClientSecret", secret),
+            ],
+        )
+        .await;
+        let manual = find_mcp(&app, mcp.id).await;
+        assert_eq!(manual.provider_credential_id, None);
+        assert_eq!(manual.oauth_client_id.as_deref().unwrap_or(""), client_id);
+        assert_eq!(
+            decrypt(&app, &manual.oauth_client_secret)
+                .as_deref()
+                .unwrap_or(""),
+            secret
+        );
+        assert_eq!(manual.oauth_access_token, None);
+    }
+}
+
+#[tokio::test]
+async fn a_change_of_a_saved_oauth_client_reaches_its_http_mcps() {
+    let app = app_with_an_open_listing().await;
+    let admin = create_admin(&app).await;
+    let mcp = gmail_mcp(&app, &admin).await;
+    let mut credential = save_credential(&app, &admin, mcp.team_id).await;
+    let id = credential.id.to_string();
+    save_gmail(&app, &admin, mcp.id, &[("httpCredentialId", &id)]).await;
+    assert!(!credential.delete_unused(&*app.core.db).await.unwrap());
+
+    // Never signed in: it goes on answering without an account.
+    credential.client_id = "renamed-client".into();
+    credential
+        .save_to_mcps(&app.core.db, &app.core.encryption)
+        .await
+        .unwrap();
+    let renamed = find_mcp(&app, mcp.id).await;
+    assert_eq!(renamed.oauth_client_id.as_deref(), Some("renamed-client"));
+    assert_eq!(renamed.status, McpStatus::Ready);
+    assert!(!renamed.oauth_required);
+
+    // A new secret keeps the sign-in, a new client ends it.
+    sign_in_gmail(&app, mcp.id).await;
+    credential.client_secret = encrypt(&app, "new-secret").unwrap();
+    let change = credential
+        .save_to_mcps(&app.core.db, &app.core.encryption)
+        .await
+        .unwrap();
+    assert_eq!((change.signed_out, change.updated), (0, 1));
+    let updated = find_mcp(&app, mcp.id).await;
+    assert_eq!(
+        decrypt(&app, &updated.oauth_client_secret).as_deref(),
+        Some("new-secret")
+    );
+    assert!(updated.oauth_access_token.is_some());
+
+    let mut signed_in = find_mcp(&app, mcp.id).await;
+    signed_in.oauth_redirect_uri = Some("https://old.example/cb".into());
+    signed_in.save(&*app.core.db).await.unwrap();
+    credential.client_id = "third-client".into();
+    let change = credential
+        .save_to_mcps(&app.core.db, &app.core.encryption)
+        .await
+        .unwrap();
+    assert_eq!((change.signed_out, change.updated), (1, 0));
+    let ended = find_mcp(&app, mcp.id).await;
+    assert_eq!(ended.provider_credential_id, Some(credential.id));
+    assert_eq!(ended.oauth_client_id.as_deref(), Some("third-client"));
+    assert_eq!(ended.oauth_access_token, None);
+    assert_eq!(ended.oauth_redirect_uri, None);
+    assert!(ended.oauth_required);
+
+    save_gmail(&app, &admin, mcp.id, &[("httpCredentialId", "")]).await;
+    assert!(credential.delete_unused(&*app.core.db).await.unwrap());
 }
 
 #[tokio::test]

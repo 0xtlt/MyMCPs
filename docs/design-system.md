@@ -755,12 +755,15 @@ Client ID and Client Secret fields are in a `data-show-when="oauthCredentialId=n
 with no saved client gets the three fields and a hidden `oauthCredentialId=new`. The first step
 counts as done once the team has a client.
 
-In the edit dialog of an HTTP MCP, the fieldset **Custom OAuth client** (Client ID, Client Secret,
+In the edit dialog of an HTTP MCP, the fieldset **Custom OAuth client** (OAuth client, Client ID, Client Secret,
 Scopes) is drawn when OAuth applies to the MCP, and not when its provider redirects to a loopback address.
 Until a client or scopes are saved, or one of its fields is refused, a "Custom OAuth client"
 button (`data-toggle`) shows it. Its Client Secret is an `.input-group.input--mono` with the
 `data-password-toggle` eye, never given a `value`, and "(leave blank to keep)" depends on the
-saved Client ID being the one in the form.
+saved Client ID being the one in the form. Once the team has a saved client, an **OAuth client**
+select (`name="httpCredentialId"`) offers "Enter manually" (blank), then each client as
+"<name> (<provider>)"; the redirect URI, Client ID and Client Secret are in
+`data-show-when="httpCredentialId="` blocks, and Scopes stays.
 
 ### Home and settings blocks
 

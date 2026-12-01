@@ -2,14 +2,14 @@ use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteExecutor;
 
 use crate::crypto::Encryption;
-use crate::models::Mcp;
+use crate::models::{Mcp, McpTransport};
 use crate::secrets;
 use crate::time::Timestamp;
 
 model! {
     /// An OAuth client a team registered with a provider, saved once and
     /// chosen by each of its built-in MCPs that signs in with that
-    /// provider: one Google Cloud client serves Google Ads and Google Search
+    /// provider, or by an HTTP MCP: one Google Cloud client serves Google Ads and Google Search
     /// Console. The name is unique in the team, and so is the Client ID of a
     /// provider.
     ///
@@ -121,13 +121,21 @@ impl ProviderCredential {
 
     /// Give `mcp` a copy of this client. `true` when its Client ID changed:
     /// its tokens were issued to another client, so its sign-in is dropped
-    /// and a sign-in in flight with it. A new secret alone keeps them.
+    /// and a sign-in in flight with it. A new secret alone keeps them. An
+    /// HTTP MCP that answers without a sign-in does not start to wait for one.
     pub fn copy_to(&self, mcp: &mut Mcp, encryption: &Encryption) -> bool {
         let renamed = mcp.oauth_client_id.as_deref() != Some(self.client_id.as_str());
         if renamed {
+            let signs_in = mcp.transport != McpTransport::Http
+                || mcp.oauth_required
+                || mcp.holds_oauth_sign_in();
             mcp.renew_oauth_generation();
+            // Its redirect URI is emptied too: the client is used with the
+            // one there is now.
             mcp.clear_oauth_connection();
-            mcp.mark_awaiting_sign_in();
+            if signs_in {
+                mcp.mark_awaiting_sign_in();
+            }
         }
         mcp.provider_credential_id = Some(self.id);
         mcp.oauth_client_id = Some(self.client_id.clone());
