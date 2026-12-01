@@ -341,22 +341,16 @@ fn assign_http_oauth_client(
     payload: &McpPayload,
     before: &Mcp,
     moved: bool,
-) -> Result<(), ValidationError> {
+) {
     if mcp.transport != McpTransport::Http || mcp.auth_type != McpAuthType::Auto {
-        return Ok(());
+        return;
     }
     let typed_secret = filled(&payload.oauth_client_secret);
     if let Some(client_id) = &payload.oauth_client_id {
         let client_id = client_id.as_deref();
         let shown = before.entered_oauth_client();
         match client_id {
-            None if typed_secret.is_some() => {
-                return Err(ValidationError::single(
-                    "oauthClientId",
-                    "required",
-                    "Enter the Client ID this secret belongs to",
-                ));
-            }
+            // The validator refuses a secret without a client.
             None => {
                 if shown.is_some() && !moved {
                     forget_oauth_connection(mcp);
@@ -379,11 +373,10 @@ fn assign_http_oauth_client(
         }
     }
     if let Some(scopes) = &payload.oauth_scopes
-        && !(moved && *scopes == before.oauth_scopes)
+        && !(moved && *scopes == before.oauth_requested_scopes)
     {
-        mcp.oauth_scopes = scopes.clone();
+        mcp.oauth_requested_scopes = scopes.clone();
     }
-    Ok(())
 }
 
 /// Save the account name and app password of a built-in MCP, what agents may
@@ -913,7 +906,7 @@ pub async fn assign_mcp_from_payload(
     mcp.enabled = payload.enabled.unwrap_or(false);
     clear_unused_auth_secrets(mcp, was_auto);
     apply_secrets(core, mcp, payload);
-    assign_http_oauth_client(core, mcp, payload, &saved, oauth_server_changed)?;
+    assign_http_oauth_client(core, mcp, payload, &saved, oauth_server_changed);
     let credential_provider = match transport {
         McpTransport::Builtin => upstream
             .builtin_mcp(payload.builtin_key.as_deref())
@@ -1454,6 +1447,9 @@ pub async fn update(
         }
         Err(AssignError::Database(error)) => return Err(error.into()),
     }
+    let entered_oauth_client_changed = mcp.entered_oauth_client() != saved.entered_oauth_client()
+        || (mcp.entered_oauth_client().is_some()
+            && mcp.oauth_client_secret != saved.oauth_client_secret);
     mcp.save(&*state.core.db).await?;
     // Another package must not start in what the previous one left behind.
     if previous_npm_package.is_some() && previous_npm_package != mcp.npm_package {
@@ -1465,7 +1461,10 @@ pub async fn update(
         .test_and_update_status(&mut mcp)
         .await
         .map_err(AppError::internal)?;
-    if needs_attention(&state.upstream, &mcp) {
+    // Entering its OAuth client is the step before Connect.
+    if needs_attention(&state.upstream, &mcp)
+        || (mcp.offers_oauth_sign_in() && entered_oauth_client_changed)
+    {
         session.flash(EDITING_KEY, mcp.id);
     }
     session.flash("success", "MCP updated");
@@ -1603,7 +1602,7 @@ pub async fn probe(
         session.flash(
             "success",
             if mcp.offers_oauth_sign_in() {
-                "Connection OK. Its tools may need an account: select Connect to sign in with OAuth."
+                "Connection OK. Connect an account if tools are refused."
             } else {
                 "Connection OK"
             },

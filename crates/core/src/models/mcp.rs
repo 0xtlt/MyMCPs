@@ -65,7 +65,9 @@ string_enum! {
         #[default]
         Offered => "offered",
         /// A tool call was answered HTTP 401 with the sign-in the MCP holds
-        /// now, or without one. Listing the tools again does not disprove it.
+        /// now, or without one. Only a call of that tool
+        /// ([`Mcp::oauth_challenged_tool`]) that is accepted, or a new
+        /// sign-in, disproves it.
         Challenged => "challenged",
     }
 }
@@ -93,6 +95,8 @@ model! {
         pub auth_header_value: Option<String>,
         pub oauth_authorize_url: Option<String>,
         pub oauth_token_url: Option<String>,
+        /// What the provider said it granted. What an administrator asks
+        /// for is `oauth_requested_scopes`.
         pub oauth_scopes: Option<String>,
         pub oauth_client_id: Option<String>,
         /// Encrypted.
@@ -152,6 +156,16 @@ model! {
         /// What is known of the OAuth sign-in of an HTTP MCP, see
         /// [`McpOauthSupport`]. `None`: nothing points to one.
         pub oauth_support: Option<McpOauthSupport>,
+        /// The tool whose call was last refused, while `oauth_support` is
+        /// [`McpOauthSupport::Challenged`]. `None`: its name is too long to
+        /// keep, and only a new sign-in ends the challenge.
+        pub oauth_challenged_tool: Option<String>,
+        /// Where a refused tool call said the metadata of the protected
+        /// resource is (RFC 9728 Section 5.1).
+        pub oauth_resource_metadata_url: Option<String>,
+        /// The scopes an administrator asks for at the next sign-in. `None`:
+        /// every scope the server or its provider lists.
+        pub oauth_requested_scopes: Option<String>,
     }
 }
 
@@ -242,6 +256,7 @@ pub struct McpProbeBasis {
     /// What tool calls showed of the sign-in: a test that started before
     /// one was refused must not save that the MCP is ready after it.
     oauth_support: Option<McpOauthSupport>,
+    oauth_challenged_tool: Option<String>,
 }
 
 impl McpProbeBasis {
@@ -256,9 +271,16 @@ impl McpProbeBasis {
     }
 
     fn push_conditions(&self, query: &mut sqlx::QueryBuilder<sqlx::Sqlite>) {
-        self.oauth.push_conditions(query);
+        self.push_connection_conditions(query);
         query.push(" and `oauth_support` is ");
         query.push_bind(self.oauth_support);
+        query.push(" and `oauth_challenged_tool` is ");
+        query.push_bind(self.oauth_challenged_tool.clone());
+    }
+
+    /// What it connects to and with, whatever calls showed of its sign-in.
+    fn push_connection_conditions(&self, query: &mut sqlx::QueryBuilder<sqlx::Sqlite>) {
+        self.oauth.push_conditions(query);
         for (column, value) in [
             ("npm_package", &self.npm_package),
             ("npm_version", &self.npm_version),
@@ -276,6 +298,9 @@ impl McpProbeBasis {
         }
     }
 }
+
+/// An agent chooses the tool name of a call, so that only so much is kept.
+const MAX_CHALLENGED_TOOL_BYTES: usize = 255;
 
 /// The `last_error` of an MCP that waits for an OAuth sign-in it never had.
 pub const AWAITING_SIGN_IN_ERROR: &str = "OAuth authorization required";
@@ -449,6 +474,7 @@ impl Mcp {
     /// `reason` until its secrets are entered again.
     pub fn sign_out(&mut self, reason: &str) {
         let held = self.holds_oauth_sign_in();
+        self.forget_oauth_support();
         self.renew_oauth_generation();
         self.auth_bearer = None;
         self.auth_header_value = None;
@@ -475,6 +501,7 @@ impl Mcp {
             builtin_password: self.builtin_password.clone(),
             builtin_settings: self.builtin_settings.clone(),
             oauth_support: self.oauth_support,
+            oauth_challenged_tool: self.oauth_challenged_tool.clone(),
         }
     }
 
@@ -482,15 +509,25 @@ impl Mcp {
     /// column is written whatever was read, a tool call that ended
     /// meanwhile was refused with the sign-in before.
     pub fn forget_oauth_challenge(&mut self) {
-        self.write_over(&["oauth_support"]);
+        self.write_over(&["oauth_support", "oauth_challenged_tool"]);
         self.oauth_support = Some(McpOauthSupport::Offered);
+        self.oauth_challenged_tool = None;
     }
 
     /// It connects somewhere else, or in another way: nothing is known of
-    /// its OAuth sign-in.
+    /// its OAuth sign-in, and the scopes asked for were those of the server
+    /// it connected to.
     pub fn forget_oauth_support(&mut self) {
-        self.write_over(&["oauth_support"]);
+        self.write_over(&[
+            "oauth_support",
+            "oauth_challenged_tool",
+            "oauth_resource_metadata_url",
+            "oauth_requested_scopes",
+        ]);
         self.oauth_support = None;
+        self.oauth_challenged_tool = None;
+        self.oauth_resource_metadata_url = None;
+        self.oauth_requested_scopes = None;
     }
 
     /// Whether it signs in by itself, holds no OAuth sign-in, and is known
@@ -535,6 +572,34 @@ impl Mcp {
         self.save_if(db, |query| basis.push_conditions(query)).await
     }
 
+    /// A call of `tool_name` was refused, see [`McpOauthSupport::Challenged`].
+    pub fn challenge_oauth(&mut self, tool_name: &str) {
+        self.oauth_support = Some(McpOauthSupport::Challenged);
+        self.oauth_challenged_tool =
+            Some(tool_name.to_owned()).filter(|tool| tool.len() <= MAX_CHALLENGED_TOOL_BYTES);
+    }
+
+    /// Save that a call was refused, if the row still connects as `basis`
+    /// did. A test that found the sign-in offered meanwhile does not undo
+    /// it: with `challenged` ([`Self::challenge_oauth`]), what is known of
+    /// the sign-in is written over whatever it is now.
+    pub async fn save_refused_call<'e, E>(
+        &mut self,
+        db: E,
+        basis: &McpProbeBasis,
+        challenged: bool,
+    ) -> Result<bool, sqlx::Error>
+    where
+        E: sqlx::sqlite::SqliteExecutor<'e>,
+    {
+        self.write_over(&["status", "last_error", "oauth_required"]);
+        if challenged {
+            self.write_over(&["oauth_support", "oauth_challenged_tool"]);
+        }
+        self.save_if(db, |query| basis.push_connection_conditions(query))
+            .await
+    }
+
     /// What an OAuth step that starts now starts from.
     pub fn oauth_basis(&self) -> McpOauthBasis {
         McpOauthBasis {
@@ -577,6 +642,27 @@ impl Mcp {
         E: sqlx::sqlite::SqliteExecutor<'e>,
     {
         self.save_if(db, |query| basis.push_conditions(query)).await
+    }
+
+    /// [`Mcp::save_if_basis_holds`] for the start of a sign-in, which also
+    /// asks for scopes: they must still be the ones the administrator wants.
+    /// The later steps write what the provider granted and not what is asked
+    /// for, so that a change of it does not cost them the tokens.
+    pub async fn save_if_start_holds<'e, E>(
+        &mut self,
+        db: E,
+        basis: &McpOauthBasis,
+        requested_scopes: Option<&str>,
+    ) -> Result<bool, sqlx::Error>
+    where
+        E: sqlx::sqlite::SqliteExecutor<'e>,
+    {
+        self.save_if(db, |query| {
+            basis.push_conditions(query);
+            query.push(" and `oauth_requested_scopes` is ");
+            query.push_bind(requested_scopes.map(str::to_owned));
+        })
+        .await
     }
 
     /// How long a tool call of this MCP waits for its answer: the timeout

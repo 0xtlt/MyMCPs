@@ -90,9 +90,13 @@ On the OAuth consent screen, a team admin or owner can tick **Allow this agent t
 
 ### Upstream OAuth MCPs
 
-For providers that support MCP OAuth discovery and dynamic client registration, choose **OAuth** when adding the server, save it, then select **Connect OAuth**. Set `APP_URL` to the instance's public HTTPS URL so callback URLs are generated correctly.
+For providers that support MCP OAuth discovery and dynamic client registration, keep **Auto** when adding the server, save it, then select **Connect**. Set `APP_URL` to the instance's public HTTPS URL so callback URLs are generated correctly.
 
-A provider without automatic client registration, such as Google for its hosted MCPs (`https://gmailmcp.googleapis.com/mcp/v1`), needs an OAuth client of your own. Create one with the provider (for Google, in a Google Cloud project with the API enabled: a **Web application** client) that allows the redirect URI `APP_URL/mcps/oauth/callback`, enter its Client ID, Client Secret and the scopes to ask for in the **OAuth client** fields of the MCP's edit dialog, save, then select **Connect**. Some of these servers list their tools to anyone and only refuse the calls: their **Connect** action is there as soon as they are tested.
+A provider without automatic registration, such as Google for its hosted MCPs (`https://gmailmcp.googleapis.com/mcp/v1`), needs an OAuth client of your own:
+
+1. Create one with the provider that allows the redirect URI `APP_URL/mcps/oauth/callback`. For Google, it is a **Web application** client in a Google Cloud project with the API enabled.
+2. In the MCP's edit dialog, open **Custom OAuth client**, enter its Client ID, Client Secret and scopes, and save.
+3. Select **Connect**.
 
 A provider without dynamic client registration that reads Client ID Metadata Documents (ElevenLabs, for one) is connected the same way: MyMCPs names itself by the document it serves at `APP_URL/oauth/client-metadata.json`, which the provider fetches. That needs `APP_URL` to be an HTTPS address the provider can reach, so it does not work from `localhost`.
 

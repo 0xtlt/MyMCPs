@@ -343,9 +343,17 @@ pub const MIGRATIONS: &[Migration] = &[
         ],
     },
     // What is known of the OAuth sign-in of an HTTP MCP whose server lists
-    // its tools to anyone. Null: nothing, until it is tested or called.
+    // its tools to anyone: nothing, until it is tested or called, then the
+    // tool whose call was refused and where that answer said the metadata is.
+    // And the scopes an administrator asks for, which are not those the
+    // provider granted (`oauth_scopes`).
     Migration {
         name: "database/migrations/1796100000000_add_oauth_support_to_mcps",
-        statements: &[r#"alter table `mcps` add column `oauth_support` varchar(16) null"#],
+        statements: &[
+            r#"alter table `mcps` add column `oauth_support` varchar(16) null"#,
+            r#"alter table `mcps` add column `oauth_challenged_tool` varchar(255) null"#,
+            r#"alter table `mcps` add column `oauth_resource_metadata_url` varchar(2048) null"#,
+            r#"alter table `mcps` add column `oauth_requested_scopes` varchar(2000) null"#,
+        ],
     },
 ];

@@ -45,7 +45,8 @@ pub struct EnvRow {
 }
 
 /// What the fields of the form hold. Secrets are only ever what the person
-/// typed in the request being answered: a saved one is never read back.
+/// typed in the request being answered: a saved one is never read back. A
+/// Client Secret is not even that: it is typed again after a refusal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormValues {
     pub name: String,
@@ -62,7 +63,6 @@ pub struct FormValues {
     pub tool_timeout_seconds: String,
     pub builtin_key: String,
     pub oauth_client_id: String,
-    pub oauth_client_secret: String,
     /// What an HTTP MCP asks its OAuth provider for. Blank: what is listed.
     pub oauth_scopes: String,
     /// `new`, or the id of the saved OAuth client chosen. Empty: the first.
@@ -99,7 +99,6 @@ impl Default for FormValues {
             tool_timeout_seconds: String::new(),
             builtin_key: String::new(),
             oauth_client_id: String::new(),
-            oauth_client_secret: String::new(),
             oauth_scopes: String::new(),
             oauth_credential_id: String::new(),
             credential_name: String::new(),
@@ -192,7 +191,7 @@ impl FormValues {
                 .unwrap_or_default(),
             builtin_key: mcp.builtin_key.clone().unwrap_or_default(),
             oauth_client_id: mcp.oauth_client_id.clone().unwrap_or_default(),
-            oauth_scopes: mcp.oauth_scopes.clone().unwrap_or_default(),
+            oauth_scopes: mcp.oauth_requested_scopes.clone().unwrap_or_default(),
             oauth_credential_id: mcp
                 .provider_credential_id
                 .map(|id| id.to_string())
@@ -251,7 +250,6 @@ impl FormValues {
             tool_timeout_seconds: text(input, "toolTimeoutSeconds"),
             builtin_key: text(input, "builtinKey"),
             oauth_client_id: text(input, "oauthClientId"),
-            oauth_client_secret: text(input, "oauthClientSecret"),
             oauth_scopes: text(input, "oauthScopes"),
             oauth_credential_id: text(input, "oauthCredentialId"),
             credential_name: text(input, "credentialName"),
@@ -346,6 +344,11 @@ impl McpForm {
             .map(|(_, message)| message.as_str())?;
         self.shown.borrow_mut().insert(field.to_string());
         Some(message)
+    }
+
+    /// Whether a field was refused, for what does not show its message.
+    fn refuses(&self, field: &str) -> bool {
+        self.errors.iter().any(|(name, _)| name == field)
     }
 
     pub fn first_error(&self) -> Option<&str> {
@@ -511,6 +514,8 @@ pub(super) struct Field<'a> {
     name: String,
     label: Markup,
     kind: &'static str,
+    /// What the button that shows a password is called, and hides it.
+    toggle: Option<(&'static str, &'static str)>,
     value: &'a str,
     placeholder: Option<&'a str>,
     help: Option<Markup>,
@@ -536,6 +541,7 @@ impl<'a> Field<'a> {
             name: name.to_string(),
             label,
             kind: "text",
+            toggle: None,
             value: "",
             placeholder: None,
             help: None,
@@ -555,6 +561,12 @@ impl<'a> Field<'a> {
     pub(super) fn password(mut self) -> Self {
         self.kind = "password";
         self
+    }
+
+    /// A password field with the button that shows what is typed.
+    fn password_with_toggle(mut self, show: &'static str, hide: &'static str) -> Self {
+        self.toggle = Some((show, hide));
+        self.password()
     }
 
     pub(super) fn value(mut self, value: &'a str) -> Self {
@@ -636,16 +648,33 @@ impl<'a> Field<'a> {
             (false, true) => Some(help_id.clone()),
             (false, false) => None,
         };
+        // An identifier (URL, package, header name) is written as code, as it is everywhere it is shown.
+        let class = match (self.toggle.is_some(), self.verbatim) {
+            (true, _) => "input-group__control",
+            (false, true) => "input input--mono",
+            (false, false) => "input",
+        };
+        let control = html! {
+            input class=(class) id=(self.id) name=(self.name) type=(self.kind) value=[(!self.value.is_empty()).then_some(self.value)]
+                inputmode=[self.inputmode] placeholder=[self.placeholder] autocomplete="off"
+                autocapitalize=[self.verbatim.then_some("off")] spellcheck=[self.verbatim.then_some("false")]
+                autofocus[self.autofocus] required[self.required] data-optional-when=[self.optional_when]
+                aria-invalid=[self.error.map(|_| "true")] aria-describedby=[described_by];
+        };
         html! {
             div class="field" data-show-when=[self.show_when.map(|(condition, _)| condition)]
                 hidden[self.show_when.is_some_and(|(_, holds)| !holds)] {
                 label class="field__label" for=(self.id) { (self.label) }
-                // An identifier (URL, package, header name) is written as code, as it is everywhere it is shown.
-                input class=(if self.verbatim { "input input--mono" } else { "input" }) id=(self.id) name=(self.name) type=(self.kind) value=[(!self.value.is_empty()).then_some(self.value)]
-                    inputmode=[self.inputmode] placeholder=[self.placeholder] autocomplete="off"
-                    autocapitalize=[self.verbatim.then_some("off")] spellcheck=[self.verbatim.then_some("false")]
-                    autofocus[self.autofocus] required[self.required] data-optional-when=[self.optional_when]
-                    aria-invalid=[self.error.map(|_| "true")] aria-describedby=[described_by];
+                @match self.toggle {
+                    Some((show, hide)) => {
+                        div class="input-group" {
+                            (control)
+                            button type="button" class="input-group__action" data-password-toggle=(format!("#{}", self.id))
+                                aria-pressed="false" aria-label=(show) data-label-pressed=(hide) { (icon("eye")) (icon("eye-off")) }
+                        }
+                    }
+                    None => { (control) }
+                }
                 @if let Some(message) = self.error { p class="field__error" id=(error_id) { (message) } }
                 @if let Some(help) = self.help {
                     p class="field__help" id=(help_id) data-show-when=[self.help_show_when] data-hide-when=[self.help_hide_when]
@@ -938,42 +967,94 @@ fn oauth_client_fields(
     saved: &Saved,
     public_app: Option<&PublicApp>,
 ) -> Markup {
+    let mcp = saved.mcp;
     let values = &form.values;
+    let refused = ["oauthClientId", "oauthClientSecret", "oauthScopes"]
+        .iter()
+        .any(|field| form.refuses(field));
+    let custom = mcp.oauth_client_id.is_some() || mcp.oauth_requested_scopes.is_some() || refused;
+    let applies = mcp.offers_oauth || mcp.oauth_required || mcp.has_oauth_access_token || custom;
+    // A provider that only redirects to a loopback address has one client,
+    // which MyMCPs registers.
+    if !applies || mcp.oauth_pasted_callback {
+        return html! {};
+    }
+    // What was typed before another field was refused stays in sight.
+    let collapsed = !custom && values.oauth_client_id.is_empty() && values.oauth_scopes.is_empty();
     let shown = values.transport == McpTransport::Http && values.auth_type == McpAuthType::Auto;
-    let has_secret = saved.mcp.has_oauth_client_secret;
-    html! {
-        fieldset class="field-group" data-show-when="transport=http&authType=auto" hidden[!shown] {
+    let id = format!("{prefix}-oauth-client");
+    let has_secret = mcp.has_oauth_client_secret;
+    // The saved secret is that of the saved client, on the saved server.
+    let saved_id = mcp.oauth_client_id.as_deref().unwrap_or_default();
+    let saved_client = Saved {
+        mcp,
+        kept: saved.kept && values.oauth_client_id.trim() == saved_id,
+        condition: saved
+            .condition
+            .as_ref()
+            .filter(|_| is_condition_value(saved_id))
+            .map(|condition| format!("{condition}&oauthClientId={saved_id}")),
+    };
+    let client_id = Field::new(
+        format!("{prefix}-oauth-client-id"),
+        "oauthClientId",
+        html! { "Client ID" },
+    )
+    .value(&values.oauth_client_id)
+    .verbatim()
+    .error(form.error("oauthClientId"));
+    let client_id = if mcp.has_oauth_access_token {
+        client_id.help(html! {
+            "Changing or clearing the Client ID or Client Secret disconnects the account."
+        })
+    } else {
+        client_id
+    };
+    let fields = html! {
+        fieldset class="field-group" id=(id) hidden[collapsed] {
             legend class="field-group__label" { "OAuth client " (optional_mark()) }
             p class="field-group__help" {
-                "Only for a provider that does not register MyMCPs by itself, such as Google. Create an OAuth client with it and allow this redirect URI."
+                "Only for providers without automatic registration, such as Google. "
+                @if public_app.is_some() {
+                    "Create an OAuth client there with this redirect URI."
+                } @else {
+                    "Set APP_URL to see the redirect URI."
+                }
             }
             div class="stack" {
                 @if let Some(app) = public_app {
                     (copy_field("Redirect URI", &format!("{}/mcps/oauth/callback", app.url), "Copy redirect URI"))
                 }
                 div class="grid grid--2" {
-                    (Field::new(format!("{prefix}-oauth-client-id"), "oauthClientId", html! { "Client ID" })
-                        .value(&values.oauth_client_id)
-                        .verbatim()
-                        .error(form.error("oauthClientId"))
-                        .render())
+                    (client_id.render())
                     (secret_field(
-                        Field::new(format!("{prefix}-oauth-client-secret"), "oauthClientSecret", secret_label("Client Secret", Some(saved), has_secret))
-                            .password()
-                            .value(&values.oauth_client_secret)
+                        Field::new(format!("{prefix}-oauth-client-secret"), "oauthClientSecret", secret_label("Client Secret", Some(&saved_client), has_secret))
+                            .password_with_toggle("Show client secret", "Hide client secret")
+                            .verbatim()
                             .error(form.error("oauthClientSecret")),
-                        Some(saved),
+                        Some(&saved_client),
                         has_secret,
-                        "The saved secret is not sent to a different server. Enter the secret for this one.",
+                        "The saved secret only works with the saved Client ID and server. Enter the new one.",
                     ).render())
                 }
                 (Field::new(format!("{prefix}-oauth-scopes"), "oauthScopes", html! { "Scopes" })
                     .value(&values.oauth_scopes)
                     .verbatim()
-                    .help(html! { "Separated by spaces. Blank asks for every scope the server lists. A change applies the next time you connect." })
+                    .help(html! { "Separate with spaces. Blank requests every listed scope. Applies at the next sign-in." })
                     .error(form.error("oauthScopes"))
                     .render())
             }
+        }
+    };
+    html! {
+        div class="stack" data-show-when="transport=http&authType=auto" hidden[!shown] {
+            @if collapsed {
+                div class="cluster" {
+                    button type="button" class="button button--secondary" data-toggle=(format!("#{id}"))
+                        aria-expanded="false" aria-controls=(id) { "Custom OAuth client" }
+                }
+            }
+            (fields)
         }
     }
 }
@@ -1239,14 +1320,12 @@ fn authorization_banner(context: &PageContext, mcp: &McpView) -> Markup {
 fn connect_banner(context: &PageContext, mcp: &McpView) -> Markup {
     banner(
         "",
-        "OAuth available",
+        "Account may be needed",
         html! {
             p {
-                "This server lists its tools without an account, and may need one to run them. "
+                "This server lists its tools without an account, but may refuse calls until you connect one."
                 @if mcp.oauth_pasted_callback {
-                    "Connect opens the provider in a new tab; paste the address it ends on below."
-                } @else {
-                    "Connect your account if a tool is refused."
+                    " Connect opens the provider in a new tab; paste the address it ends on below."
                 }
             }
         },
@@ -1284,16 +1363,21 @@ fn edit_banner(context: &PageContext, dialog: &EditDialog) -> Markup {
         );
     }
     match dialog.last_error() {
-        Some(error) => banner(
-            "critical",
-            "Last connection error",
-            html! { p { (error) } },
-            html! {
-                @if mcp.can_reauthorize() {
-                    (oauth_link(context, mcp, "Re-authorize", "button button--secondary", mcp.oauth_pasted_callback))
-                }
-            },
-        ),
+        Some(error) => html! {
+            (banner(
+                "critical",
+                "Last connection error",
+                html! { p { (error) } },
+                html! {
+                    @if mcp.can_connect() {
+                        (oauth_link(context, mcp, "Connect", "button button--secondary", false))
+                    } @else if mcp.can_reauthorize() {
+                        (oauth_link(context, mcp, "Re-authorize", "button button--secondary", mcp.oauth_pasted_callback))
+                    }
+                },
+            ))
+            @if mcp.can_connect() && mcp.oauth_pasted_callback { (oauth_callback_paste()) }
+        },
         None if mcp.can_connect() => html! {
             (connect_banner(context, mcp))
             @if mcp.oauth_pasted_callback { (oauth_callback_paste()) }

@@ -97,7 +97,8 @@ pub struct McpView {
     /// client that was registered automatically is not shown.
     pub oauth_client_id: Option<String>,
     pub has_oauth_client_secret: bool,
-    pub oauth_scopes: Option<String>,
+    /// The scopes an administrator asks for, not those that were granted.
+    pub oauth_requested_scopes: Option<String>,
     /// The saved OAuth client of the team it signs in with.
     pub provider_credential_id: Option<i64>,
     pub builtin_username: Option<String>,
@@ -154,7 +155,7 @@ impl McpView {
             },
             has_oauth_client_secret: (builtin || mcp.entered_oauth_client().is_some())
                 && is_set(&mcp.oauth_client_secret),
-            oauth_scopes: mcp.oauth_scopes.clone(),
+            oauth_requested_scopes: mcp.oauth_requested_scopes.clone(),
             provider_credential_id: mcp.provider_credential_id.filter(|_| builtin),
             builtin_username: mcp.builtin_username.clone().filter(|_| builtin),
             has_builtin_password: is_set(&mcp.builtin_password),

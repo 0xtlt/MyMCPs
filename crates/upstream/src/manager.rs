@@ -2,13 +2,12 @@
 
 use std::collections::HashMap;
 
-use mymcps_core::models::{
-    Mcp, McpAuthType, McpOauthSupport, McpProbeBasis, McpTransport, ProbeOutcome,
-};
+use mymcps_core::models::{Mcp, McpAuthType, McpOauthSupport, McpTransport, ProbeOutcome};
 use mymcps_core::redaction::sanitize_mcp_diagnostic;
 use mymcps_mcp::client::ClientError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use url::Url;
 
 use crate::Upstream;
 use crate::approvals::with_approval_notes;
@@ -157,7 +156,7 @@ impl Upstream {
                 let connected = match self.connect_http_upstream(mcp).await {
                     Ok(connected) => connected,
                     Err(error) => {
-                        self.note_refused_call(mcp, &error, false).await;
+                        self.note_refused_call(mcp, &error, None).await;
                         return Err(error);
                     }
                 };
@@ -169,7 +168,7 @@ impl Upstream {
                 match result {
                     Ok(result) => {
                         if result.get("isError") != Some(&Value::Bool(true)) {
-                            self.note_accepted_call(mcp).await;
+                            self.note_accepted_call(mcp, tool_name).await;
                         }
                         Ok(result)
                     }
@@ -177,8 +176,13 @@ impl Upstream {
                         Err(timed_out(McpTransport::Http))
                     }
                     Err(error) if error.is_unauthorized() => {
-                        let error = self.unauthorized_call(&connected, mcp);
-                        self.note_refused_call(mcp, &error, true).await;
+                        let (error, resource_metadata_url) =
+                            self.unauthorized_call(&connected, mcp);
+                        let challenge = ToolChallenge {
+                            tool_name,
+                            resource_metadata_url,
+                        };
+                        self.note_refused_call(mcp, &error, Some(challenge)).await;
                         Err(error)
                     }
                     Err(error) => Err(error.into()),
@@ -219,48 +223,67 @@ impl Upstream {
     }
 
     /// Save that a tool call was refused for want of an OAuth sign-in.
-    /// `challenged`: the server had answered the handshake, so that a test
+    /// `challenge`: the server had answered the handshake, so that a test
     /// of the connection would not find it.
-    async fn note_refused_call(&self, mcp: &mut Mcp, error: &UpstreamError, challenged: bool) {
+    async fn note_refused_call(
+        &self,
+        mcp: &mut Mcp,
+        error: &UpstreamError,
+        challenge: Option<ToolChallenge<'_>>,
+    ) {
         if mcp.auth_type != McpAuthType::Auto || !error.is_sign_in_refused() {
             return;
         }
         let basis = mcp.probe_basis();
-        let before = (mcp.health(), mcp.oauth_support);
+        let known = |mcp: &Mcp| {
+            (
+                mcp.health(),
+                mcp.oauth_support,
+                mcp.oauth_challenged_tool.clone(),
+                mcp.oauth_resource_metadata_url.clone(),
+            )
+        };
+        let before = known(mcp);
         mcp.mark_probed(ProbeOutcome::SignInRefused {
             held_token: self.holds_access_token(mcp),
             reason: self.refused_sign_in_reason(mcp, error),
         });
-        if challenged {
-            mcp.oauth_support = Some(McpOauthSupport::Challenged);
+        let challenged_tool = challenge.as_ref().map(|challenge| challenge.tool_name);
+        if let Some(tool_name) = challenged_tool {
+            mcp.challenge_oauth(tool_name);
+        }
+        let metadata_url = challenge
+            .and_then(|challenge| challenge.resource_metadata_url)
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .map(String::from)
+            .filter(|url| url.len() <= MAX_RESOURCE_METADATA_URL_BYTES);
+        if metadata_url.is_some() {
+            mcp.oauth_resource_metadata_url = metadata_url;
         }
         // Every call of an MCP nobody connected yet ends here.
-        if (mcp.health(), mcp.oauth_support) != before {
-            self.save_call_outcome(mcp, &basis).await;
+        if known(mcp) != before {
+            let saved = mcp
+                .save_refused_call(&*self.core.db, &basis, challenged_tool.is_some())
+                .await;
+            log_call_outcome(mcp.id, saved);
         }
     }
 
-    /// Save that the sign-in a tool call was refused with is accepted after
-    /// all. A call without a sign-in says nothing of the tools that need one.
-    async fn note_accepted_call(&self, mcp: &mut Mcp) {
+    /// Save that the tool whose call was refused is accepted after all. A
+    /// call of another tool says nothing of it: a server may serve some of
+    /// its tools to anyone.
+    async fn note_accepted_call(&self, mcp: &mut Mcp, tool_name: &str) {
         if mcp.auth_type != McpAuthType::Auto
             || mcp.oauth_support != Some(McpOauthSupport::Challenged)
-            || !self.holds_access_token(mcp)
+            || mcp.oauth_challenged_tool.as_deref() != Some(tool_name)
         {
             return;
         }
         let basis = mcp.probe_basis();
-        mcp.oauth_support = Some(McpOauthSupport::Offered);
+        mcp.forget_oauth_challenge();
         mcp.mark_probed(ProbeOutcome::Reached);
-        self.save_call_outcome(mcp, &basis).await;
-    }
-
-    /// Save what a call showed, unless the MCP changed while it ran. The
-    /// call has its answer either way.
-    async fn save_call_outcome(&self, mcp: &mut Mcp, basis: &McpProbeBasis) {
-        if let Err(error) = mcp.save_probe_result(&*self.core.db, basis).await {
-            tracing::warn!(%error, mcp_id = mcp.id, "Could not save what a tool call showed");
-        }
+        let saved = mcp.save_probe_result(&*self.core.db, &basis).await;
+        log_call_outcome(mcp.id, saved);
     }
 
     /// What a test that reached an MCP that signs in by itself says of its
@@ -273,9 +296,12 @@ impl Upstream {
                 Some(true) => {
                     mcp.oauth_support.get_or_insert(McpOauthSupport::Offered);
                 }
-                // A server that stopped asking for a sign-in.
-                Some(false) => mcp.oauth_support = None,
-                None => {}
+                // A server that stopped offering a sign-in. One that refused
+                // a call need not publish the metadata where it is looked for.
+                Some(false) if mcp.oauth_support == Some(McpOauthSupport::Offered) => {
+                    mcp.oauth_support = None;
+                }
+                Some(false) | None => {}
             }
         }
         if mcp.oauth_support != Some(McpOauthSupport::Challenged) {
@@ -374,6 +400,24 @@ impl Upstream {
             let _ = self.reload(mcp).await;
         }
         Ok(())
+    }
+}
+
+/// The longest URL of protected resource metadata that is kept.
+const MAX_RESOURCE_METADATA_URL_BYTES: usize = 2048;
+
+/// A tool call that a server answered HTTP 401 after the handshake.
+struct ToolChallenge<'a> {
+    tool_name: &'a str,
+    /// Where the answer said the protected resource metadata is.
+    resource_metadata_url: Option<Url>,
+}
+
+/// What a call showed is not saved when the MCP changed while it ran. The
+/// call has its answer either way.
+fn log_call_outcome(mcp_id: i64, saved: Result<bool, sqlx::Error>) {
+    if let Err(error) = saved {
+        tracing::warn!(%error, mcp_id, "Could not save what a tool call showed");
     }
 }
 

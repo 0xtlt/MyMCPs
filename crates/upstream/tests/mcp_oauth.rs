@@ -381,7 +381,8 @@ async fn asks_the_provider_for_what_the_mcp_names_and_nothing_else() {
         saved.oauth_token_url.as_deref(),
         Some("https://auth.example/token")
     );
-    assert_eq!(saved.oauth_scopes.as_deref(), Some("read"));
+    // Asked for, and not granted yet.
+    assert_eq!(saved.oauth_scopes, None);
     assert_eq!(saved.oauth_redirect_uri.as_deref(), Some(CALLBACK));
     assert_eq!(saved.oauth_client_secret, None);
 }

@@ -147,6 +147,34 @@ fn header_name() -> vine::VineString {
         .regex(vine::js::regex(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$", "").expect("a static pattern"))
 }
 
+/// A Client Secret is nothing without the Client ID it belongs to: an HTTP
+/// MCP that is sent one is sent the other, whether the field is blank or not
+/// there. Other transports and authentications ignore both.
+fn client_id_of_secret() -> vine::Rule {
+    vine::rule(|value, field| {
+        let filled = |value: &Value| {
+            value
+                .as_str()
+                .is_some_and(|text| !vine::js::trim(text).is_empty())
+        };
+        let is = |name: &str, wanted: &str| {
+            field.parent_get(name).and_then(Value::as_str) == Some(wanted)
+        };
+        if !filled(value)
+            && is("transport", "http")
+            && is("authType", "auto")
+            && field.parent_get("oauthClientSecret").is_some_and(filled)
+        {
+            // Its own rule name: under `required`, Vine would name the field by its key.
+            field.report(
+                "Enter the Client ID this secret belongs to",
+                "oauthClientIdOfSecret",
+            );
+        }
+    })
+    .implicit()
+}
+
 /// RFC 6749 scope tokens, separated by spaces.
 fn oauth_scopes() -> vine::VineString {
     vine::string().trim().max_length(2000).regex(
@@ -230,7 +258,12 @@ fn mcp_payload() -> vine::VineObject {
         // Credentials of the API application the admin registered for a
         // built-in MCP, or of the OAuth client of an HTTP MCP whose provider
         // registers none by itself. Sent blank, an HTTP MCP has none.
-        "oauthClientId" => vine::string().trim().max_length(254).nullable().optional(),
+        "oauthClientId" => vine::string()
+            .trim()
+            .max_length(254)
+            .nullable()
+            .optional()
+            .use_rule(client_id_of_secret()),
         "oauthClientSecret" => vine::string().trim().max_length(4000).optional(),
         // What an HTTP MCP asks its provider for. Sent blank, what the server
         // or its provider lists.
@@ -479,6 +512,46 @@ mod tests {
             .iter()
             .map(|one| (one.field.as_str(), one.message.as_str(), one.rule.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn a_client_secret_requires_its_client_id() {
+        let http = with(http(), json!({ "httpUrl": "https://mcp.example.com/mcp" }));
+        let secret = json!({ "oauthClientSecret": "secret" });
+        for validator in [&*CREATE_MCP_VALIDATOR, &*UPDATE_MCP_VALIDATOR] {
+            for client_id in [
+                json!({}),
+                json!({ "oauthClientId": "" }),
+                json!({ "oauthClientId": "  " }),
+                json!({ "oauthClientId": null }),
+            ] {
+                let input = with(with(http.clone(), secret.clone()), client_id);
+                let error = validator.validate(&input).unwrap_err();
+                assert_eq!(
+                    messages(&error),
+                    [(
+                        "oauthClientId",
+                        "Enter the Client ID this secret belongs to",
+                        "oauthClientIdOfSecret"
+                    )],
+                    "{input}"
+                );
+            }
+            for accepted in [
+                json!({ "oauthClientId": "client", "oauthClientSecret": "secret" }),
+                json!({ "oauthClientId": "client" }),
+                json!({ "oauthClientId": "", "oauthClientSecret": "" }),
+                json!({ "oauthClientSecret": "  " }),
+                // Neither is used.
+                json!({ "oauthClientSecret": "secret", "authType": "bearer" }),
+                json!({ "oauthClientSecret": "secret", "transport": "npm", "npmPackage": "server" }),
+                // A built-in MCP says itself what its provider needs.
+                json!({ "oauthClientSecret": "secret", "transport": "builtin", "builtinKey": "strava" }),
+            ] {
+                let input = with(http.clone(), accepted);
+                assert!(validator.validate(&input).is_ok(), "{input}");
+            }
+        }
     }
 
     // --- tests/unit/vine_mcp_url.spec.ts ---
