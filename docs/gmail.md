@@ -61,7 +61,7 @@ Keep `gmail.readonly` checked: MyMCPs needs it, `gmail.compose`, or `gmail.modif
 
 After turning write access on, select **Re-authorize** in the MCP's dialog and allow the new permissions; until then, these tools are refused. Turning it off takes effect at once, except for reading drafts, which changes nothing.
 
-Mail is written by strangers, and may hold instructions meant for an agent that reads it. To review mail before it is sent, set `send_message` to **Asks** under [Tool approvals](tool-approvals.md): the approver sees the exact recipients, subject, and body of the call. A `send_draft` call only passes a `draft_id`, so **Asks** on it lets the approver allow or refuse the send, but does not show them what the draft says or who receives it, and the draft can still be edited until it is sent. When every message must be reviewed, set `send_draft` to **Asks** and deny what you have not read in Gmail, or leave `gmail.send` unchecked and send the drafts yourself.
+Mail is written by strangers, and may hold instructions meant for an agent that reads it. To review mail before it is sent, set `send_message` to **Asks** under [Tool approvals](tool-approvals.md): the approver sees the exact recipients, subject, and body of the call. A `send_draft` call only passes a `draft_id`, so **Asks** on it lets the approver allow or refuse the send, but does not show them what the draft says or who receives it, and the draft can still change after someone reads it, until it is sent. When what a message says must be reviewed, have agents send with `send_message` set to **Asks**, and set `send_draft` to **Asks** too and deny its calls; or leave `gmail.send` unchecked and send the drafts yourself in Gmail.
 
 ## Tools
 

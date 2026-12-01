@@ -114,7 +114,7 @@ async fn a_rejected_sign_in_asks_to_authorize_again() {
     assert!(error.is_authorization_error());
     assert_eq!(
         error.to_string(),
-        "Google rejected the saved authorization. Re-authorize this MCP in MyMCPs."
+        "Google rejected the saved authorization: HTTP 401 (UNAUTHENTICATED). Re-authorize this MCP in MyMCPs."
     );
 
     let gmail = Gmail::new(FakeGmail::responding(move |_| Some(answer()))).await;
@@ -123,6 +123,35 @@ async fn a_rejected_sign_in_asks_to_authorize_again() {
         .await
         .unwrap_err();
     assert!(error.is_authorization_error());
+}
+
+#[tokio::test]
+async fn a_rejected_sign_in_names_its_status_and_the_known_reasons_only() {
+    let echo = format!("Bearer {ACCESS_TOKEN} to: bob@example.com");
+    for (answer, answered) in [
+        (
+            google_failure(401, "UNAUTHENTICATED", "authError", &echo),
+            "HTTP 401 (UNAUTHENTICATED, authError)",
+        ),
+        (
+            google_failure(403, "UNAUTHENTICATED", ACCESS_TOKEN, &echo),
+            "HTTP 403 (UNAUTHENTICATED)",
+        ),
+        (google_failure(401, &echo, &echo, &echo), "HTTP 401"),
+        (
+            CannedResponse::new(http::StatusCode::UNAUTHORIZED).body(echo.clone()),
+            "HTTP 401",
+        ),
+    ] {
+        let error = refusal_for(move || answer.clone()).await;
+        assert!(error.is_authorization_error(), "{error}");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Google rejected the saved authorization: {answered}. Re-authorize this MCP in MyMCPs."
+            )
+        );
+    }
 }
 
 #[tokio::test]

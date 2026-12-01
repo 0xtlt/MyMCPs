@@ -9,7 +9,7 @@ use mymcps_builtin::arguments::to_iso;
 use mymcps_vine::js::{self, JsRegex};
 use serde_json::{Map, Value, json};
 
-use crate::imap::decode::{decode_charset, parse_header_value};
+use crate::imap::decode::{decode_charset_or_utf8, parse_header_value};
 
 const MAX_REFERENCES: usize = 20;
 
@@ -418,16 +418,11 @@ fn without_blank_runs(text: &str) -> String {
 /// The text of a part whose `Content-Type` is this, in the charset it names.
 /// An unknown charset is read as UTF-8, and what cannot be decoded is replaced.
 ///
-/// Text that is valid UTF-8 beyond ASCII is taken as such whatever the header
-/// says: a provider that already converted it keeps the original header.
+/// The declared charset comes first: the bytes of many charsets are also valid
+/// UTF-8. Only text that is not in that charset is read as UTF-8, if it is that.
 pub fn decode_part_text(bytes: &[u8], content_type: &str) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(text) if !text.is_ascii() => text.to_owned(),
-        _ => {
-            let content_type = parse_header_value(content_type);
-            decode_charset(bytes, content_type.param("charset").unwrap_or("utf-8"))
-        }
-    }
+    let content_type = parse_header_value(content_type);
+    decode_charset_or_utf8(bytes, content_type.param("charset").unwrap_or("utf-8"))
 }
 
 /// Normalize line endings and drop the padding and blank runs that only cost

@@ -1130,7 +1130,7 @@ fn send_message_tool() -> Tool {
 fn send_draft_tool() -> Tool {
     BuiltinTool::new(
         "send_draft",
-        "Send a draft as it is to its recipients. Only its ID is passed, so whoever approves the call is not shown its recipients, subject, or text: use send_message when they should review these. The draft is deleted once it is sent. Sending cannot be undone.",
+        "Send a draft as it is to its recipients. Only its ID is passed, so whoever approves the call is not shown its recipients, subject, or text, and the draft can change until it is sent: when these must be reviewed, use send_message, or let the user send the draft in Gmail. The draft is deleted once it is sent. Sending cannot be undone.",
         draft_schema(),
         &DRAFT_VALIDATOR,
         |input: DraftInput, context: Context| async move {

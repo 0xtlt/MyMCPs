@@ -314,8 +314,11 @@ async fn reads_text_in_the_charset_it_declares() {
             "café €",
         ),
         ("text/plain", "ISO-2022-JP", b"\x1b$BF|K\\\x1b(B", "日本"),
-        // Already converted by Google, under the original header.
-        ("text/plain", "ISO-8859-1", "café".as_bytes(), "café"),
+        // Also valid UTF-8, where it would be "©".
+        ("text/plain", "Shift_JIS", b"\xc2\xa9", "ﾂｩ"),
+        ("text/plain", "ISO-8859-1", b"\xc2\xa9", "Â©"),
+        // Not in the charset it declares, but valid UTF-8.
+        ("text/plain", "us-ascii", "café".as_bytes(), "café"),
         ("text/plain", "x-unheard-of", b"caf\xe9", "caf\u{fffd}"),
     ] {
         let gmail = holding(vec![part(mime_type, charset, bytes)]).await;

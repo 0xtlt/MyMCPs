@@ -214,17 +214,18 @@ async fn gmail_failure(response: &mut FetchResponse) -> BuiltinError {
         .map(|failure| failure.error)
         .unwrap_or_default();
 
-    if status == 401 || failure.status.as_deref() == Some("UNAUTHENTICATED") {
-        return BuiltinError::authorization(
-            "Google rejected the saved authorization. Re-authorize this MCP in MyMCPs.",
-        );
-    }
-
-    let mut said = format!("Gmail refused the request: HTTP {status}");
+    let mut answered = format!("HTTP {status}");
     let reasons = failure.known_reasons();
     if !reasons.is_empty() {
-        said.push_str(&format!(" ({})", reasons.join(", ")));
+        answered.push_str(&format!(" ({})", reasons.join(", ")));
     }
+    if status == 401 || failure.status.as_deref() == Some("UNAUTHENTICATED") {
+        return BuiltinError::authorization(format!(
+            "Google rejected the saved authorization: {answered}. Re-authorize this MCP in MyMCPs."
+        ));
+    }
+
+    let mut said = format!("Gmail refused the request: {answered}");
     if let Some(hint) = hint(&failure, status) {
         said.push_str(&format!(". {hint}"));
     }
