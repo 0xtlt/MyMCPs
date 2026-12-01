@@ -63,6 +63,22 @@ pub(crate) fn decode_charset(bytes: &[u8], label: &str) -> String {
     }
 }
 
+/// [`decode_charset`], except that bytes `label` cannot stand for are read as
+/// UTF-8 when they are valid UTF-8. ASCII cannot stand for any byte above 127.
+pub(crate) fn decode_charset_or_utf8(bytes: &[u8], label: &str) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let refused = match charset(label) {
+            _ if is_plain_charset(label) => true,
+            Some(encoding) => encoding.decode_with_bom_removal(bytes).1,
+            None => true,
+        };
+        if refused {
+            return text.to_owned();
+        }
+    }
+    decode_charset(bytes, label)
+}
+
 /// Whether text in this charset is read as it is: `ascii`, `usascii` and `utf8`.
 pub(crate) fn is_plain_charset(label: &str) -> bool {
     let name: String = label
@@ -696,6 +712,19 @@ mod tests {
             "\u{201c}quoted\u{201d}"
         );
         assert_eq!(decode_charset(b"caf\xc3\xa9", "x-unknown"), "café");
+
+        // Bytes that are valid in both charsets are in the declared one.
+        assert_eq!(decode_charset_or_utf8(b"\xc2\xa9", "shift_jis"), "ﾂｩ");
+        assert_eq!(decode_charset_or_utf8(b"\xc2\xa9", "latin1"), "Â©");
+        // Bytes that are not in the declared charset, but valid UTF-8.
+        for label in ["us-ascii", "utf-8", "x-unknown", "euc-kr"] {
+            assert_eq!(
+                decode_charset_or_utf8("é—".as_bytes(), label),
+                "é—",
+                "{label}"
+            );
+        }
+        assert_eq!(decode_charset_or_utf8(b"caf\xe9", "us-ascii"), "café");
         assert!(
             is_plain_charset("UTF-8")
                 && is_plain_charset("us-ascii")

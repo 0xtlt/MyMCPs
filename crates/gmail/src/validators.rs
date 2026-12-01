@@ -1,0 +1,295 @@
+//! Vine schemas for the built-in Gmail MCP: the arguments of its tools, then
+//! what Google answers when it refuses. A schema lists the arguments in the
+//! order they are checked: of several wrong ones, the agent is told about the
+//! first.
+
+use std::sync::LazyLock;
+
+use mymcps_builtin::arguments::{
+    TOOL_VINE, VineArgument, argument, blank_as_missing, boolean, choice, integer, line,
+    list_length, pattern, text,
+};
+use mymcps_icloud_mail::message::is_address;
+use mymcps_vine as vine;
+use serde_json::{Value, json};
+use vine::js::JsRegex;
+use vine::{Rule, Schema, Validator, VineArray};
+
+/// The bounds the tools advertise, and the schemas below enforce.
+pub mod limits {
+    pub const PAGE_SIZE: i64 = 50;
+    pub const QUERY_LENGTH: usize = 1000;
+    pub const PAGE_TOKEN_LENGTH: usize = 512;
+    pub const TEXT_CHARS: usize = 100_000;
+    /// Longest text of one message of a thread.
+    pub const THREAD_MESSAGE_CHARS: i64 = 20_000;
+    pub const THREAD_MESSAGES: i64 = 50;
+    pub const MIN_CHARS: i64 = 500;
+    pub const RECIPIENTS: usize = 50;
+    pub const SUBJECT_LENGTH: usize = 255;
+    pub const HTML_CHARS: usize = 200_000;
+    pub const REFERENCES: usize = 50;
+    pub const FILTER_LABELS: usize = 10;
+    /// Google takes at most 100 labels in one change.
+    pub const CHANGED_LABELS: usize = 100;
+    pub const LABEL_NAME_LENGTH: usize = 225;
+}
+
+pub const LABEL_LIST_VISIBILITIES: [&str; 3] = ["labelShow", "labelShowIfUnread", "labelHide"];
+pub const MESSAGE_LIST_VISIBILITIES: [&str; 2] = ["show", "hide"];
+
+/// What Gmail names a message, a thread, a draft, or a label. It ends up in a
+/// request path.
+const ID_PATTERN: &str = r"^[A-Za-z0-9_-]{1,128}$";
+
+/// Whether `id` may be part of a request path, wherever it comes from.
+pub fn is_id(id: &str) -> bool {
+    static ID: LazyLock<JsRegex> =
+        LazyLock::new(|| vine::js::regex(ID_PATTERN, "").expect("static regex"));
+    ID.test(id)
+}
+
+fn id(tool: &str) -> VineArgument {
+    pattern(ID_PATTERN, &format!("an ID, as returned by {tool}"))
+}
+
+fn message_id() -> VineArgument {
+    id("list_messages")
+}
+
+fn thread_id() -> VineArgument {
+    id("list_threads")
+}
+
+fn draft_id() -> VineArgument {
+    id("list_drafts")
+}
+
+fn label_id() -> VineArgument {
+    pattern(
+        ID_PATTERN,
+        "a label ID such as INBOX or Label_12, as returned by list_labels",
+    )
+}
+
+/// A single item is a list of one.
+fn as_list(value: Option<Value>, _: &vine::ParseContext<'_>) -> Option<Value> {
+    match value? {
+        Value::Null => None,
+        Value::String(text) if text.is_empty() => None,
+        Value::Array(items) => Some(Value::Array(items)),
+        single => Some(Value::Array(vec![single])),
+    }
+}
+
+fn label_ids(max: usize) -> VineArray {
+    vine::array(label_id()).parse(as_list).use_rule(list_length(
+        ..=max,
+        &format!(
+            "{{{{ field }}}} must be a list of at most {max} label IDs, as returned by list_labels"
+        ),
+    ))
+}
+
+fn addresses_sentence() -> String {
+    format!(
+        "{{{{ field }}}} must be a list of at most {} email addresses such as name@example.com, without display names",
+        limits::RECIPIENTS
+    )
+}
+
+/// Addresses end up in mail headers: ASCII, and nothing a parser could read as
+/// a second recipient or as the end of the header.
+fn address_rule() -> Rule {
+    let sentence = addresses_sentence();
+    vine::rule(move |value, field| {
+        let accepted = value.as_str().is_some_and(|written| {
+            written.bytes().all(|byte| byte.is_ascii_graphic()) && is_address(written)
+        });
+        if !accepted {
+            field.report(&sentence, "address");
+        }
+    })
+    .json_schema(|schema| {
+        schema.insert("type".to_owned(), json!("string"));
+    })
+}
+
+/// One address of a list. What is not text is refused like a wrong address.
+fn address() -> VineArgument {
+    argument(address_rule()).parse(|value, _| match value {
+        Some(Value::String(written)) => Some(Value::String(vine::js::trim(&written).to_owned())),
+        _ => Some(Value::String(String::new())),
+    })
+}
+
+fn addresses() -> VineArray {
+    vine::array(address())
+        .parse(as_list)
+        .use_rule(list_length(..=limits::RECIPIENTS, &addresses_sentence()))
+}
+
+/// The Message-ID header of a mail: printable ASCII in angle brackets, which
+/// agents may leave out.
+fn header_message_id() -> VineArgument {
+    pattern(
+        r"^(<[!-;=?-~]{1,500}>|[!-;=?-~]{1,500})$",
+        "a Message-ID such as <abc@mail.example.com>, as get_message returns it in rfc822_message_id",
+    )
+}
+
+/// The message IDs of a `References` header, also as the header writes them.
+fn references() -> VineArray {
+    let max = limits::REFERENCES;
+    vine::array(header_message_id())
+        .parse(|value, context| match value {
+            Some(Value::String(written)) => {
+                let ids: Vec<&str> = written.split_whitespace().collect();
+                (!ids.is_empty()).then(|| json!(ids))
+            }
+            value => as_list(value, context),
+        })
+        .use_rule(list_length(
+            ..=max,
+            &format!("{{{{ field }}}} must be a list of at most {max} Message-IDs, as returned by get_message"),
+        ))
+}
+
+fn query() -> VineArgument {
+    line(limits::QUERY_LENGTH)
+}
+
+/// What every list of mail takes.
+fn page() -> Vec<(String, Schema)> {
+    vine::properties! {
+        "max_results" => integer(1..=limits::PAGE_SIZE).optional(),
+        "page_token" => line(limits::PAGE_TOKEN_LENGTH).optional(),
+    }
+}
+
+pub static SEARCH_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
+    TOOL_VINE.create(vine::object! {
+        "query" => query().optional(),
+        "label_ids" => label_ids(limits::FILTER_LABELS).optional(),
+        "include_spam_trash" => boolean().optional(),
+        ..page(),
+    })
+});
+
+pub static LIST_DRAFTS_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
+    TOOL_VINE.create(vine::object! {
+        "query" => query().optional(),
+        ..page(),
+    })
+});
+
+fn max_chars() -> VineArgument {
+    integer(limits::MIN_CHARS..=limits::TEXT_CHARS as i64)
+}
+
+pub static GET_MESSAGE_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
+    TOOL_VINE.create(vine::object! {
+        "message_id" => message_id(),
+        "max_chars" => max_chars().optional(),
+    })
+});
+
+pub static GET_THREAD_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
+    TOOL_VINE.create(vine::object! {
+        "thread_id" => thread_id(),
+        "max_messages" => integer(1..=limits::THREAD_MESSAGES).optional(),
+        "max_chars" => integer(limits::MIN_CHARS..=limits::THREAD_MESSAGE_CHARS).optional(),
+    })
+});
+
+pub static GET_DRAFT_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
+    TOOL_VINE.create(vine::object! {
+        "draft_id" => draft_id(),
+        "max_chars" => max_chars().optional(),
+    })
+});
+
+fn composition() -> Vec<(String, Schema)> {
+    vine::properties! {
+        "to" => addresses().optional(),
+        "cc" => addresses().optional(),
+        "bcc" => addresses().optional(),
+        "subject" => line(limits::SUBJECT_LENGTH),
+        "text" => text(limits::TEXT_CHARS).parse(blank_as_missing),
+        "html" => text(limits::HTML_CHARS).parse(blank_as_missing).optional(),
+        "thread_id" => thread_id().optional(),
+        "in_reply_to" => header_message_id().optional(),
+        "references" => references().optional(),
+    }
+}
+
+/// A message to draft or to send.
+pub static COMPOSITION_VALIDATOR: LazyLock<Validator> =
+    LazyLock::new(|| TOOL_VINE.create(vine::object! { ..composition() }));
+
+pub static UPDATE_DRAFT_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
+    TOOL_VINE.create(vine::object! {
+        "draft_id" => draft_id(),
+        ..composition(),
+    })
+});
+
+/// One draft, to delete or to send.
+pub static DRAFT_VALIDATOR: LazyLock<Validator> =
+    LazyLock::new(|| TOOL_VINE.create(vine::object! { "draft_id" => draft_id() }));
+
+/// One message, to move to the Trash or out of it.
+pub static MESSAGE_VALIDATOR: LazyLock<Validator> =
+    LazyLock::new(|| TOOL_VINE.create(vine::object! { "message_id" => message_id() }));
+
+fn label_changes() -> Vec<(String, Schema)> {
+    vine::properties! {
+        "add_label_ids" => label_ids(limits::CHANGED_LABELS).optional(),
+        "remove_label_ids" => label_ids(limits::CHANGED_LABELS).optional(),
+    }
+}
+
+pub static MODIFY_MESSAGE_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
+    TOOL_VINE.create(vine::object! {
+        "message_id" => message_id(),
+        ..label_changes(),
+    })
+});
+
+pub static MODIFY_THREAD_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
+    TOOL_VINE.create(vine::object! {
+        "thread_id" => thread_id(),
+        ..label_changes(),
+    })
+});
+
+pub static CREATE_LABEL_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
+    TOOL_VINE.create(vine::object! {
+        "name" => line(limits::LABEL_NAME_LENGTH),
+        "label_list_visibility" => choice(LABEL_LIST_VISIBILITIES).optional(),
+        "message_list_visibility" => choice(MESSAGE_LIST_VISIBILITIES).optional(),
+    })
+});
+
+pub static DELETE_LABEL_VALIDATOR: LazyLock<Validator> =
+    LazyLock::new(|| TOOL_VINE.create(vine::object! { "label_id" => label_id() }));
+
+/// The body of a response Google sent with an error status. `errors` carries
+/// the old reasons, such as `accessNotConfigured`, and `details` the new ones,
+/// such as `SERVICE_DISABLED`. Its
+/// `message` is left out: it can repeat what the request held.
+pub static FAILURE_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
+    vine::global().create(vine::object! {
+        "error" => vine::object! {
+            "status" => vine::string().optional(),
+            "errors" => vine::array(vine::object! {
+                "reason" => vine::string().optional(),
+            })
+            .optional(),
+            "details" => vine::array(vine::object! {
+                "reason" => vine::string().optional(),
+            })
+            .optional(),
+        },
+    })
+});

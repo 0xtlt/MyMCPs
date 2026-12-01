@@ -1723,6 +1723,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "mymcps-gmail"
+version = "0.6.3"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "futures",
+ "http",
+ "mymcps-builtin",
+ "mymcps-core",
+ "mymcps-gmail",
+ "mymcps-icloud-mail",
+ "mymcps-net",
+ "mymcps-vine",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "mymcps-google-ads"
 version = "0.6.3"
 dependencies = [
@@ -1984,6 +2004,7 @@ dependencies = [
  "mymcps-builtin",
  "mymcps-core",
  "mymcps-gateway",
+ "mymcps-gmail",
  "mymcps-google-ads",
  "mymcps-google-search-console",
  "mymcps-icloud-mail",

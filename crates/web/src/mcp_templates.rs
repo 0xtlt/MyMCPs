@@ -509,6 +509,22 @@ pub const MCP_TEMPLATES: &[McpTemplate] = &[
             "google-search-console",
         ),
     },
+    McpTemplate {
+        id: "gmail",
+        name: "Gmail",
+        description: "Search and read mail, and with write access, draft, label, trash, and send it. Runs inside MyMCPs with the Google Cloud OAuth client your other Google MCPs already use, or a new one.",
+        category: TemplateCategory::Productivity,
+        popular: true,
+        icon: "mail",
+        keywords: &[
+            "email", "mail", "google", "inbox", "drafts", "labels", "built-in",
+        ],
+        values: builtin(
+            "Gmail",
+            "Read, search, draft, label, and send Gmail messages.",
+            "gmail",
+        ),
+    },
 ];
 
 /// The template with this id.
@@ -569,7 +585,7 @@ mod tests {
 
     #[test]
     fn lists_the_gallery_of_the_app() {
-        assert_eq!(MCP_TEMPLATES.len(), 21);
+        assert_eq!(MCP_TEMPLATES.len(), 22);
         let ids: HashSet<&str> = MCP_TEMPLATES.iter().map(|template| template.id).collect();
         assert_eq!(ids.len(), MCP_TEMPLATES.len(), "ids are unique");
         assert_eq!(
@@ -577,7 +593,7 @@ mod tests {
                 .iter()
                 .filter(|template| template.popular)
                 .count(),
-            11
+            12
         );
         for template in MCP_TEMPLATES {
             assert!(has_icon(template.icon), "{}", template.icon);
@@ -652,6 +668,7 @@ mod tests {
         let builtin = |key| mcp(McpTransport::Builtin, None, None, Some(key));
         assert_eq!(icon_of(&builtin("strava")), "bike");
         assert_eq!(icon_of(&builtin("icloud-mail")), "mail");
+        assert_eq!(icon_of(&builtin("gmail")), "mail");
         assert_eq!(icon_of(&builtin("google-ads")), "megaphone");
         assert_eq!(icon_of(&builtin("garmin")), "blocks");
         // A package name is not a built-in key, and the other way round.

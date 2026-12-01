@@ -5,6 +5,7 @@ pub const BUILTIN_MCP_KEYS: &[&str] = &[
     "icloud-mail",
     "google-ads",
     "google-search-console",
+    "gmail",
 ];
 
 pub fn is_builtin_mcp_key(key: &str) -> bool {

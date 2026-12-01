@@ -1766,3 +1766,175 @@ async fn google_ads_applies_write_access_without_a_new_authorization() {
     assert!(!dialog.contains("Write access not granted yet"));
     assert!(dialog.contains("Connected. MyMCPs reads the accounts"));
 }
+
+// ------------------------------------------------------------------- Gmail
+
+#[tokio::test]
+async fn gmail_guides_the_admin_through_its_own_setup() {
+    let app = TestApp::new().await;
+    let admin = create_admin(&app).await;
+
+    let page = app
+        .get("/mcps/new?template=gmail")
+        .login_as(&admin)
+        .send()
+        .await
+        .text();
+    let dialog = between(&page, "id=\"new-mcp\"", "</dialog>");
+
+    assert!(dialog.contains(">Set up Gmail</h2><p class=\"dialog__subtitle\">Runs inside MyMCPs with an OAuth client from your own Google Cloud project</p>"));
+    assert!(dialog.contains("<input type=\"hidden\" name=\"builtinKey\" value=\"gmail\">"));
+    assert!(
+        dialog.contains(
+            "href=\"https://console.cloud.google.com/apis/library/gmail.googleapis.com\""
+        )
+    );
+    assert!(dialog.contains("<span class=\"field__label\">Authorized redirect URI</span><div class=\"copy-field copy-field--wrap\"><span class=\"copy-field__value\">http://localhost:3333/mcps/oauth/callback</span>"));
+    assert!(dialog.contains("<h3 class=\"step__title\">Choose the OAuth client</h3>"));
+    assert!(dialog.contains("<h3 class=\"step__title\">Connect your Gmail account</h3>"));
+    assert!(dialog.contains("Allow write access"));
+    assert!(!dialog.contains("builtinSettings["));
+}
+
+/// Sends the admin to Google, and returns the address they are sent to.
+async fn gmail_authorization(app: &TestApp, admin: &User, mcp: &Mcp) -> (TestResponse, Url) {
+    let start = app
+        .get(&format!("/mcps/{}/oauth/start", mcp.id))
+        .login_as(admin)
+        .send()
+        .await;
+    let url = Url::parse(start.location().unwrap()).unwrap();
+    (start, url)
+}
+
+#[tokio::test]
+async fn gmail_asks_google_for_the_permissions_allowed_and_checks_them_with_the_profile() {
+    let (app, calls) = app_answering(|call| {
+        match format!("{}{}", call.origin(), call.path()).as_str() {
+            "https://oauth2.googleapis.com/token" => json_status(
+                200,
+                json!({ "access_token": "google-access-token", "refresh_token": "google-refresh-token", "token_type": "Bearer", "expires_in": 3599 }),
+            ),
+            "https://gmail.googleapis.com/gmail/v1/users/me/profile" => {
+                json_status(200, json!({ "emailAddress": "ada@example.com" }))
+            }
+            _ => not_found(),
+        }
+    })
+    .await;
+    let admin = create_admin(&app).await;
+    let secret = encrypt(&app, "google-client-secret");
+    let mut mcps = Vec::new();
+    for write in [false, true] {
+        let secret = secret.clone();
+        mcps.push(
+            create_mcp(&app, admin.id, |mcp| {
+                mcp.name = "Gmail".into();
+                mcp.slug = format!("gmail-{write}");
+                mcp.transport = McpTransport::Builtin;
+                mcp.builtin_key = Some("gmail".into());
+                mcp.builtin_write_enabled = write;
+                mcp.status = McpStatus::Draft;
+                mcp.oauth_required = true;
+                mcp.oauth_client_id = Some("1234567890-abc.apps.googleusercontent.com".into());
+                mcp.oauth_client_secret = secret;
+            })
+            .await,
+        );
+    }
+
+    let read = "https://www.googleapis.com/auth/gmail.readonly";
+    let (_, url) = gmail_authorization(&app, &admin, &mcps[0]).await;
+    assert_eq!(query(&url, "scope").as_deref(), Some(read));
+
+    let (start, url) = gmail_authorization(&app, &admin, &mcps[1]).await;
+    assert_eq!(query(&url, "access_type").as_deref(), Some("offline"));
+    assert_eq!(query(&url, "prompt").as_deref(), Some("consent"));
+    assert_eq!(query(&url, "redirect_uri").as_deref(), Some(CALLBACK));
+    let asked = query(&url, "scope").unwrap();
+    assert_eq!(
+        asked,
+        format!(
+            "{read} https://www.googleapis.com/auth/gmail.compose https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send"
+        )
+    );
+
+    // Sending was unchecked on Google's consent screen.
+    let granted = asked.rsplit_once(' ').unwrap().0.to_owned();
+    let state = query(&url, "state").unwrap();
+    let callback = app
+        .get(&format!(
+            "/mcps/oauth/callback?state={state}&code=google-code&scope={}",
+            granted.replace(' ', "%20")
+        ))
+        .session(start.session())
+        .send()
+        .await;
+    assert_eq!(callback.flashed("success"), Some(json!("OAuth connected")));
+    let saved = find_mcp(&app, mcps[1].id).await;
+    assert_eq!(saved.status, McpStatus::Ready);
+    assert_eq!(saved.oauth_scopes.as_deref(), Some(granted.as_str()));
+    assert_eq!(calls.with_path("/gmail/v1/users/me/profile").len(), 1);
+
+    let tools: Vec<String> = app
+        .state
+        .upstream
+        .list_builtin_tools(&saved)
+        .unwrap()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    assert_eq!(tools.len(), 17);
+    assert!(tools.iter().all(|tool| !tool.starts_with("send_")));
+}
+
+#[tokio::test]
+async fn gmail_lists_and_runs_send_draft_with_the_same_permissions() {
+    let (app, calls) = app_answering(|call| match call.path().as_str() {
+        "/gmail/v1/users/me/drafts/send" => {
+            json_status(200, json!({ "id": "18sent", "threadId": "18thread" }))
+        }
+        _ => not_found(),
+    })
+    .await;
+    let admin = create_admin(&app).await;
+    let scope = |name: &str| format!("https://www.googleapis.com/auth/gmail.{name}");
+    for (granted, allowed) in [
+        (vec!["send"], false),
+        (vec!["readonly", "send"], false),
+        (vec!["compose", "modify"], false),
+        (vec!["send", "compose"], true),
+        (vec!["send", "modify"], true),
+    ] {
+        let scopes: Vec<String> = granted.iter().map(|name| scope(name)).collect();
+        let token = encrypt(&app, "google-access-token");
+        let mut mcp = create_mcp(&app, admin.id, |mcp| {
+            mcp.name = "Gmail".into();
+            mcp.slug = format!("gmail-{}", granted.join("-"));
+            mcp.transport = McpTransport::Builtin;
+            mcp.builtin_key = Some("gmail".into());
+            mcp.builtin_write_enabled = true;
+            mcp.status = McpStatus::Ready;
+            mcp.oauth_access_token = token;
+            mcp.oauth_scopes = Some(scopes.join(" "));
+        })
+        .await;
+        let upstream = &app.state.upstream;
+        let is_listed = upstream
+            .list_builtin_tools(&mcp)
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == "send_draft");
+        assert_eq!(is_listed, allowed, "{granted:?}");
+
+        let before = calls.with_path("/gmail/v1/users/me/drafts/send").len();
+        let arguments = json!({ "draft_id": "r-12" }).as_object().cloned();
+        let result = upstream
+            .call_builtin_tool(&mut mcp, "send_draft", arguments)
+            .await
+            .unwrap();
+        assert_eq!(result.get("isError").is_none(), allowed, "{result}");
+        let sent = calls.with_path("/gmail/v1/users/me/drafts/send").len() - before;
+        assert_eq!(sent, usize::from(allowed), "{granted:?}");
+    }
+}

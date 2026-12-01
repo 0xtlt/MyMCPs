@@ -57,16 +57,6 @@ fn granted_scopes(definition: &BuiltinMcpDefinition, mcp: &Mcp) -> Option<Vec<St
     (!scopes.is_empty()).then_some(scopes)
 }
 
-fn is_granted(requires_any_scope: &[&'static str], scopes: Option<&[String]>) -> bool {
-    let Some(scopes) = scopes else {
-        return true;
-    };
-    requires_any_scope.is_empty()
-        || requires_any_scope
-            .iter()
-            .any(|scope| scopes.iter().any(|granted| granted == scope))
-}
-
 fn not_granted(
     definition: &BuiltinMcpDefinition,
     tool_name: &str,
@@ -261,7 +251,7 @@ impl Upstream {
             .into_iter()
             .filter(|tool| {
                 (!tool.write || mcp.builtin_write_enabled)
-                    && is_granted(tool.requires_any_scope, scopes.as_deref())
+                    && tool.missing_scopes(scopes.as_deref()).is_none()
             })
             .map(|tool| UpstreamTool {
                 name: tool.name.to_owned(),
@@ -307,14 +297,10 @@ impl Upstream {
             .sign_in(provider, definition, mcp)
             .await
             .map_err(UpstreamError::into_builtin)?;
-        if !is_granted(
-            &tool.requires_any_scope,
-            granted_scopes(definition, mcp).as_deref(),
-        ) {
+        let scopes = granted_scopes(definition, mcp);
+        if let Some(needs) = tool.info().missing_scopes(scopes.as_deref()) {
             return Err(BuiltinError::tool(not_granted(
-                definition,
-                tool_name,
-                &tool.requires_any_scope,
+                definition, tool_name, needs,
             )));
         }
         Ok((tool, context))

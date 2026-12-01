@@ -237,6 +237,9 @@ pub struct BuiltinTool<C> {
     /// The tool needs at least one of these provider scopes, or of these
     /// permissions for a password sign-in. Empty when any authorization works.
     pub requires_any_scope: Vec<&'static str>,
+    /// The tool also needs at least one of these, besides one of
+    /// `requires_any_scope`. Empty when it does not.
+    pub also_requires_any_scope: Vec<&'static str>,
     /// Changes data at the provider. Unavailable until the admin allows write access.
     pub write: bool,
     /// A person approves each call before it runs, until the admin decides
@@ -275,6 +278,7 @@ impl<C: Send + Sync + 'static> BuiltinTool<C> {
             input_schema,
             input: Arc::new(input),
             requires_any_scope: Vec::new(),
+            also_requires_any_scope: Vec::new(),
             write: false,
             asks_approval: false,
             run,
@@ -285,6 +289,25 @@ impl<C: Send + Sync + 'static> BuiltinTool<C> {
     pub fn requires_any_scope(mut self, scopes: &[&'static str]) -> Self {
         self.requires_any_scope = scopes.to_vec();
         self
+    }
+
+    /// For a tool that needs two permissions at once.
+    pub fn also_requires_any_scope(mut self, scopes: &[&'static str]) -> Self {
+        self.also_requires_any_scope = scopes.to_vec();
+        self
+    }
+
+    /// What is known of the tool without its sign-in.
+    pub fn info(&self) -> BuiltinToolInfo<'_> {
+        BuiltinToolInfo {
+            name: self.name,
+            description: &self.description,
+            input_schema: &self.input_schema,
+            requires_any_scope: &self.requires_any_scope,
+            also_requires_any_scope: &self.also_requires_any_scope,
+            write: self.write,
+            asks_approval: self.asks_approval,
+        }
     }
 
     pub fn write(mut self) -> Self {
@@ -486,8 +509,27 @@ pub struct BuiltinToolInfo<'a> {
     pub description: &'a str,
     pub input_schema: &'a Value,
     pub requires_any_scope: &'a [&'static str],
+    pub also_requires_any_scope: &'a [&'static str],
     pub write: bool,
     pub asks_approval: bool,
+}
+
+impl<'a> BuiltinToolInfo<'a> {
+    /// The permissions of which the sign-in has none while the tool needs
+    /// one. Whether a tool is listed and whether it runs are both decided
+    /// here. A sign-in that does not say what it may do (`None`) may do
+    /// everything.
+    pub fn missing_scopes(&self, granted: Option<&[String]>) -> Option<&'a [&'static str]> {
+        let granted = granted?;
+        [self.requires_any_scope, self.also_requires_any_scope]
+            .into_iter()
+            .find(|needed| {
+                !needed.is_empty()
+                    && !needed
+                        .iter()
+                        .any(|scope| granted.iter().any(|granted| granted == scope))
+            })
+    }
 }
 
 impl BuiltinMcpDefinition {
@@ -542,19 +584,11 @@ impl BuiltinMcpDefinition {
 
     /// Every tool, in the order the provider lists them.
     pub fn tools(&self) -> Vec<BuiltinToolInfo<'_>> {
-        fn info<C>(tool: &BuiltinTool<C>) -> BuiltinToolInfo<'_> {
-            BuiltinToolInfo {
-                name: tool.name,
-                description: &tool.description,
-                input_schema: &tool.input_schema,
-                requires_any_scope: &tool.requires_any_scope,
-                write: tool.write,
-                asks_approval: tool.asks_approval,
-            }
-        }
         match self {
-            Self::Oauth { provider, .. } => provider.tools.iter().map(info).collect(),
-            Self::Password { provider, .. } => provider.tools.iter().map(info).collect(),
+            Self::Oauth { provider, .. } => provider.tools.iter().map(BuiltinTool::info).collect(),
+            Self::Password { provider, .. } => {
+                provider.tools.iter().map(BuiltinTool::info).collect()
+            }
         }
     }
 
