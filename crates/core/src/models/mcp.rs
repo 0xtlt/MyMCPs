@@ -56,6 +56,20 @@ string_enum! {
     }
 }
 
+string_enum! {
+    /// What is known of the OAuth sign-in of an HTTP MCP whose server
+    /// answers the handshake and lists its tools to anyone.
+    pub enum McpOauthSupport {
+        /// The server publishes the metadata of an OAuth provider. Whether
+        /// its tools need a sign-in is only known once one is called.
+        #[default]
+        Offered => "offered",
+        /// A tool call was answered HTTP 401 with the sign-in the MCP holds
+        /// now, or without one. Listing the tools again does not disprove it.
+        Challenged => "challenged",
+    }
+}
+
 model! {
     /// An MCP server the gateway exposes: reached over HTTP, run from an npm
     /// package by Node.js in a sandbox, or implemented by MyMCPs itself. Columns
@@ -135,6 +149,9 @@ model! {
         /// with. `oauth_client_id` and `oauth_client_secret` hold a copy of
         /// it, which a change of the credential rewrites.
         pub provider_credential_id: Option<i64>,
+        /// What is known of the OAuth sign-in of an HTTP MCP, see
+        /// [`McpOauthSupport`]. `None`: nothing points to one.
+        pub oauth_support: Option<McpOauthSupport>,
     }
 }
 
@@ -222,6 +239,9 @@ pub struct McpProbeBasis {
     builtin_username: Option<String>,
     builtin_password: Option<String>,
     builtin_settings: Option<String>,
+    /// What tool calls showed of the sign-in: a test that started before
+    /// one was refused must not save that the MCP is ready after it.
+    oauth_support: Option<McpOauthSupport>,
 }
 
 impl McpProbeBasis {
@@ -237,6 +257,8 @@ impl McpProbeBasis {
 
     fn push_conditions(&self, query: &mut sqlx::QueryBuilder<sqlx::Sqlite>) {
         self.oauth.push_conditions(query);
+        query.push(" and `oauth_support` is ");
+        query.push_bind(self.oauth_support);
         for (column, value) in [
             ("npm_package", &self.npm_package),
             ("npm_version", &self.npm_version),
@@ -452,7 +474,47 @@ impl Mcp {
             builtin_username: self.builtin_username.clone(),
             builtin_password: self.builtin_password.clone(),
             builtin_settings: self.builtin_settings.clone(),
+            oauth_support: self.oauth_support,
         }
+    }
+
+    /// A new OAuth sign-in was saved: nothing was refused with it yet. The
+    /// column is written whatever was read, a tool call that ended
+    /// meanwhile was refused with the sign-in before.
+    pub fn forget_oauth_challenge(&mut self) {
+        self.write_over(&["oauth_support"]);
+        self.oauth_support = Some(McpOauthSupport::Offered);
+    }
+
+    /// It connects somewhere else, or in another way: nothing is known of
+    /// its OAuth sign-in.
+    pub fn forget_oauth_support(&mut self) {
+        self.write_over(&["oauth_support"]);
+        self.oauth_support = None;
+    }
+
+    /// Whether it signs in by itself, holds no OAuth sign-in, and is known
+    /// to have one to offer: it can be connected although it is usable, or
+    /// seems to be, without.
+    pub fn offers_oauth_sign_in(&self) -> bool {
+        self.transport == McpTransport::Http
+            && self.auth_type == McpAuthType::Auto
+            && self.oauth_support.is_some()
+            && !self.holds_oauth_sign_in()
+    }
+
+    /// The client ID of an HTTP MCP when a person entered it. The public
+    /// clients MyMCPs registers, or names with its own document, are not:
+    /// they authenticate with `none`, as it asks for.
+    pub fn entered_oauth_client(&self) -> Option<&str> {
+        self.oauth_client_id
+            .as_deref()
+            .filter(|client_id| !client_id.is_empty())
+            .filter(|_| {
+                self.transport == McpTransport::Http
+                    && self.auth_type == McpAuthType::Auto
+                    && self.oauth_client_auth_method.as_deref() != Some("none")
+            })
     }
 
     /// Save what changed in this value, the result of a test, if the row

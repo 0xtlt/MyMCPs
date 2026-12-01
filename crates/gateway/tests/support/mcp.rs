@@ -50,6 +50,8 @@ pub enum Reply {
     Result(Value),
     /// A JSON-RPC error, which the gateway meets as a call that failed.
     Error(String),
+    /// HTTP 401, with what the server says.
+    Unauthorized(String),
 }
 
 /// Everything the MCPs behind the gateway were sent, in order.
@@ -141,6 +143,9 @@ pub fn upstream_fetcher(
                 })),
                 "tools/list" | "tools/call" => match answer(&message) {
                     Reply::Result(result) => reply(result),
+                    Reply::Unauthorized(text) => {
+                        CannedResponse::new(StatusCode::UNAUTHORIZED).body(text)
+                    }
                     Reply::Error(text) => CannedResponse::json(
                         StatusCode::OK,
                         &json!({

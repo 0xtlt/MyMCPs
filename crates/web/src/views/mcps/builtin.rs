@@ -101,7 +101,7 @@ fn external_link(href: &str, label: &str) -> Markup {
 }
 
 /// A value to enter on the provider's site, with a button that copies it.
-fn copy_field(label: &str, value: &str, copy_label: &str) -> Markup {
+pub(super) fn copy_field(label: &str, value: &str, copy_label: &str) -> Markup {
     html! {
         div class="field" {
             span class="field__label" { (label) }

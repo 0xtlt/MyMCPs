@@ -17,10 +17,11 @@ use mymcps_core::{Config, Timestamp};
 use mymcps_mcp_auth::{
     AuthorizationServerMetadata, AuthorizationServerMetadataOptions, ExchangeAuthorizationOptions,
     HttpFetch, HttpFetchError, HttpRequest, HttpResponse, OAuthClientInformationMixed,
-    OAuthMetadata, OAuthServerInfo, RefreshAuthorizationOptions, RegisterClientOptions,
-    ServerInfoOptions, StartAuthorizationOptions, check_resource_allowed,
-    discover_authorization_server_metadata, discover_oauth_server_info, exchange_authorization,
-    refresh_authorization, register_client, resource_url_from_server_url, start_authorization,
+    OAuthMetadata, OAuthServerInfo, ProtectedResourceMetadataOptions, RefreshAuthorizationOptions,
+    RegisterClientOptions, ServerInfoOptions, StartAuthorizationOptions, check_resource_allowed,
+    discover_authorization_server_metadata, discover_oauth_protected_resource_metadata,
+    discover_oauth_server_info, exchange_authorization, refresh_authorization, register_client,
+    resource_url_from_server_url, start_authorization,
 };
 use mymcps_net::{
     DiscoveredEndpointGuard, FetchError, FetchRequest, Fetcher, RestrictedEndpointError,
@@ -56,6 +57,16 @@ const MAX_ACCESS_TOKEN_LIFETIME_SECONDS: f64 = 100.0 * 365.0 * 24.0 * 60.0 * 60.
 pub const OAUTH_CLIENT_METADATA_PATH: &str = "/oauth/client-metadata.json";
 
 const OAUTH_CALLBACK_PATH: &str = "/mcps/oauth/callback";
+
+/// How long a test waits to learn whether a server offers an OAuth sign-in.
+const OAUTH_SUPPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Google only issues a refresh token to a request that asks for offline
+/// access, and again only when the person is asked to consent again. Without
+/// one, the sign-in ends with its first access token, after an hour.
+const GOOGLE_AUTHORIZATION_HOST: &str = "accounts.google.com";
+const GOOGLE_AUTHORIZATION_PARAMETERS: [(&str, &str); 2] =
+    [("access_type", "offline"), ("prompt", "consent")];
 
 /// The URL of the document that names this instance to a provider, which is
 /// also its client ID there. A provider fetches it, and only over HTTPS: the
@@ -416,6 +427,17 @@ fn fallback_metadata(mcp: &Mcp, issuer: &str) -> Option<AuthorizationServerMetad
     )
 }
 
+fn ask_google_for_offline_access(authorization_url: &mut Url) {
+    if authorization_url.host_str() != Some(GOOGLE_AUTHORIZATION_HOST) {
+        return;
+    }
+    for (name, value) in GOOGLE_AUTHORIZATION_PARAMETERS {
+        if !authorization_url.query_pairs().any(|(key, _)| key == name) {
+            authorization_url.query_pairs_mut().append_pair(name, value);
+        }
+    }
+}
+
 /// Whether the provider redirects to a loopback URL the admin must paste back.
 /// The loopback URI, when one is required, lives on the allowlisted-client map.
 pub fn uses_pasted_oauth_callback(mcp: &Mcp) -> bool {
@@ -652,6 +674,36 @@ impl Upstream {
         })
     }
 
+    /// Whether the server of an HTTP MCP publishes the OAuth provider that
+    /// signs people in to it (RFC 9728). `None`: it could not be told.
+    pub(crate) async fn offers_oauth(&self, mcp: &Mcp) -> Option<bool> {
+        let lookup = async {
+            let endpoints = self.oauth_endpoints_for(mcp).await.ok()?;
+            let server_url = parse_http_url(mcp.http_url.as_deref()?, "MCP URL").ok()?;
+            match discover_oauth_protected_resource_metadata(
+                &endpoints,
+                &server_url,
+                ProtectedResourceMetadataOptions::default(),
+            )
+            .await
+            {
+                // A document for another resource is one Connect refuses.
+                Ok(metadata) => Some(
+                    metadata
+                        .authorization_servers
+                        .is_some_and(|servers| !servers.is_empty())
+                        && resource_for_mcp(mcp, Some(&metadata.resource)).is_ok(),
+                ),
+                Err(mymcps_mcp_auth::Error::ProtectedResourceMetadataNotImplemented) => Some(false),
+                Err(_) => None,
+            }
+        };
+        tokio::time::timeout(OAUTH_SUPPORT_TIMEOUT, lookup)
+            .await
+            .ok()
+            .flatten()
+    }
+
     async fn metadata_for_authorization_server(
         &self,
         mcp: &Mcp,
@@ -852,9 +904,13 @@ impl Upstream {
                     .is_none_or(str::is_empty)
                 {
                     return Err(UpstreamError::other(if existing_client.is_some() {
-                        "The OAuth redirect origin changed, but this provider does not support automatic client registration"
+                        format!(
+                            "The OAuth redirect origin changed, but this provider does not support automatic client registration. Add the redirect URI {redirect_uri} to its OAuth client, then enter the Client ID and Client Secret again here"
+                        )
                     } else {
-                        "This OAuth provider does not support automatic client registration"
+                        format!(
+                            "This OAuth provider does not support automatic client registration. Create an OAuth client with it for the redirect URI {redirect_uri}, then enter its Client ID and Client Secret here"
+                        )
                     }));
                 }
 
@@ -889,7 +945,7 @@ impl Upstream {
 
         let state = random_base64url(24);
         let resource = resource_url(context.resource.as_deref())?;
-        let authorization = start_authorization(
+        let mut authorization = start_authorization(
             &issuer,
             StartAuthorizationOptions {
                 metadata: Some(&context.metadata),
@@ -900,6 +956,7 @@ impl Upstream {
                 resource: resource.as_ref(),
             },
         )?;
+        ask_google_for_offline_access(&mut authorization.authorization_url);
 
         // The provider is discovered again from metadata the MCP serves. A refresh
         // token kept across a change of provider or client would later be posted to
@@ -1030,6 +1087,7 @@ impl Upstream {
             },
         );
         // Signed in, not tested yet: the caller tests it next.
+        mcp.forget_oauth_challenge();
         mcp.mark_untested();
         self.save_oauth_step(mcp, &basis).await?;
         Ok(())

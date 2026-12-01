@@ -93,9 +93,11 @@ pub struct McpView {
     pub has_auth_bearer: bool,
     pub has_auth_header_value: bool,
     pub has_oauth_access_token: bool,
-    /// Other transports register their OAuth client automatically.
+    /// The client of a built-in MCP, or the one entered for an HTTP MCP. A
+    /// client that was registered automatically is not shown.
     pub oauth_client_id: Option<String>,
     pub has_oauth_client_secret: bool,
+    pub oauth_scopes: Option<String>,
     /// The saved OAuth client of the team it signs in with.
     pub provider_credential_id: Option<i64>,
     pub builtin_username: Option<String>,
@@ -107,6 +109,8 @@ pub struct McpView {
     /// False when write access is on but the saved authorization predates it.
     pub builtin_write_granted: bool,
     pub oauth_required: bool,
+    /// It holds no OAuth sign-in and its server offers one.
+    pub offers_oauth: bool,
     pub oauth_pasted_callback: bool,
     pub npm_installed_version: Option<String>,
     /// How many tools it listed the last time it was asked, when it was.
@@ -144,8 +148,13 @@ impl McpView {
             has_auth_bearer: is_set(&mcp.auth_bearer),
             has_auth_header_value: is_set(&mcp.auth_header_value),
             has_oauth_access_token: is_set(&mcp.oauth_access_token),
-            oauth_client_id: mcp.oauth_client_id.clone().filter(|_| builtin),
-            has_oauth_client_secret: builtin && is_set(&mcp.oauth_client_secret),
+            oauth_client_id: match builtin {
+                true => mcp.oauth_client_id.clone(),
+                false => mcp.entered_oauth_client().map(str::to_owned),
+            },
+            has_oauth_client_secret: (builtin || mcp.entered_oauth_client().is_some())
+                && is_set(&mcp.oauth_client_secret),
+            oauth_scopes: mcp.oauth_scopes.clone(),
             provider_credential_id: mcp.provider_credential_id.filter(|_| builtin),
             builtin_username: mcp.builtin_username.clone().filter(|_| builtin),
             has_builtin_password: is_set(&mcp.builtin_password),
@@ -158,6 +167,7 @@ impl McpView {
             builtin_write_granted: definition.is_some()
                 && upstream.builtin_write_granted(mcp).unwrap_or(false),
             oauth_required: health.awaits_sign_in(),
+            offers_oauth: mcp.offers_oauth_sign_in(),
             oauth_pasted_callback: upstream.uses_pasted_oauth_callback(mcp),
             npm_installed_version: match mcp.transport {
                 McpTransport::Npm => upstream.installed_npm_package_version(mcp),
@@ -216,6 +226,11 @@ impl McpView {
             && !self.builtin_write_granted
             && self.has_oauth_access_token
             && !self.oauth_required
+    }
+
+    /// It can be used, or seems to be, without the sign-in its server offers.
+    pub fn can_connect(&self) -> bool {
+        self.offers_oauth && !self.oauth_required
     }
 
     /// The account is connected through OAuth, and can be authorized again.

@@ -45,6 +45,7 @@ impl From<&mymcps_mcp::Tool> for UpstreamTool {
 pub struct ConnectedHttpUpstream {
     pub client: Client,
     pub transport: StreamableHttpClientTransport,
+    unauthorized: Arc<Mutex<Option<UnauthorizedResponse>>>,
 }
 
 impl ConnectedHttpUpstream {
@@ -60,6 +61,25 @@ impl ConnectedHttpUpstream {
 struct UnauthorizedResponse {
     body: String,
     www_authenticate: String,
+}
+
+impl UnauthorizedResponse {
+    /// What the server said, as one sentence. Not redacted.
+    fn diagnostic(&self) -> String {
+        let context: Vec<String> = [
+            (!self.body.is_empty()).then(|| format!("Response: {}", self.body)),
+            (!self.www_authenticate.is_empty())
+                .then(|| format!("WWW-Authenticate: {}", self.www_authenticate)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if context.is_empty() {
+            "MCP server returned HTTP 401 Unauthorized.".to_owned()
+        } else {
+            format!("MCP server returned HTTP 401. {}", context.join(" | "))
+        }
+    }
 }
 
 /// The first `units` UTF-16 code units of a text, as `String.prototype.slice`
@@ -312,27 +332,38 @@ impl Upstream {
             let Some(details) = details else {
                 return Err(error.into());
             };
-            let context: Vec<String> = [
-                (!details.body.is_empty()).then(|| format!("Response: {}", details.body)),
-                (!details.www_authenticate.is_empty())
-                    .then(|| format!("WWW-Authenticate: {}", details.www_authenticate)),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            let diagnostic = if context.is_empty() {
-                "MCP server returned HTTP 401 Unauthorized.".to_owned()
-            } else {
-                format!("MCP server returned HTTP 401. {}", context.join(" | "))
-            };
             return Err(UpstreamError::Unauthorized(sanitize_mcp_diagnostic(
                 &self.core.encryption,
-                &diagnostic,
+                &details.diagnostic(),
                 mcp,
             )));
         }
 
-        Ok(ConnectedHttpUpstream { client, transport })
+        Ok(ConnectedHttpUpstream {
+            client,
+            transport,
+            unauthorized,
+        })
+    }
+
+    /// The failure of a tool call that the server answered HTTP 401, with
+    /// what it said.
+    pub(crate) fn unauthorized_call(
+        &self,
+        connected: &ConnectedHttpUpstream,
+        mcp: &Mcp,
+    ) -> UpstreamError {
+        let details = connected
+            .unauthorized
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_default();
+        UpstreamError::Unauthorized(sanitize_mcp_diagnostic(
+            &self.core.encryption,
+            &details.diagnostic(),
+            mcp,
+        ))
     }
 
     /// The tools of an HTTP MCP: connect, ask, close.

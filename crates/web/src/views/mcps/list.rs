@@ -219,13 +219,14 @@ fn endpoint_cell(mcp: &McpView) -> Markup {
 
 /// "Connect" or "Re-authorize" in the menu of a row, when the MCP signs in with OAuth.
 fn oauth_menu_item(context: &PageContext, mcp: &McpView, query: &McpListQuery) -> Markup {
-    let (label, icon_name) = if mcp.oauth_required && !mcp.has_oauth_access_token {
-        ("Connect", "link")
-    } else if mcp.oauth_required || mcp.can_reauthorize() {
-        ("Re-authorize", "key-round")
-    } else {
-        return html! {};
-    };
+    let (label, icon_name) =
+        if mcp.can_connect() || (mcp.oauth_required && !mcp.has_oauth_access_token) {
+            ("Connect", "link")
+        } else if mcp.oauth_required || mcp.can_reauthorize() {
+            ("Re-authorize", "key-round")
+        } else {
+            return html! {};
+        };
     html! {
         @if !context.app_url_configured {
             a class="menu__item" role="menuitem" aria-disabled="true" title=(NO_APP_URL) { (icon(icon_name)) (label) }

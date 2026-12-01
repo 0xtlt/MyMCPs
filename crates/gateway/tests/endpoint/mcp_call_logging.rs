@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use http::StatusCode;
 use mymcps_core::models::{
-    CallErrorCategory, CallOutcome, InstanceSetting, Mcp, McpLogLevel, ScopeMode,
+    CallErrorCategory, CallOutcome, InstanceSetting, Mcp, McpAuthType, McpLogLevel, ScopeMode,
 };
 use mymcps_gateway::call_log::MAX_CAPTURE_BYTES;
 use serde_json::{Value, json};
@@ -198,6 +198,47 @@ async fn captures_exact_arguments_and_mcp_responses_only_at_responses_level() {
             "isError": true,
         })
     );
+}
+
+#[tokio::test]
+async fn tells_the_agent_that_a_refused_call_needs_a_sign_in_and_not_what_the_server_said() {
+    for (auth_type, said) in [
+        (
+            McpAuthType::Auto,
+            "MCP \"logging\" needs an OAuth sign-in before this tool can be called. Ask an administrator of the team to select Connect or Re-authorize for it on the MCPs page of MyMCPs, then call again.",
+        ),
+        (
+            McpAuthType::Bearer,
+            "The server of MCP \"logging\" refused its saved credentials (HTTP 401). Ask an administrator of the team to enter them again on the MCPs page of MyMCPs.",
+        ),
+    ] {
+        let gateway = TestMcpGateway::new(|message| match message.method.as_str() {
+            "tools/call" => Reply::Unauthorized("no account, internal detail".into()),
+            _ => tool_server(message),
+        })
+        .await;
+        let (mcp, plaintext) = logging_setup(&gateway, |mcp| mcp.auth_type = auth_type).await;
+
+        let response = call_gateway(&gateway, &plaintext, "logging__echo", None, &[]).await;
+        assert_eq!(
+            response.result(),
+            json!({ "content": [{ "type": "text", "text": said }], "isError": true })
+        );
+
+        // The log has the reason, and the MCP waits for its sign-in.
+        let records = call_logs(gateway.db()).await;
+        assert_eq!(
+            records[0].error_category,
+            Some(CallErrorCategory::UpstreamException)
+        );
+        let summary = records[0].error_summary.as_deref().unwrap();
+        assert!(summary.contains("no account, internal detail"), "{summary}");
+        let saved = Mcp::find(&**gateway.db(), mcp.id).await.unwrap().unwrap();
+        assert_eq!(
+            saved.health().awaits_sign_in(),
+            auth_type == McpAuthType::Auto
+        );
+    }
 }
 
 #[tokio::test]

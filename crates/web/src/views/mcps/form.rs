@@ -14,7 +14,7 @@ use url::Url;
 use crate::mcp_templates::McpTemplate;
 use crate::validators::mcp::McpListQuery;
 use crate::views::icon::icon;
-use crate::views::mcps::builtin::{BuiltinFields, builtin_choices, builtin_fields};
+use crate::views::mcps::builtin::{BuiltinFields, builtin_choices, builtin_fields, copy_field};
 use crate::views::mcps::{McpView, PublicApp, builtin_provider_name, builtin_setup_guide, href};
 use crate::views::shell::PageContext;
 
@@ -63,6 +63,8 @@ pub struct FormValues {
     pub builtin_key: String,
     pub oauth_client_id: String,
     pub oauth_client_secret: String,
+    /// What an HTTP MCP asks its OAuth provider for. Blank: what is listed.
+    pub oauth_scopes: String,
     /// `new`, or the id of the saved OAuth client chosen. Empty: the first.
     pub oauth_credential_id: String,
     /// What a new saved OAuth client is called. Empty: a name of its own.
@@ -98,6 +100,7 @@ impl Default for FormValues {
             builtin_key: String::new(),
             oauth_client_id: String::new(),
             oauth_client_secret: String::new(),
+            oauth_scopes: String::new(),
             oauth_credential_id: String::new(),
             credential_name: String::new(),
             builtin_username: String::new(),
@@ -189,6 +192,7 @@ impl FormValues {
                 .unwrap_or_default(),
             builtin_key: mcp.builtin_key.clone().unwrap_or_default(),
             oauth_client_id: mcp.oauth_client_id.clone().unwrap_or_default(),
+            oauth_scopes: mcp.oauth_scopes.clone().unwrap_or_default(),
             oauth_credential_id: mcp
                 .provider_credential_id
                 .map(|id| id.to_string())
@@ -248,6 +252,7 @@ impl FormValues {
             builtin_key: text(input, "builtinKey"),
             oauth_client_id: text(input, "oauthClientId"),
             oauth_client_secret: text(input, "oauthClientSecret"),
+            oauth_scopes: text(input, "oauthScopes"),
             oauth_credential_id: text(input, "oauthCredentialId"),
             credential_name: text(input, "credentialName"),
             builtin_username: text(input, "builtinUsername"),
@@ -456,10 +461,10 @@ fn banner_icon(tone: &str) -> &'static str {
     }
 }
 
-/// A banner of a dialog. `action` goes at its end.
+/// A banner of a dialog. `action` goes at its end. No tone is information.
 pub(super) fn banner(tone: &str, title: &str, body: Markup, action: Markup) -> Markup {
     html! {
-        div class=(format!("banner banner--{tone}")) role=(if tone == "critical" { "alert" } else { "status" }) {
+        div class=(if tone.is_empty() { "banner".to_string() } else { format!("banner banner--{tone}") }) role=(if tone == "critical" { "alert" } else { "status" }) {
             (icon(banner_icon(tone)))
             div class="banner__content" {
                 p class="banner__title" { (title) }
@@ -924,6 +929,55 @@ fn custom_fields(prefix: &str, form: &McpForm, saved: Option<&Saved>) -> Markup 
     }
 }
 
+/// The OAuth client of a saved HTTP MCP, for a provider that registers none
+/// by itself. Not asked for when an MCP is added: most providers register
+/// the client, and the others only show once Connect is selected.
+fn oauth_client_fields(
+    prefix: &str,
+    form: &McpForm,
+    saved: &Saved,
+    public_app: Option<&PublicApp>,
+) -> Markup {
+    let values = &form.values;
+    let shown = values.transport == McpTransport::Http && values.auth_type == McpAuthType::Auto;
+    let has_secret = saved.mcp.has_oauth_client_secret;
+    html! {
+        fieldset class="field-group" data-show-when="transport=http&authType=auto" hidden[!shown] {
+            legend class="field-group__label" { "OAuth client " (optional_mark()) }
+            p class="field-group__help" {
+                "Only for a provider that does not register MyMCPs by itself, such as Google. Create an OAuth client with it and allow this redirect URI."
+            }
+            div class="stack" {
+                @if let Some(app) = public_app {
+                    (copy_field("Redirect URI", &format!("{}/mcps/oauth/callback", app.url), "Copy redirect URI"))
+                }
+                div class="grid grid--2" {
+                    (Field::new(format!("{prefix}-oauth-client-id"), "oauthClientId", html! { "Client ID" })
+                        .value(&values.oauth_client_id)
+                        .verbatim()
+                        .error(form.error("oauthClientId"))
+                        .render())
+                    (secret_field(
+                        Field::new(format!("{prefix}-oauth-client-secret"), "oauthClientSecret", secret_label("Client Secret", Some(saved), has_secret))
+                            .password()
+                            .value(&values.oauth_client_secret)
+                            .error(form.error("oauthClientSecret")),
+                        Some(saved),
+                        has_secret,
+                        "The saved secret is not sent to a different server. Enter the secret for this one.",
+                    ).render())
+                }
+                (Field::new(format!("{prefix}-oauth-scopes"), "oauthScopes", html! { "Scopes" })
+                    .value(&values.oauth_scopes)
+                    .verbatim()
+                    .help(html! { "Separated by spaces. Blank asks for every scope the server lists. A change applies the next time you connect." })
+                    .error(form.error("oauthScopes"))
+                    .render())
+            }
+        }
+    }
+}
+
 /// How long a tool call may wait for its answer. The limit depends on the
 /// transport, so the help line follows the choice of the page.
 fn tool_timeout_field(prefix: &str, form: &McpForm) -> Markup {
@@ -1181,6 +1235,25 @@ fn authorization_banner(context: &PageContext, mcp: &McpView) -> Markup {
     )
 }
 
+/// For an MCP that answers without a sign-in, but whose server offers one.
+fn connect_banner(context: &PageContext, mcp: &McpView) -> Markup {
+    banner(
+        "",
+        "OAuth available",
+        html! {
+            p {
+                "This server lists its tools without an account, and may need one to run them. "
+                @if mcp.oauth_pasted_callback {
+                    "Connect opens the provider in a new tab; paste the address it ends on below."
+                } @else {
+                    "Connect your account if a tool is refused."
+                }
+            }
+        },
+        oauth_link(context, mcp, "Connect", "button button--secondary", false),
+    )
+}
+
 /// What the dialog opens on: the first of these that applies.
 fn edit_banner(context: &PageContext, dialog: &EditDialog) -> Markup {
     let mcp = dialog.mcp;
@@ -1221,6 +1294,10 @@ fn edit_banner(context: &PageContext, dialog: &EditDialog) -> Markup {
                 }
             },
         ),
+        None if mcp.can_connect() => html! {
+            (connect_banner(context, mcp))
+            @if mcp.oauth_pasted_callback { (oauth_callback_paste()) }
+        },
         None => html! {},
     }
 }
@@ -1249,6 +1326,7 @@ pub fn edit_fragment(context: &PageContext, dialog: &EditDialog) -> Markup {
             }))
         } @else {
             (custom_fields("edit-mcp", form, Some(&saved)))
+            (oauth_client_fields("edit-mcp", form, &saved, dialog.public_app))
         }
         (enabled_field(form))
     };

@@ -4,6 +4,10 @@ Notable project changes are recorded here in English. Sections are organized by 
 
 ## 2026-12-01
 
+### Added
+
+- **OAuth client of an HTTP MCP**: the edit dialog takes the Client ID, Client Secret and scopes of an OAuth client, for providers without automatic client registration such as Google, and shows the redirect URI to allow.
+
 ### Changed
 
 - Released version [0.6.1](https://github.com/0xtlt/MyMCPs/releases/tag/v0.6.1).
@@ -14,6 +18,9 @@ Notable project changes are recorded here in English. Sections are organized by 
 
 - **Image**: install `libatomic1` in the Debian runtime image so Node.js 26 (`node`) starts cleanly for npm MCPs.
 - **CLI release workflow**: switch macOS CLI builds from retired `macos-14` to `macos-latest`.
+- **OAuth sign-in on tool calls**: HTTP MCPs with **Auto** authentication whose server lists its tools to anyone and only asks for an account when one is called, such as Google's hosted Gmail MCP, can be connected. A tool call answered HTTP 401, or a sign-in the provider no longer renews (`invalid_grant`), makes the MCP wait for its sign-in, **Test connection** no longer reports such an MCP as ready, and **Connect** or **Re-authorize** is offered. **Test connection** also detects a server that offers OAuth before any call is refused.
+- **Agents** are told when a call fails for want of a sign-in or because saved credentials were refused, instead of only `Upstream tool call failed`.
+- **Google sign-in of HTTP MCPs** asks for offline access, so it is renewed instead of ending after an hour.
 
 ## 2026-11-28
 

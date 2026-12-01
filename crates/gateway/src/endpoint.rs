@@ -17,6 +17,7 @@ use http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
 use mymcps_core::limiter::{Limiter, LimiterError};
 use mymcps_core::models::{
     AccessToken, CallErrorCategory, CallOutcome, GatewayToolMode, InstanceSetting, Mcp,
+    McpAuthType, McpTransport,
 };
 use mymcps_core::redaction::sanitize_mcp_diagnostic;
 use mymcps_mcp::Implementation;
@@ -24,7 +25,7 @@ use mymcps_mcp::server::{
     HandlerError, RequestBody, ResponseBody, ServerOptions, ToolHandler, handle_request,
 };
 use mymcps_upstream::approvals::with_approval_notes;
-use mymcps_upstream::{Upstream, parse_namespaced_tool};
+use mymcps_upstream::{Upstream, UpstreamError, parse_namespaced_tool};
 use mymcps_vine::js::json_stringify;
 use serde_json::{Map, Value, json};
 
@@ -495,6 +496,7 @@ impl Session {
                 result
             }
             Err(Failure { message, for_agent }) => {
+                let for_agent = for_agent.as_deref();
                 tracing::warn!(
                     error = %sanitize_mcp_diagnostic(
                         &self.upstream.core().encryption,
@@ -511,11 +513,7 @@ impl Session {
                     &message,
                     record,
                 );
-                if for_agent {
-                    error_result(&message)
-                } else {
-                    error_result("Upstream tool call failed")
-                }
+                error_result(for_agent.unwrap_or("Upstream tool call failed"))
             }
         }
     }
@@ -548,7 +546,7 @@ impl Session {
             .await
             .map(Attempt::Ran)
             .map_err(|error| Failure {
-                for_agent: error.is_tool_timeout(),
+                for_agent: message_for_agent(mcp, &error),
                 message: error.to_string(),
             })
     }
@@ -636,17 +634,38 @@ enum Attempt {
 struct Failure {
     /// What went wrong. It is redacted before it goes anywhere.
     message: String,
-    /// Whether the agent is told `message`: a timeout, which holds no secret
-    /// and lets it call again with less to wait for. Any other failure can
+    /// What the agent is told: a timeout, which lets it call again with less
+    /// to wait for, or a sign-in to ask a person for. Any other failure can
     /// quote a secret, and the agent only reads that the call failed.
-    for_agent: bool,
+    for_agent: Option<String>,
+}
+
+/// What an agent is told of a failed call, when that helps and holds no
+/// secret: nothing the upstream said is in it.
+fn message_for_agent(mcp: &Mcp, error: &UpstreamError) -> Option<String> {
+    if error.is_tool_timeout() {
+        return Some(error.to_string());
+    }
+    if mcp.transport != McpTransport::Http || !error.is_sign_in_refused() {
+        return None;
+    }
+    Some(match mcp.auth_type {
+        McpAuthType::Auto => format!(
+            "MCP \"{}\" needs an OAuth sign-in before this tool can be called. Ask an administrator of the team to select Connect or Re-authorize for it on the MCPs page of MyMCPs, then call again.",
+            mcp.slug
+        ),
+        McpAuthType::Bearer | McpAuthType::Header => format!(
+            "The server of MCP \"{}\" refused its saved credentials (HTTP 401). Ask an administrator of the team to enter them again on the MCPs page of MyMCPs.",
+            mcp.slug
+        ),
+    })
 }
 
 impl Failure {
     fn hidden(message: String) -> Self {
         Self {
             message,
-            for_agent: false,
+            for_agent: None,
         }
     }
 }

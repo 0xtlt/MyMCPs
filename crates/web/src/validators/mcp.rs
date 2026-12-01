@@ -147,6 +147,17 @@ fn header_name() -> vine::VineString {
         .regex(vine::js::regex(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$", "").expect("a static pattern"))
 }
 
+/// RFC 6749 scope tokens, separated by spaces.
+fn oauth_scopes() -> vine::VineString {
+    vine::string().trim().max_length(2000).regex(
+        vine::js::regex(
+            r"^[\x21\x23-\x5B\x5D-\x7E]+( +[\x21\x23-\x5B\x5D-\x7E]+)*$",
+            "",
+        )
+        .expect("a static pattern"),
+    )
+}
+
 fn npm_environment() -> vine::VineArray {
     vine::array(vine::object! {
         "name" => vine::string()
@@ -216,9 +227,14 @@ fn mcp_payload() -> vine::VineObject {
         "builtinKey" => vine::enum_(BUILTIN_MCP_KEYS.iter().copied())
             .optional()
             .required_when("transport", Operator::Eq, "builtin"),
-        // Credentials of the API application the admin registered for a built-in MCP.
-        "oauthClientId" => vine::string().trim().max_length(254).optional(),
+        // Credentials of the API application the admin registered for a
+        // built-in MCP, or of the OAuth client of an HTTP MCP whose provider
+        // registers none by itself. Sent blank, an HTTP MCP has none.
+        "oauthClientId" => vine::string().trim().max_length(254).nullable().optional(),
         "oauthClientSecret" => vine::string().trim().max_length(4000).optional(),
+        // What an HTTP MCP asks its provider for. Sent blank, what the server
+        // or its provider lists.
+        "oauthScopes" => oauth_scopes().nullable().optional(),
         // The saved OAuth client of the team a built-in MCP signs in with: the
         // id of one, which the handler looks up, or `new` for the client ID
         // and secret above, saved as a credential called `credentialName`.
@@ -270,6 +286,7 @@ fn mcp_messages() -> vine::SimpleMessagesProvider {
         ("toolTimeoutSeconds.number", WHOLE_SECONDS),
         ("toolTimeoutSeconds.withoutDecimals", WHOLE_SECONDS),
         ("toolTimeoutSeconds.min", WHOLE_SECONDS),
+        ("oauthScopes.regex", "Enter scopes separated by spaces"),
     ])
 }
 
@@ -293,6 +310,16 @@ pub struct NpmEnvEntry {
     pub name: String,
     #[serde(default)]
     pub value: Option<String>,
+}
+
+/// A field that was sent, blank or not, for a form where that differs from
+/// not having the field.
+fn sent<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
+        .map(|value| Some(value.filter(|value| !value.is_empty())))
 }
 
 /// What [`CREATE_MCP_VALIDATOR`] and [`UPDATE_MCP_VALIDATOR`] let through.
@@ -320,10 +347,14 @@ pub struct McpPayload {
     pub tool_timeout_seconds: Option<i64>,
     #[serde(default)]
     pub builtin_key: Option<String>,
-    #[serde(default)]
-    pub oauth_client_id: Option<String>,
+    /// `None`: the form has no such field. `Some(None)`: it was sent blank.
+    #[serde(default, deserialize_with = "sent")]
+    pub oauth_client_id: Option<Option<String>>,
     #[serde(default)]
     pub oauth_client_secret: Option<String>,
+    /// Like `oauth_client_id`.
+    #[serde(default, deserialize_with = "sent")]
+    pub oauth_scopes: Option<Option<String>>,
     /// `new`, or the id of a saved credential of the team.
     #[serde(default)]
     pub oauth_credential_id: Option<String>,
@@ -350,6 +381,13 @@ pub struct McpPayload {
     pub auth_header_value: Option<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
+}
+
+impl McpPayload {
+    /// The client ID the form holds, when it holds one.
+    pub fn client_id(&self) -> Option<&str> {
+        self.oauth_client_id.as_ref()?.as_deref()
+    }
 }
 
 /// The sign-in an MCP is listed under: its authentication, or for a built-in

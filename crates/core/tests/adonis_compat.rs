@@ -587,12 +587,13 @@ fn hashes_tokens_like_the_node_app() {
 #[tokio::test]
 async fn google_ads_mcps_get_a_saved_credential_for_each_client_of_their_team() {
     let (db, _dir) = fresh_database().await;
-    let last = MIGRATIONS.len() - 1;
-    assert_eq!(
-        MIGRATIONS[last].name,
-        "database/migrations/1794500000000_add_provider_credentials"
-    );
-    apply(&db, &MIGRATIONS[..last]).await;
+    let added = MIGRATIONS
+        .iter()
+        .position(|migration| {
+            migration.name == "database/migrations/1794500000000_add_provider_credentials"
+        })
+        .unwrap();
+    apply(&db, &MIGRATIONS[..added]).await;
     sqlx::query("insert into `users` (`id`, `email`, `password`, `created_at`) values (7, 'a@example.com', 'x', '2026-01-01 00:00:00')")
         .execute(&*db)
         .await
@@ -623,7 +624,7 @@ async fn google_ads_mcps_get_a_saved_credential_for_each_client_of_their_team() 
             .unwrap();
     }
 
-    apply(&db, &MIGRATIONS[last..]).await;
+    apply(&db, &MIGRATIONS[added..]).await;
 
     let credentials: Vec<(i64, i64, String, String, String)> = sqlx::query_as(
         "select `id`, `team_id`, `name`, `client_id`, `client_secret` from `provider_credentials` order by `id`",

@@ -12,7 +12,9 @@ mod mcps_support;
 
 use http::StatusCode;
 use mcps_support::*;
-use mymcps_core::models::{InstanceSetting, Mcp, McpAuthType, McpStatus, McpTransport};
+use mymcps_core::models::{
+    InstanceSetting, Mcp, McpAuthType, McpOauthSupport, McpStatus, McpTransport,
+};
 use mymcps_core::secrets::{EnvironmentInput, merge_environment};
 use mymcps_node::{NodeRunner, NodeRuntime};
 use mymcps_upstream::Upstream;
@@ -1171,6 +1173,264 @@ async fn reopens_the_dialog_of_an_mcp_that_wants_oauth() {
     )));
 }
 
+/// A server that lists its tools to anyone, and publishes the provider that
+/// signs people in to it.
+async fn app_with_an_open_listing() -> TestApp {
+    app_answering(|call| {
+        if call
+            .path()
+            .starts_with("/.well-known/oauth-protected-resource")
+        {
+            return json_status(
+                200,
+                json!({
+                    "resource": "https://gmail.example/mcp",
+                    "authorization_servers": ["https://auth.example"],
+                }),
+            );
+        }
+        match call.json()["method"].as_str() {
+            Some("tools/call") => json_status(401, json!({ "error": "invalid_token" })),
+            _ => mcp_answer(call, &json!([])),
+        }
+    })
+    .await
+    .0
+}
+
+#[tokio::test]
+async fn connects_an_mcp_that_lists_its_tools_without_an_account() {
+    let app = app_with_an_open_listing().await;
+    let admin = create_admin(&app).await;
+
+    let response = app
+        .post("/mcps")
+        .login_as(&admin)
+        .csrf()
+        .form(&http_form(&[
+            ("name", "Gmail"),
+            ("httpUrl", "https://gmail.example/mcp"),
+        ]))
+        .send()
+        .await;
+    let mut mcp = mcp_by_slug(&app, "gmail").await.unwrap();
+    assert_eq!(mcp.status, McpStatus::Ready);
+    assert!(!mcp.oauth_required);
+    // The dialog opens on what it offers.
+    assert_eq!(response.flashed("editingMcpId"), Some(json!(mcp.id)));
+    let connect = format!("href=\"/mcps/{}/oauth/start\"", mcp.id);
+    let shown = page(&app, &admin, &format!("/mcps/{}/edit", mcp.id))
+        .await
+        .text();
+    let dialog = between(&shown, "id=\"edit-mcp\"", "</dialog>");
+    assert!(dialog.contains("<div class=\"banner\" role=\"status\">"));
+    assert!(dialog.contains("<p class=\"banner__title\">OAuth available</p>"));
+    assert!(dialog.contains(&connect));
+    assert!(table_rows(&shown)[0].contains(&connect));
+    let tested = app
+        .post(&format!("/mcps/{}/probe", mcp.id))
+        .login_as(&admin)
+        .csrf()
+        .send()
+        .await;
+    assert_eq!(
+        tested.flashed("success"),
+        Some(json!(
+            "Connection OK. Its tools may need an account: select Connect to sign in with OAuth."
+        ))
+    );
+
+    // A call is refused: the MCP needs its sign-in, and a test says so.
+    app.state
+        .upstream
+        .call_tool(&mut mcp, "list_labels", None)
+        .await
+        .unwrap_err();
+    let tested = app
+        .post(&format!("/mcps/{}/probe", mcp.id))
+        .login_as(&admin)
+        .csrf()
+        .send()
+        .await;
+    assert_eq!(
+        tested.flashed("error"),
+        Some(json!("OAuth authorization required"))
+    );
+    let shown = page(&app, &admin, &format!("/mcps/{}/edit", mcp.id))
+        .await
+        .text();
+    let dialog = between(&shown, "id=\"edit-mcp\"", "</dialog>");
+    assert!(dialog.contains("<p class=\"banner__title\">Authorization required</p>"));
+    assert!(dialog.contains(&connect));
+
+    // Another address is another server.
+    app.put(&format!("/mcps/{}", mcp.id))
+        .login_as(&admin)
+        .csrf()
+        .form(&http_form(&[
+            ("name", "Gmail"),
+            ("httpUrl", "https://plain.example/mcp"),
+        ]))
+        .send()
+        .await;
+    let moved = find_mcp(&app, mcp.id).await;
+    assert_eq!(moved.oauth_support, None);
+    assert_eq!(moved.status, McpStatus::Ready);
+}
+
+#[tokio::test]
+async fn saves_the_oauth_client_entered_for_an_http_mcp() {
+    let app = app_with_an_open_listing().await;
+    let admin = create_admin(&app).await;
+    let mcp = create_mcp(&app, admin.id, |mcp| {
+        mcp.name = "Gmail".into();
+        mcp.http_url = Some("https://gmail.example/mcp".into());
+        mcp.oauth_support = Some(McpOauthSupport::Challenged);
+        mcp.mark_awaiting_sign_in();
+    })
+    .await;
+    let save = async |fields: &[(&str, &str)]| {
+        let mut form = http_form(&[("name", "Gmail"), ("httpUrl", "https://gmail.example/mcp")]);
+        form.extend_from_slice(fields);
+        app.put(&format!("/mcps/{}", mcp.id))
+            .login_as(&admin)
+            .csrf()
+            .form(&form)
+            .send()
+            .await;
+        find_mcp(&app, mcp.id).await
+    };
+    let sign_in = async || {
+        let mut signed_in = find_mcp(&app, mcp.id).await;
+        signed_in.oauth_access_token = app.core.encrypt_secret(Some("token"));
+        signed_in.oauth_redirect_uri = Some("https://old.example/cb".into());
+        signed_in.save(&*app.core.db).await.unwrap();
+    };
+
+    let saved = save(&[
+        ("oauthClientId", "client-1"),
+        ("oauthClientSecret", "secret-1"),
+        ("oauthScopes", "gmail.readonly gmail.compose"),
+    ])
+    .await;
+    assert_eq!(saved.oauth_client_id.as_deref(), Some("client-1"));
+    assert_eq!(
+        decrypt(&app, &saved.oauth_client_secret).as_deref(),
+        Some("secret-1")
+    );
+    assert_eq!(
+        saved.oauth_scopes.as_deref(),
+        Some("gmail.readonly gmail.compose")
+    );
+    // What a call showed is not undone by entering the client.
+    assert!(saved.oauth_required);
+
+    // The dialog shows the client and never the secret.
+    let shown = page(&app, &admin, &format!("/mcps/{}/edit", mcp.id))
+        .await
+        .text();
+    let dialog = between(&shown, "id=\"edit-mcp\"", "</dialog>");
+    assert!(dialog.contains("value=\"client-1\""));
+    assert!(dialog.contains("value=\"gmail.readonly gmail.compose\""));
+    assert!(dialog.contains("/mcps/oauth/callback</span>"));
+    assert!(!dialog.contains("secret-1"));
+
+    // Saved as it is, or from a form without the fields, everything stays.
+    sign_in().await;
+    for fields in [
+        vec![
+            ("oauthClientId", "client-1"),
+            ("oauthClientSecret", ""),
+            ("oauthScopes", "gmail.readonly gmail.compose"),
+        ],
+        vec![],
+    ] {
+        let kept = save(&fields).await;
+        assert!(kept.oauth_access_token.is_some());
+        assert_eq!(kept.oauth_client_secret, saved.oauth_client_secret);
+        assert_eq!(kept.oauth_scopes, saved.oauth_scopes);
+    }
+    // The same client entered again is for the redirect URI there is now.
+    let again = save(&[
+        ("oauthClientId", "client-1"),
+        ("oauthClientSecret", "secret-1"),
+    ])
+    .await;
+    assert!(again.oauth_access_token.is_some());
+    assert_eq!(again.oauth_redirect_uri, None);
+
+    // Another client has neither the account nor the secret of the first.
+    let other = save(&[("oauthClientId", "client-2"), ("oauthClientSecret", "")]).await;
+    assert_eq!(other.oauth_client_id.as_deref(), Some("client-2"));
+    assert_eq!(other.oauth_client_secret, None);
+    assert_eq!(other.oauth_access_token, None);
+    assert_ne!(other.oauth_generation, again.oauth_generation);
+
+    // A secret without its client is refused, and so are scopes that are none.
+    for (fields, message) in [
+        (
+            [("oauthClientId", ""), ("oauthClientSecret", "secret-3")],
+            "Enter the Client ID this secret belongs to",
+        ),
+        (
+            [("oauthClientId", "client-2"), ("oauthScopes", "a \"b\"")],
+            "Enter scopes separated by spaces",
+        ),
+    ] {
+        let mut form = http_form(&[("httpUrl", "https://gmail.example/mcp")]);
+        form.extend_from_slice(&fields);
+        let refused = from_script(app.put(&format!("/mcps/{}", mcp.id)))
+            .login_as(&admin)
+            .csrf()
+            .form(&form)
+            .send()
+            .await
+            .text();
+        assert!(refused.contains(message), "{refused}");
+    }
+
+    // At another address, what the form still shows is not entered anew.
+    let moved = app
+        .put(&format!("/mcps/{}", mcp.id))
+        .login_as(&admin)
+        .csrf()
+        .form(&{
+            let mut form = http_form(&[("httpUrl", "https://plain.example/mcp")]);
+            form.push(("oauthClientId", "client-2"));
+            form
+        })
+        .send()
+        .await;
+    assert_redirect(&moved, "/mcps");
+    assert_eq!(find_mcp(&app, mcp.id).await.oauth_client_id, None);
+}
+
+#[tokio::test]
+async fn blanks_the_client_that_was_entered_and_keeps_the_one_that_was_registered() {
+    let app = app_with_an_open_listing().await;
+    let admin = create_admin(&app).await;
+    for (method, kept) in [(None, false), (Some("none"), true)] {
+        let mcp = create_mcp(&app, admin.id, |mcp| {
+            mcp.http_url = Some("https://gmail.example/mcp".into());
+            mcp.oauth_client_id = Some("client".into());
+            mcp.oauth_client_auth_method = method.map(str::to_string);
+            mcp.oauth_access_token = app.core.encrypt_secret(Some("token"));
+        })
+        .await;
+        let mut form = http_form(&[("httpUrl", "https://gmail.example/mcp")]);
+        form.extend_from_slice(&[("oauthClientId", ""), ("oauthClientSecret", "")]);
+        app.put(&format!("/mcps/{}", mcp.id))
+            .login_as(&admin)
+            .csrf()
+            .form(&form)
+            .send()
+            .await;
+        let saved = find_mcp(&app, mcp.id).await;
+        assert_eq!(saved.oauth_client_id.is_some(), kept, "{method:?}");
+        assert_eq!(saved.oauth_access_token.is_some(), kept, "{method:?}");
+    }
+}
+
 #[tokio::test]
 async fn sends_a_refused_form_back_with_what_is_wrong() {
     let (app, calls) = app_with_mcp_servers().await;
@@ -1292,12 +1552,13 @@ async fn updates_an_mcp_and_tests_it_again() {
     assert!(!saved.enabled);
     assert_eq!(saved.status, McpStatus::Ready);
     assert_eq!(saved.last_error, None);
-    assert!(
-        calls
-            .all()
-            .iter()
-            .all(|call| call.url == "https://docs.example/v2/mcp")
-    );
+    // At its new address, where a sign-in it may offer is looked for too.
+    assert!(calls.all().iter().all(|call| {
+        call.url == "https://docs.example/v2/mcp"
+            || call
+                .url
+                .starts_with("https://docs.example/.well-known/oauth-protected-resource")
+    }));
     assert_eq!(find_mcp(&app, other.id).await.slug, "guides");
 
     // Saving it again keeps the slug it has.

@@ -5,6 +5,7 @@ use mymcps_builtin::BuiltinError;
 use mymcps_core::models::McpTransport;
 use mymcps_core::public_url::PublicUrlError;
 use mymcps_mcp::client::ClientError;
+use mymcps_mcp_auth::OAuthErrorKind;
 use mymcps_net::{HttpUrlError, RestrictedEndpointError};
 use mymcps_node::NodeError;
 
@@ -21,14 +22,14 @@ use crate::npm_update::McpNpmUpdateError;
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum UpstreamError {
     /// The MCP server answered HTTP 401 while the gateway connected to it
-    /// (`UpstreamUnauthorizedError`). The message quotes what the server
+    /// (`UpstreamUnauthorizedError`) or called one of its tools. The message quotes what the server
     /// said, already redacted.
     #[error("{0}")]
     Unauthorized(String),
 
     /// The MCP client failed: the server could not be reached, answered with
     /// a JSON-RPC error, did not answer in time, or answered something that
-    /// is not a result. An HTTP 401 after the handshake is in here, see
+    /// is not a result. An HTTP 401 to a listing is in here, see
     /// [`UpstreamError::is_unauthorized`].
     #[error(transparent)]
     Client(Arc<ClientError>),
@@ -127,6 +128,25 @@ impl UpstreamError {
             Self::Client(error) => error.is_unauthorized(),
             _ => false,
         }
+    }
+
+    /// The provider refused the saved refresh token (`invalid_grant`): it
+    /// expired or was revoked, and only a new sign-in replaces it.
+    pub fn is_refused_refresh(&self) -> bool {
+        matches!(
+            self,
+            Self::OAuth(error) if matches!(
+                &**error,
+                mymcps_mcp_auth::Error::OAuth(answer) if answer.kind() == OAuthErrorKind::InvalidGrant
+            )
+        )
+    }
+
+    /// The saved sign-in, or the want of one, was refused: by the MCP
+    /// server ([`Self::is_unauthorized`]) or by its OAuth provider
+    /// ([`Self::is_refused_refresh`]).
+    pub fn is_sign_in_refused(&self) -> bool {
+        self.is_unauthorized() || self.is_refused_refresh()
     }
 
     /// A discovered endpoint was refused by the address guard

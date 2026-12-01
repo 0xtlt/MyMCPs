@@ -342,4 +342,10 @@ pub const MIGRATIONS: &[Migration] = &[
             r#"update `mcps` set `provider_credential_id` = (select `provider_credentials`.`id` from `provider_credentials` where `provider_credentials`.`team_id` = `mcps`.`team_id` and `provider_credentials`.`provider` = 'google' and `provider_credentials`.`client_id` = `mcps`.`oauth_client_id`) where `builtin_key` = 'google-ads' and coalesce(`oauth_client_secret`, '') <> ''"#,
         ],
     },
+    // What is known of the OAuth sign-in of an HTTP MCP whose server lists
+    // its tools to anyone. Null: nothing, until it is tested or called.
+    Migration {
+        name: "database/migrations/1796100000000_add_oauth_support_to_mcps",
+        statements: &[r#"alter table `mcps` add column `oauth_support` varchar(16) null"#],
+    },
 ];

@@ -240,6 +240,7 @@ fn clear_unused_auth_secrets(mcp: &mut Mcp, was_auto: bool) {
     if mcp.auth_type != McpAuthType::Auto {
         if was_auto {
             forget_oauth_connection(mcp);
+            mcp.forget_oauth_support();
         } else {
             mcp.clear_oauth_connection();
         }
@@ -277,7 +278,7 @@ fn assign_oauth_application(
         // as a credential once everything else passed.
         Some(CredentialPick::New { .. }) | None => mcp.provider_credential_id = None,
     }
-    let client_id = payload.oauth_client_id.clone().unwrap_or_default();
+    let client_id = payload.client_id().unwrap_or_default().to_owned();
     let saved_secret = core.decrypt_secret(mcp.oauth_client_secret.as_deref());
     let client_secret = filled(&payload.oauth_client_secret)
         .map(str::to_string)
@@ -325,6 +326,64 @@ fn assign_oauth_application(
     mcp.oauth_client_secret =
         core.encrypt_secret_keeping(mcp.oauth_client_secret.as_deref(), Some(&client_secret));
     Vec::new()
+}
+
+/// Save the OAuth client and the scopes entered for an HTTP MCP, for a
+/// provider that registers no client by itself. `before` is the row as it
+/// was read, and `moved` says that this edit has forgotten its sign-in: what
+/// the form then still shows of it is not a new choice.
+///
+/// Tokens belong to the client that got them, so another client disconnects
+/// the account. A blank secret keeps the saved one for the same client only.
+fn assign_http_oauth_client(
+    core: &Core,
+    mcp: &mut Mcp,
+    payload: &McpPayload,
+    before: &Mcp,
+    moved: bool,
+) -> Result<(), ValidationError> {
+    if mcp.transport != McpTransport::Http || mcp.auth_type != McpAuthType::Auto {
+        return Ok(());
+    }
+    let typed_secret = filled(&payload.oauth_client_secret);
+    if let Some(client_id) = &payload.oauth_client_id {
+        let client_id = client_id.as_deref();
+        let shown = before.entered_oauth_client();
+        match client_id {
+            None if typed_secret.is_some() => {
+                return Err(ValidationError::single(
+                    "oauthClientId",
+                    "required",
+                    "Enter the Client ID this secret belongs to",
+                ));
+            }
+            None => {
+                if shown.is_some() && !moved {
+                    forget_oauth_connection(mcp);
+                }
+            }
+            Some(_) if client_id == shown && typed_secret.is_none() => {}
+            Some(client_id) => {
+                let same_client = Some(client_id) == shown && !moved;
+                let saved_secret = core.decrypt_secret(mcp.oauth_client_secret.as_deref());
+                if !same_client || typed_secret != saved_secret.as_deref() {
+                    if !moved {
+                        forget_oauth_connection(mcp);
+                    }
+                    mcp.oauth_client_id = Some(client_id.to_owned());
+                    mcp.oauth_client_secret = core.encrypt_secret(typed_secret);
+                }
+                // Entered again: for the redirect URI there is now.
+                mcp.oauth_redirect_uri = None;
+            }
+        }
+    }
+    if let Some(scopes) = &payload.oauth_scopes
+        && !(moved && *scopes == before.oauth_scopes)
+    {
+        mcp.oauth_scopes = scopes.clone();
+    }
+    Ok(())
 }
 
 /// Save the account name and app password of a built-in MCP, what agents may
@@ -578,7 +637,7 @@ async fn pick_credential(
             },
         );
     }
-    let client_id = filled(&payload.oauth_client_id);
+    let client_id = payload.client_id();
     if chosen.is_none()
         && client_id.is_none()
         && let Some(id) = mcp.provider_credential_id
@@ -745,6 +804,7 @@ pub async fn assign_mcp_from_payload(
     let core = upstream.core();
     // What it connected to and with before this edit.
     let before = mcp.probe_basis();
+    let saved = mcp.clone();
     let transport = payload.transport;
     // While npm MCPs are off, none is added: neither a new one nor one that
     // was something else. One that exists can still be changed.
@@ -798,6 +858,7 @@ pub async fn assign_mcp_from_payload(
         || mcp.builtin_key != next_builtin_key;
     if oauth_server_changed {
         forget_oauth_connection(mcp);
+        mcp.forget_oauth_support();
     }
 
     // Saved secrets are write-only and were entered for one destination. They
@@ -852,6 +913,7 @@ pub async fn assign_mcp_from_payload(
     mcp.enabled = payload.enabled.unwrap_or(false);
     clear_unused_auth_secrets(mcp, was_auto);
     apply_secrets(core, mcp, payload);
+    assign_http_oauth_client(core, mcp, payload, &saved, oauth_server_changed)?;
     let credential_provider = match transport {
         McpTransport::Builtin => upstream
             .builtin_mcp(payload.builtin_key.as_deref())
@@ -1303,7 +1365,8 @@ pub async fn store(
         .test_and_update_status(&mut mcp)
         .await
         .map_err(AppError::internal)?;
-    if needs_attention(&state.upstream, &mcp) {
+    // A new MCP that can be connected opens on it, like one that has to be.
+    if needs_attention(&state.upstream, &mcp) || mcp.offers_oauth_sign_in() {
         session.flash(EDITING_KEY, mcp.id);
     }
     session.flash("success", "MCP created");
@@ -1537,7 +1600,14 @@ pub async fn probe(
         .await
         .map_err(AppError::internal)?;
     if mcp.status == McpStatus::Ready {
-        session.flash("success", "Connection OK");
+        session.flash(
+            "success",
+            if mcp.offers_oauth_sign_in() {
+                "Connection OK. Its tools may need an account: select Connect to sign in with OAuth."
+            } else {
+                "Connection OK"
+            },
+        );
     } else {
         session.flash(
             "error",
@@ -1576,7 +1646,8 @@ pub async fn update_npm(
 }
 
 /// Whether an MCP signs in with OAuth: a built-in one whose provider does, or
-/// one that signs in by itself and asked for it or already holds a token.
+/// one that signs in by itself and asked for it, offers it, or already holds
+/// a token.
 pub(crate) fn uses_oauth(upstream: &Upstream, mcp: &Mcp) -> bool {
     match mcp.transport {
         McpTransport::Builtin => upstream
@@ -1584,7 +1655,9 @@ pub(crate) fn uses_oauth(upstream: &Upstream, mcp: &Mcp) -> bool {
             .is_some_and(|definition| definition.oauth().is_some()),
         _ => {
             mcp.auth_type == McpAuthType::Auto
-                && (mcp.oauth_required || is_set(&mcp.oauth_access_token))
+                && (mcp.oauth_required
+                    || is_set(&mcp.oauth_access_token)
+                    || mcp.offers_oauth_sign_in())
         }
     }
 }
