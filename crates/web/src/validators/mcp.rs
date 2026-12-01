@@ -275,6 +275,15 @@ fn mcp_payload() -> vine::VineObject {
             .trim()
             .regex(vine::js::regex(r"^(new|[1-9][0-9]{0,15})$", "").expect("a static pattern"))
             .optional(),
+        // The saved OAuth client of the team an HTTP MCP signs in with: the id
+        // of one, which the handler looks up. Blank is the client ID above.
+        // No larger than a number JavaScript holds exactly, which fits an `i64`.
+        "httpCredentialId" => vine::number()
+            .without_decimals()
+            .positive()
+            .max(9_007_199_254_740_991_i64 as f64)
+            .nullable()
+            .optional(),
         "credentialName" => crate::validators::credential::credential_name().optional(),
         // Sign-in of a built-in MCP whose provider issues passwords for apps.
         "builtinUsername" => vine::string().trim().max_length(254).optional(),
@@ -355,6 +364,14 @@ where
         .map(|value| Some(value.filter(|value| !value.is_empty())))
 }
 
+/// Like [`sent`], for an id.
+fn sent_id<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<i64>::deserialize(deserializer).map(Some)
+}
+
 /// What [`CREATE_MCP_VALIDATOR`] and [`UPDATE_MCP_VALIDATOR`] let through.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -391,6 +408,10 @@ pub struct McpPayload {
     /// `new`, or the id of a saved credential of the team.
     #[serde(default)]
     pub oauth_credential_id: Option<String>,
+    /// The id of a saved credential of the team, for an HTTP MCP. Like
+    /// `oauth_client_id`.
+    #[serde(default, deserialize_with = "sent_id")]
+    pub http_credential_id: Option<Option<i64>>,
     #[serde(default)]
     pub credential_name: Option<String>,
     #[serde(default)]

@@ -332,7 +332,7 @@ pub fn credentials_page(context: &PageContext, page: &CredentialsPage) -> Markup
         header class="page-header" {
             div class="page-header__text" {
                 h1 class="page-header__title" { "Credentials" }
-                p class="page-header__subtitle" { "OAuth clients your built-in MCPs sign in with, saved once for the team." }
+                p class="page-header__subtitle" { "OAuth clients your MCPs sign in with, saved once for the team." }
             }
             div class="page-header__actions" { (add_button()) }
         }

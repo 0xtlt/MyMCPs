@@ -842,6 +842,8 @@ impl Upstream {
 
         if registered {
             mcp.oauth_client_secret = self.core.encrypt_secret(client.client_secret.as_deref());
+            // This client replaces the saved one of the team.
+            mcp.provider_credential_id = None;
         }
         Ok(())
     }

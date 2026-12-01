@@ -2,14 +2,15 @@ use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteExecutor;
 
 use crate::crypto::Encryption;
-use crate::models::Mcp;
+use crate::db::Db;
+use crate::models::{Mcp, McpTransport};
 use crate::secrets;
 use crate::time::Timestamp;
 
 model! {
     /// An OAuth client a team registered with a provider, saved once and
     /// chosen by each of its built-in MCPs that signs in with that
-    /// provider: one Google Cloud client serves Google Ads and Google Search
+    /// provider, or by an HTTP MCP: one Google Cloud client serves Google Ads and Google Search
     /// Console. The name is unique in the team, and so is the Client ID of a
     /// provider.
     ///
@@ -121,13 +122,21 @@ impl ProviderCredential {
 
     /// Give `mcp` a copy of this client. `true` when its Client ID changed:
     /// its tokens were issued to another client, so its sign-in is dropped
-    /// and a sign-in in flight with it. A new secret alone keeps them.
+    /// and a sign-in in flight with it. A new secret alone keeps them. An
+    /// HTTP MCP that answers without a sign-in does not start to wait for one.
     pub fn copy_to(&self, mcp: &mut Mcp, encryption: &Encryption) -> bool {
         let renamed = mcp.oauth_client_id.as_deref() != Some(self.client_id.as_str());
         if renamed {
+            let signs_in = mcp.transport != McpTransport::Http
+                || mcp.oauth_required
+                || mcp.holds_oauth_sign_in();
             mcp.renew_oauth_generation();
+            // Its redirect URI is emptied too: the client is used with the
+            // one there is now.
             mcp.clear_oauth_connection();
-            mcp.mark_awaiting_sign_in();
+            if signs_in {
+                mcp.mark_awaiting_sign_in();
+            }
         }
         mcp.provider_credential_id = Some(self.id);
         mcp.oauth_client_id = Some(self.client_id.clone());
@@ -160,8 +169,10 @@ impl ProviderCredential {
         let mut change = CredentialChange::default();
         for mut mcp in mcps {
             let before = mcp.oauth_client_secret.clone();
+            let signed_in = mcp.holds_oauth_sign_in();
             if self.copy_to(&mut mcp, encryption) {
-                change.signed_out += 1;
+                // One that never signed in has nothing to connect again.
+                change.signed_out += u64::from(signed_in);
             } else if mcp.oauth_client_secret != before {
                 change.updated += 1;
             }
@@ -169,6 +180,35 @@ impl ProviderCredential {
         }
         transaction.commit().await?;
         Ok(change)
+    }
+
+    /// Save `mcp`, new or edited. The credential of an HTTP MCP is read again
+    /// under the write lock and copied as it is then: a change of it
+    /// meanwhile, which [`ProviderCredential::save_to_mcps`] writes only to
+    /// the MCPs linked by then, leaves no stale copy. `false`: the credential
+    /// is gone, and nothing was saved.
+    pub async fn save_mcp(
+        db: &Db,
+        encryption: &Encryption,
+        mcp: &mut Mcp,
+    ) -> Result<bool, sqlx::Error> {
+        let mut transaction = db.begin().await?;
+        if mcp.transport == McpTransport::Http
+            && let Some(id) = mcp.provider_credential_id
+        {
+            let Some(credential) = Self::find_in_team(&mut *transaction, mcp.team_id, id).await?
+            else {
+                return Ok(false);
+            };
+            credential.copy_to(mcp, encryption);
+        }
+        if mcp.is_persisted() {
+            mcp.save(&mut *transaction).await?;
+        } else {
+            mcp.insert(&mut *transaction).await?;
+        }
+        transaction.commit().await?;
+        Ok(true)
     }
 
     /// Delete the credential, only while no MCP uses it. `false`: one does.

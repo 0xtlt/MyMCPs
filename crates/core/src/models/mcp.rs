@@ -149,8 +149,8 @@ model! {
         /// longer the MCP's: a destination that was left and come back to is
         /// not the one the sign-in began on.
         pub oauth_generation: i64,
-        /// The saved OAuth client of its team that a built-in MCP signs in
-        /// with. `oauth_client_id` and `oauth_client_secret` hold a copy of
+        /// The saved OAuth client of its team that a built-in or HTTP MCP
+        /// signs in with. `oauth_client_id` and `oauth_client_secret` hold a copy of
         /// it, which a change of the credential rewrites.
         pub provider_credential_id: Option<i64>,
         /// What is known of the OAuth sign-in of an HTTP MCP, see
@@ -479,6 +479,8 @@ impl Mcp {
         self.auth_bearer = None;
         self.auth_header_value = None;
         self.clear_oauth_connection();
+        // Nor is the saved OAuth client it was given copied to it again.
+        self.provider_credential_id = None;
         self.set_health(if held {
             McpHealth::SignInRejected(reason.to_owned())
         } else {

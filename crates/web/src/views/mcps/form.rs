@@ -13,6 +13,7 @@ use url::Url;
 
 use crate::mcp_templates::McpTemplate;
 use crate::validators::mcp::McpListQuery;
+use crate::views::credentials::provider_label;
 use crate::views::icon::icon;
 use crate::views::mcps::builtin::{BuiltinFields, builtin_choices, builtin_fields, copy_field};
 use crate::views::mcps::{McpView, PublicApp, builtin_provider_name, builtin_setup_guide, href};
@@ -28,12 +29,14 @@ pub struct TailnetChoice {
     pub name: String,
 }
 
-/// A saved OAuth client of the team a built-in MCP can sign in with.
+/// A saved OAuth client of the team a built-in or HTTP MCP can sign in with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialChoice {
     pub id: i64,
     pub name: String,
     pub client_id: String,
+    /// Who issued it, such as `google`.
+    pub provider: String,
 }
 
 /// One row of the environment editor.
@@ -67,6 +70,9 @@ pub struct FormValues {
     pub oauth_scopes: String,
     /// `new`, or the id of the saved OAuth client chosen. Empty: the first.
     pub oauth_credential_id: String,
+    /// The id of the saved OAuth client an HTTP MCP uses. Empty: the one
+    /// entered.
+    pub http_credential_id: String,
     /// What a new saved OAuth client is called. Empty: a name of its own.
     pub credential_name: String,
     pub builtin_username: String,
@@ -101,6 +107,7 @@ impl Default for FormValues {
             oauth_client_id: String::new(),
             oauth_scopes: String::new(),
             oauth_credential_id: String::new(),
+            http_credential_id: String::new(),
             credential_name: String::new(),
             builtin_username: String::new(),
             builtin_password: String::new(),
@@ -196,6 +203,10 @@ impl FormValues {
                 .provider_credential_id
                 .map(|id| id.to_string())
                 .unwrap_or_default(),
+            http_credential_id: mcp
+                .provider_credential_id
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
             builtin_username: mcp.builtin_username.clone().unwrap_or_default(),
             builtin_aliases: mcp.builtin_aliases.join(", "),
             builtin_permissions: mcp.builtin_permissions.clone(),
@@ -252,6 +263,7 @@ impl FormValues {
             oauth_client_id: text(input, "oauthClientId"),
             oauth_scopes: text(input, "oauthScopes"),
             oauth_credential_id: text(input, "oauthCredentialId"),
+            http_credential_id: text(input, "httpCredentialId"),
             credential_name: text(input, "credentialName"),
             builtin_username: text(input, "builtinUsername"),
             builtin_password: text(input, "builtinPassword"),
@@ -275,7 +287,7 @@ pub struct McpForm {
     /// The tailnets of the team, to choose the network of an HTTP MCP from.
     pub tailnets: Vec<TailnetChoice>,
     /// The saved OAuth clients of the team, for a built-in MCP whose
-    /// provider shares them.
+    /// provider shares them, or an HTTP MCP.
     pub credentials: Vec<CredentialChoice>,
     /// npm MCPs are turned off on the instance: the form offers no npm
     /// package, unless the MCP it edits runs one already.
@@ -301,7 +313,7 @@ impl McpForm {
         self
     }
 
-    /// The form with the saved OAuth clients a built-in MCP can choose.
+    /// The form with the saved OAuth clients an MCP can choose.
     pub fn with_credentials(mut self, credentials: Vec<CredentialChoice>) -> Self {
         self.credentials = credentials;
         self
@@ -958,6 +970,39 @@ fn custom_fields(prefix: &str, form: &McpForm, saved: Option<&Saved>) -> Markup 
     }
 }
 
+/// Which OAuth client an HTTP MCP uses: one saved for the team, or the one
+/// entered for it. Only drawn once the team has a saved client.
+fn http_credential_field(prefix: &str, form: &McpForm) -> Markup {
+    if form.credentials.is_empty() {
+        return html! {};
+    }
+    let id = format!("{prefix}-http-credential");
+    let error = form.error("httpCredentialId");
+    let chosen = form.values.http_credential_id.as_str();
+    let help = format!("{id}-help");
+    html! {
+        div class="field" {
+            label class="field__label" for=(id) { "OAuth client" }
+            div class="select" {
+                select class="input" id=(id) name="httpCredentialId" aria-invalid=[error.map(|_| "true")]
+                    aria-describedby=(if error.is_some() { format!("{id}-error {help}") } else { help.clone() }) {
+                    option value="" { "Enter manually" }
+                    @for credential in &form.credentials {
+                        option value=(credential.id) selected[chosen == credential.id.to_string()] {
+                            (credential.name) " (" (provider_label(&credential.provider)) ")"
+                        }
+                    }
+                }
+                (icon("chevron-down"))
+            }
+            @if let Some(message) = error { p class="field__error" id=(format!("{id}-error")) { (message) } }
+            p class="field__help" id=(help) {
+                "Saved on the " a class="link" href="/credentials" { "Credentials" } " page, where a change applies to every MCP that uses it."
+            }
+        }
+    }
+}
+
 /// The OAuth client of a saved HTTP MCP, for a provider that registers none
 /// by itself. Not asked for when an MCP is added: most providers register
 /// the client, and the others only show once Connect is selected.
@@ -969,10 +1014,17 @@ fn oauth_client_fields(
 ) -> Markup {
     let mcp = saved.mcp;
     let values = &form.values;
-    let refused = ["oauthClientId", "oauthClientSecret", "oauthScopes"]
-        .iter()
-        .any(|field| form.refuses(field));
-    let custom = mcp.oauth_client_id.is_some() || mcp.oauth_requested_scopes.is_some() || refused;
+    let refused = [
+        "httpCredentialId",
+        "oauthClientId",
+        "oauthClientSecret",
+        "oauthScopes",
+    ]
+    .iter()
+    .any(|field| form.refuses(field));
+    let linked = mcp.provider_credential_id.is_some();
+    let custom =
+        linked || mcp.oauth_client_id.is_some() || mcp.oauth_requested_scopes.is_some() || refused;
     let applies = mcp.offers_oauth || mcp.oauth_required || mcp.has_oauth_access_token || custom;
     // A provider that only redirects to a loopback address has one client,
     // which MyMCPs registers.
@@ -980,10 +1032,20 @@ fn oauth_client_fields(
         return html! {};
     }
     // What was typed before another field was refused stays in sight.
-    let collapsed = !custom && values.oauth_client_id.is_empty() && values.oauth_scopes.is_empty();
+    let collapsed = !custom
+        && values.http_credential_id.is_empty()
+        && values.oauth_client_id.is_empty()
+        && values.oauth_scopes.is_empty();
+    let chosen = form
+        .credentials
+        .iter()
+        .any(|credential| credential.id.to_string() == values.http_credential_id);
+    // The select is only drawn once the team has a saved client.
+    let manual = (!form.credentials.is_empty()).then_some("httpCredentialId=");
     let shown = values.transport == McpTransport::Http && values.auth_type == McpAuthType::Auto;
     let id = format!("{prefix}-oauth-client");
-    let has_secret = mcp.has_oauth_client_secret;
+    // What it has of a saved client of the team is not entered for it.
+    let has_secret = mcp.has_oauth_client_secret && !linked;
     // The saved secret is that of the saved client, on the saved server.
     let saved_id = mcp.oauth_client_id.as_deref().unwrap_or_default();
     let saved_client = Saved {
@@ -1000,7 +1062,7 @@ fn oauth_client_fields(
         "oauthClientId",
         html! { "Client ID" },
     )
-    .value(&values.oauth_client_id)
+    .value(if chosen { "" } else { &values.oauth_client_id })
     .verbatim()
     .error(form.error("oauthClientId"));
     let client_id = if mcp.has_oauth_access_token {
@@ -1010,22 +1072,31 @@ fn oauth_client_fields(
     } else {
         client_id
     };
+    let redirect_hint = html! {
+        @if public_app.is_some() {
+            "Create an OAuth client there with this redirect URI."
+        } @else {
+            "Set APP_URL to see the redirect URI."
+        }
+    };
     let fields = html! {
         fieldset class="field-group" id=(id) hidden[collapsed] {
             legend class="field-group__label" { "Custom OAuth client " (optional_mark()) }
             p class="field-group__help" {
                 "Only for providers without automatic registration, such as Google. "
-                @if public_app.is_some() {
-                    "Create an OAuth client there with this redirect URI."
-                } @else {
-                    "Set APP_URL to see the redirect URI."
+                @match manual {
+                    Some(condition) => { span data-show-when=(condition) hidden[chosen] { (redirect_hint) } }
+                    None => { (redirect_hint) }
                 }
             }
             div class="stack" {
+                (http_credential_field(prefix, form))
                 @if let Some(app) = public_app {
-                    (copy_field("Redirect URI", &format!("{}/mcps/oauth/callback", app.url), "Copy redirect URI"))
+                    div data-show-when=[manual] hidden[chosen] {
+                        (copy_field("Redirect URI", &format!("{}/mcps/oauth/callback", app.url), "Copy redirect URI"))
+                    }
                 }
-                div class="grid grid--2" {
+                div class="grid grid--2" data-show-when=[manual] hidden[chosen] {
                     (client_id.render())
                     (secret_field(
                         Field::new(format!("{prefix}-oauth-client-secret"), "oauthClientSecret", secret_label("Client Secret", Some(&saved_client), has_secret))

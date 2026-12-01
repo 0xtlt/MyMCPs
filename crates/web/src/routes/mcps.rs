@@ -99,6 +99,23 @@ pub enum AssignError {
     Database(#[from] sqlx::Error),
 }
 
+fn http_credential_refusal() -> ValidationError {
+    ValidationError::single(
+        "httpCredentialId",
+        "credential",
+        "Choose an OAuth client saved for this team, or enter one",
+    )
+}
+
+/// Save an assigned MCP, with its saved OAuth client as it is now.
+pub(crate) async fn save_assigned(core: &Core, mcp: &mut Mcp) -> Result<(), AssignError> {
+    if ProviderCredential::save_mcp(&core.db, &core.encryption, mcp).await? {
+        Ok(())
+    } else {
+        Err(http_credential_refusal().into())
+    }
+}
+
 fn npm_env_refusal(field: String, message: impl Into<String>) -> ValidationError {
     ValidationError::single(field, "npmEnvironment", message)
 }
@@ -334,25 +351,61 @@ fn assign_oauth_application(
 /// the form then still shows of it is not a new choice.
 ///
 /// Tokens belong to the client that got them, so another client disconnects
-/// the account. A blank secret keeps the saved one for the same client only.
+/// the account. A blank secret keeps the saved one for the same client only,
+/// and never the one of a saved client of the team. `credential` is the one
+/// the form chose: it is copied, and the fields of a client are ignored.
 fn assign_http_oauth_client(
     core: &Core,
     mcp: &mut Mcp,
     payload: &McpPayload,
+    credential: Option<&ProviderCredential>,
     before: &Mcp,
     moved: bool,
 ) {
     if mcp.transport != McpTransport::Http || mcp.auth_type != McpAuthType::Auto {
+        if mcp.transport != McpTransport::Builtin {
+            mcp.provider_credential_id = None;
+        }
         return;
     }
     let typed_secret = filled(&payload.oauth_client_secret);
-    if let Some(client_id) = &payload.oauth_client_id {
+    // The form sends back the client it was linked to. Like one entered by
+    // hand, it was chosen for the server it had then.
+    let carried = moved
+        && credential
+            .is_some_and(|credential| Some(credential.id) == before.provider_credential_id);
+    let credential = credential.filter(|_| !carried);
+    // A form without these fields keeps the saved client of the team.
+    let unlinks = before.provider_credential_id.is_some()
+        && (moved || payload.http_credential_id.is_some() || payload.oauth_client_id.is_some());
+    let entered = payload
+        .oauth_client_id
+        .as_ref()
+        .filter(|_| !carried)
+        .or(unlinks.then_some(&None));
+    if let Some(credential) = credential {
+        let secret = credential.secret(&core.encryption);
+        let same_client = before.entered_oauth_client() == Some(credential.client_id.as_str())
+            && core.decrypt_secret(before.oauth_client_secret.as_deref()) == secret;
+        if !same_client && !moved {
+            forget_oauth_connection(mcp);
+        }
+        mcp.provider_credential_id = Some(credential.id);
+        mcp.oauth_client_id = Some(credential.client_id.clone());
+        mcp.oauth_client_secret =
+            core.encrypt_secret_keeping(mcp.oauth_client_secret.as_deref(), secret.as_deref());
+        // Chosen: for the redirect URI there is now.
+        mcp.oauth_redirect_uri = None;
+    } else if let Some(client_id) = entered {
+        if unlinks {
+            mcp.provider_credential_id = None;
+        }
         let client_id = client_id.as_deref();
-        let shown = before.entered_oauth_client();
+        let shown = before.entered_oauth_client().filter(|_| !unlinks);
         match client_id {
             // The validator refuses a secret without a client.
             None => {
-                if shown.is_some() && !moved {
+                if (shown.is_some() || unlinks) && !moved {
                     forget_oauth_connection(mcp);
                 }
             }
@@ -542,7 +595,9 @@ fn assign_builtin_credentials(
         mcp.builtin_permissions = None;
         mcp.builtin_aliases = None;
     }
-    if definition.is_none_or(|definition| definition.oauth().is_none()) {
+    if payload.transport == McpTransport::Builtin
+        && definition.is_none_or(|definition| definition.oauth().is_none())
+    {
         mcp.provider_credential_id = None;
     }
     let Some(definition) = definition else {
@@ -839,6 +894,18 @@ pub async fn assign_mcp_from_payload(
         _ => None,
     };
 
+    let http_credential = match payload.http_credential_id.flatten() {
+        Some(id) if transport == McpTransport::Http && payload.auth_type == McpAuthType::Auto => {
+            match ProviderCredential::find_in_team(&*core.db, mcp.team_id, id).await? {
+                Some(credential) => Some(credential),
+                None => {
+                    return Err(http_credential_refusal().into());
+                }
+            }
+        }
+        _ => None,
+    };
+
     // A row that was never saved has no transport yet.
     let transport_changed = !mcp.is_persisted() || mcp.transport != transport;
     // The network is part of where a request goes: the same URL names another
@@ -849,6 +916,9 @@ pub async fn assign_mcp_from_payload(
         || network_changed
         || mcp.http_url != next_http_url
         || mcp.builtin_key != next_builtin_key;
+    if transport_changed {
+        mcp.provider_credential_id = None;
+    }
     if oauth_server_changed {
         forget_oauth_connection(mcp);
         mcp.forget_oauth_support();
@@ -906,7 +976,14 @@ pub async fn assign_mcp_from_payload(
     mcp.enabled = payload.enabled.unwrap_or(false);
     clear_unused_auth_secrets(mcp, was_auto);
     apply_secrets(core, mcp, payload);
-    assign_http_oauth_client(core, mcp, payload, &saved, oauth_server_changed);
+    assign_http_oauth_client(
+        core,
+        mcp,
+        payload,
+        http_credential.as_ref(),
+        &saved,
+        oauth_server_changed,
+    );
     let credential_provider = match transport {
         McpTransport::Builtin => upstream
             .builtin_mcp(payload.builtin_key.as_deref())
@@ -992,7 +1069,7 @@ async fn tailnet_choices(db: &Db, team_id: i64) -> Result<Vec<TailnetChoice>, sq
 }
 
 /// The saved OAuth clients of a team, for the built-in MCPs whose provider
-/// shares them.
+/// shares them and for HTTP MCPs.
 async fn credential_choices(db: &Db, team_id: i64) -> Result<Vec<CredentialChoice>, sqlx::Error> {
     Ok(ProviderCredential::of_team(&**db, team_id, None)
         .await?
@@ -1001,6 +1078,7 @@ async fn credential_choices(db: &Db, team_id: i64) -> Result<Vec<CredentialChoic
             id: credential.id,
             name: credential.name,
             client_id: credential.client_id,
+            provider: credential.provider,
         })
         .collect())
 }
@@ -1337,7 +1415,11 @@ pub async fn store(
         team_id: team.id(),
         ..Default::default()
     };
-    match assign_mcp_from_payload(&state.upstream, &mut mcp, &payload, None).await {
+    let mut assigned = assign_mcp_from_payload(&state.upstream, &mut mcp, &payload, None).await;
+    if assigned.is_ok() {
+        assigned = save_assigned(&state.core, &mut mcp).await;
+    }
+    match assigned {
         Ok(()) => {}
         Err(AssignError::Refused(error)) => {
             return Ok(refused_create(
@@ -1351,7 +1433,6 @@ pub async fn store(
         }
         Err(AssignError::Database(error)) => return Err(error.into()),
     }
-    mcp.insert(&*state.core.db).await?;
 
     state
         .upstream
@@ -1434,7 +1515,12 @@ pub async fn update(
         .clone()
         .filter(|package| saved.transport == McpTransport::Npm && !package.is_empty());
     let mut mcp = saved.clone();
-    match assign_mcp_from_payload(&state.upstream, &mut mcp, &payload, Some(saved.id)).await {
+    let mut assigned =
+        assign_mcp_from_payload(&state.upstream, &mut mcp, &payload, Some(saved.id)).await;
+    if assigned.is_ok() {
+        assigned = save_assigned(&state.core, &mut mcp).await;
+    }
+    match assigned {
         Ok(()) => {}
         Err(AssignError::Refused(error)) => {
             let form = McpForm::refused(FormValues::from_input(&input), &error)
@@ -1449,8 +1535,8 @@ pub async fn update(
     }
     let entered_oauth_client_changed = mcp.entered_oauth_client() != saved.entered_oauth_client()
         || (mcp.entered_oauth_client().is_some()
-            && mcp.oauth_client_secret != saved.oauth_client_secret);
-    mcp.save(&*state.core.db).await?;
+            && (mcp.oauth_client_secret != saved.oauth_client_secret
+                || mcp.provider_credential_id != saved.provider_credential_id));
     // Another package must not start in what the previous one left behind.
     if previous_npm_package.is_some() && previous_npm_package != mcp.npm_package {
         discard_sandbox(&state.upstream, mcp.id).await;
