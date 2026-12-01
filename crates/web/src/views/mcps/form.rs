@@ -667,7 +667,7 @@ impl<'a> Field<'a> {
                 label class="field__label" for=(self.id) { (self.label) }
                 @match self.toggle {
                     Some((show, hide)) => {
-                        div class="input-group" {
+                        div class=(if self.verbatim { "input-group input--mono" } else { "input-group" }) {
                             (control)
                             button type="button" class="input-group__action" data-password-toggle=(format!("#{}", self.id))
                                 aria-pressed="false" aria-label=(show) data-label-pressed=(hide) { (icon("eye")) (icon("eye-off")) }
@@ -1005,14 +1005,14 @@ fn oauth_client_fields(
     .error(form.error("oauthClientId"));
     let client_id = if mcp.has_oauth_access_token {
         client_id.help(html! {
-            "Changing or clearing the Client ID or Client Secret disconnects the account."
+            "Changing the Client ID or Client Secret disconnects the account."
         })
     } else {
         client_id
     };
     let fields = html! {
         fieldset class="field-group" id=(id) hidden[collapsed] {
-            legend class="field-group__label" { "OAuth client " (optional_mark()) }
+            legend class="field-group__label" { "Custom OAuth client " (optional_mark()) }
             p class="field-group__help" {
                 "Only for providers without automatic registration, such as Google. "
                 @if public_app.is_some() {

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mymcps_builtin::BuiltinError;
-use mymcps_core::models::McpTransport;
+use mymcps_core::models::{McpOauthBasis, McpTransport};
 use mymcps_core::public_url::PublicUrlError;
 use mymcps_mcp::client::ClientError;
 use mymcps_mcp_auth::OAuthErrorKind;
@@ -56,6 +56,15 @@ pub enum UpstreamError {
     /// exchange of the code or the refresh of the tokens.
     #[error(transparent)]
     OAuth(Arc<mymcps_mcp_auth::Error>),
+
+    /// The provider refused the saved refresh token (`invalid_grant`): it
+    /// expired or was revoked, and only a new sign-in replaces it. `basis` is
+    /// the sign-in it refused, which may no longer be the one that is saved.
+    #[error("{error}")]
+    RefusedRefresh {
+        error: Arc<mymcps_mcp_auth::Error>,
+        basis: Arc<McpOauthBasis>,
+    },
 
     /// A built-in MCP refused or failed. See
     /// [`UpstreamError::is_builtin_tool_error`] for the failures meant for
@@ -130,16 +139,25 @@ impl UpstreamError {
         }
     }
 
-    /// The provider refused the saved refresh token (`invalid_grant`): it
-    /// expired or was revoked, and only a new sign-in replaces it.
+    /// What a renewal of the sign-in `basis` failed with.
+    pub(crate) fn from_renewal(error: mymcps_mcp_auth::Error, basis: &McpOauthBasis) -> Self {
+        match error {
+            mymcps_mcp_auth::Error::OAuth(answer)
+                if answer.kind() == OAuthErrorKind::InvalidGrant =>
+            {
+                Self::RefusedRefresh {
+                    error: Arc::new(mymcps_mcp_auth::Error::OAuth(answer)),
+                    basis: Arc::new(basis.clone()),
+                }
+            }
+            error => error.into(),
+        }
+    }
+
+    /// The provider refused the saved refresh token, see
+    /// [`UpstreamError::RefusedRefresh`].
     pub fn is_refused_refresh(&self) -> bool {
-        matches!(
-            self,
-            Self::OAuth(error) if matches!(
-                &**error,
-                mymcps_mcp_auth::Error::OAuth(answer) if answer.kind() == OAuthErrorKind::InvalidGrant
-            )
-        )
+        matches!(self, Self::RefusedRefresh { .. })
     }
 
     /// The saved sign-in, or the want of one, was refused: by the MCP

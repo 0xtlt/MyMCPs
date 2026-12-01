@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::errors::{Error, MetadataDocument};
 use crate::http::{
-    HttpFetch, HttpFetchError, HttpRequest, HttpResponse, fetch_within_origin, header_value,
+    HttpFetch, HttpFetchError, HttpRequest, HttpResponse, fetch_within_origin, header_fields,
     resolve,
 };
 use crate::json;
@@ -37,27 +37,60 @@ pub struct WwwAuthenticateParams {
     pub error: Option<String>,
 }
 
-/// Extract `resource_metadata`, `scope`, and `error` from the
-/// `WWW-Authenticate` header of a response.
+/// Extract `resource_metadata`, `scope`, and `error` from the `Bearer`
+/// challenge of the `WWW-Authenticate` header of a response.
+///
+/// The SDK only reads a header that starts with that challenge. A server may
+/// name other schemes before it, in the same field or in one of its own.
 pub fn extract_www_authenticate_params(headers: &HeaderMap) -> WwwAuthenticateParams {
-    let Some(header) = header_value(headers, WWW_AUTHENTICATE).filter(|header| !header.is_empty())
-    else {
-        return WwwAuthenticateParams::default();
-    };
-    let mut words = header.split(' ');
-    let scheme = words.next().unwrap_or_default();
-    let has_parameters = words.next().is_some_and(|word| !word.is_empty());
-    if !scheme.eq_ignore_ascii_case("bearer") || !has_parameters {
-        return WwwAuthenticateParams::default();
-    }
-
+    let challenge = bearer_challenge(headers);
     WwwAuthenticateParams {
         // An invalid URL is ignored.
-        resource_metadata_url: www_authenticate_field(&header, "resource_metadata")
+        resource_metadata_url: www_authenticate_field(&challenge, "resource_metadata")
             .and_then(|url| Url::parse(&url).ok()),
-        scope: www_authenticate_field(&header, "scope"),
-        error: www_authenticate_field(&header, "error"),
+        scope: www_authenticate_field(&challenge, "scope"),
+        error: www_authenticate_field(&challenge, "error"),
     }
+}
+
+/// The `WWW-Authenticate` fields from their first `Bearer` challenge on, as
+/// the SDK reads a header that starts with it. Empty when there is none.
+fn bearer_challenge(headers: &HeaderMap) -> String {
+    let mut elements = Vec::new();
+    for field in header_fields(headers, WWW_AUTHENTICATE) {
+        for element in list_elements(&field) {
+            if !elements.is_empty() || starts_bearer_challenge(element) {
+                elements.push(element.to_owned());
+            }
+        }
+    }
+    elements.join(", ")
+}
+
+/// The elements of a comma-separated header. A comma in quotes separates
+/// nothing.
+fn list_elements(field: &str) -> Vec<&str> {
+    let mut quoted = false;
+    let mut escaped = false;
+    field
+        .split(|character| {
+            let separates = character == ',' && !quoted;
+            if character == '"' && !escaped {
+                quoted = !quoted;
+            }
+            escaped = quoted && !escaped && character == '\\';
+            separates
+        })
+        .map(|element| element.trim_matches([' ', '\t']))
+        .collect()
+}
+
+/// `Bearer` and its first parameter, one space apart. A parameter that is
+/// named `bearer` is not one.
+fn starts_bearer_challenge(element: &str) -> bool {
+    element.split_once(' ').is_some_and(|(scheme, parameters)| {
+        scheme.eq_ignore_ascii_case("bearer") && !parameters.starts_with([' ', '='])
+    })
 }
 
 /// The first `name="value"` or `name=value` of the header, wherever the name
@@ -331,6 +364,9 @@ pub async fn discover_authorization_server_metadata<F: HttpFetch + ?Sized>(
 pub struct ServerInfoOptions {
     /// Override URL for the protected resource metadata endpoint.
     pub resource_metadata_url: Option<Url>,
+    /// The protected resource metadata, for a caller that already read it:
+    /// it is not looked for again.
+    pub resource_metadata: Option<OAuthProtectedResourceMetadata>,
 }
 
 /// The authorization server of an MCP server, as far as it was discovered.
@@ -357,18 +393,21 @@ pub async fn discover_oauth_server_info<F: HttpFetch + ?Sized>(
     server_url: &Url,
     options: ServerInfoOptions,
 ) -> Result<OAuthServerInfo, Error> {
-    // RFC 9728 not supported -- fall back to treating the server URL as the
-    // authorization server.
-    let resource_metadata = discover_oauth_protected_resource_metadata(
-        fetch,
-        server_url,
-        ProtectedResourceMetadataOptions {
-            protocol_version: None,
-            resource_metadata_url: options.resource_metadata_url,
-        },
-    )
-    .await
-    .ok();
+    let resource_metadata = match options.resource_metadata {
+        Some(metadata) => Some(metadata),
+        // RFC 9728 not supported -- fall back to treating the server URL as
+        // the authorization server.
+        None => discover_oauth_protected_resource_metadata(
+            fetch,
+            server_url,
+            ProtectedResourceMetadataOptions {
+                protocol_version: None,
+                resource_metadata_url: options.resource_metadata_url,
+            },
+        )
+        .await
+        .ok(),
+    };
 
     let advertised = resource_metadata
         .as_ref()
@@ -424,6 +463,48 @@ mod tests {
         assert_eq!(params.error.as_deref(), Some("invalid_token"));
         assert_eq!(
             extract_www_authenticate_params(&header("Basic realm=\"x\"")),
+            WwwAuthenticateParams::default()
+        );
+    }
+
+    #[test]
+    fn reads_the_bearer_challenge_among_those_of_other_schemes() {
+        const PRM: &str = "https://mcp.example/prm";
+        let bearer = format!(r#"Bearer error="invalid_token", resource_metadata="{PRM}""#);
+        let mut fields = HeaderMap::new();
+        // A quote left open does not reach the next field.
+        for field in [r#"Digest realm="open"#, "Negotiate", bearer.as_str()] {
+            fields.append(WWW_AUTHENTICATE, HeaderValue::from_str(field).unwrap());
+        }
+        for headers in [
+            header(&format!(r#"Basic realm="mcp", {bearer}"#)),
+            header(&format!(
+                r#"Basic realm="a, b \", c", charset="UTF-8",{bearer}"#
+            )),
+            header(&format!("Negotiate, {bearer}")),
+            header(&format!("Negotiate dG9rZW4=, {bearer}")),
+            header(&format!(
+                r#"DPoP error="of_dpop", scope="of_dpop", resource_metadata="https://dpop.example", {bearer}"#
+            )),
+            header(&format!(
+                r#"Digest bearer ="x", {bearer}, DPoP algs="ES256""#
+            )),
+            fields,
+        ] {
+            let params = extract_www_authenticate_params(&headers);
+            assert_eq!(
+                params.resource_metadata_url.as_ref().map(Url::as_str),
+                Some(PRM),
+                "{headers:?}"
+            );
+            assert_eq!(params.error.as_deref(), Some("invalid_token"));
+            assert_eq!(params.scope, None, "{headers:?}");
+        }
+        // Not a challenge: what another scheme quotes.
+        assert_eq!(
+            extract_www_authenticate_params(&header(&format!(
+                r#"Basic realm="x, Bearer resource_metadata={PRM}""#
+            ))),
             WwwAuthenticateParams::default()
         );
     }

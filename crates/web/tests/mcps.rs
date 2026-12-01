@@ -1467,7 +1467,7 @@ async fn never_sends_a_client_secret_back_when_another_field_is_refused() {
     assert!(!refused.contains("typed-secret"));
     // The Client ID stays, in sight.
     assert!(refused.contains("value=\"typed-client\""));
-    assert!(!refused.contains("Custom OAuth client"));
+    assert!(!refused.contains("aria-controls=\"edit-mcp-oauth-client\""));
 }
 
 #[tokio::test]
@@ -1527,11 +1527,9 @@ async fn the_dialog_shows_an_oauth_client_where_one_can_be_used() {
     assert!(saved.contains(&format!(
         "data-hide-when=\"{condition}\" hidden>The saved secret only works with the saved Client ID and server. Enter the new one.</p>"
     )));
-    assert!(
-        saved.contains(
-            "Changing or clearing the Client ID or Client Secret disconnects the account."
-        )
-    );
+    assert!(saved.contains("Changing the Client ID or Client Secret disconnects the account."));
+    assert!(saved.contains("<legend class=\"field-group__label\">Custom OAuth client "));
+    assert!(saved.contains("<div class=\"input-group input--mono\"><input class=\"input-group__control\" id=\"edit-mcp-oauth-client-secret\""));
     let secret = between(&saved, "id=\"edit-mcp-oauth-client-secret\"", "</div>");
     assert!(secret.contains("type=\"password\""));
     assert!(secret.contains("data-password-toggle=\"#edit-mcp-oauth-client-secret\""));

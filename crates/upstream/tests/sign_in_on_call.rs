@@ -269,7 +269,7 @@ async fn connects_by_the_metadata_a_refused_call_names() {
         Some("gmail.readonly gmail.compose")
     );
     assert_eq!(pending.resource.as_deref(), Some(MCP_URL));
-    assert!(!calls.to(NAMED).is_empty());
+    assert_eq!(calls.to(NAMED).len(), 1);
     // A test knows of the sign-in by the same document.
     mcp.oauth_support = None;
     mcp.mark_untested();
@@ -298,6 +298,39 @@ async fn looks_at_the_well_known_locations_when_the_named_metadata_is_not_of_thi
 }
 
 #[tokio::test]
+async fn neither_saves_nor_requests_named_metadata_that_carries_a_credential() {
+    const HOST: &str = "https://metadata.example/";
+    let core = TestCore::new().await;
+    let (upstream, calls) = upstream(&core, |call| match call.url.as_str() {
+        MCP_URL if call.json()["method"] == "tools/call" => status(401)
+            .header(
+                "WWW-Authenticate",
+                &format!(r#"Bearer resource_metadata="{HOST}%6Fpaque-value""#),
+            )
+            .unwrap(),
+        _ => google_call(call),
+    });
+    let held = encrypt(&core, "opaque-value");
+    let mut mcp = gmail(&core, |mcp| {
+        enter_client(&core, mcp);
+        mcp.oauth_access_token = held;
+    })
+    .await;
+    call(&upstream, &mut mcp).await.unwrap_err();
+    let mut mcp = find_mcp(&core, mcp.id).await;
+    assert!(mcp.health().awaits_sign_in());
+    assert_eq!(mcp.oauth_resource_metadata_url, None);
+
+    // One that was saved before the MCP held that credential.
+    mcp.oauth_resource_metadata_url = Some(format!("{HOST}google-secret"));
+    mcp.save(&*core.db).await.unwrap();
+    let (url, _) = start(&upstream, &mut mcp).await;
+    assert_eq!(url.host_str(), Some("accounts.google.com"));
+    upstream.test_and_update_status(&mut mcp).await.unwrap();
+    assert!(calls.all().iter().all(|call| !call.url.starts_with(HOST)));
+}
+
+#[tokio::test]
 async fn refuses_named_metadata_in_a_restricted_network() {
     const INTERNAL: &str = "http://169.254.169.254/latest/meta-data";
     let core = TestCore::new().await;
@@ -317,7 +350,8 @@ async fn refuses_named_metadata_in_a_restricted_network() {
 
 #[tokio::test]
 async fn keeps_the_scopes_asked_for_apart_from_those_granted() {
-    const ASKED: &str = "gmail.readonly gmail.compose";
+    const ASKED: &str = "gmail.modify gmail.settings.basic";
+    const LISTED: &str = "gmail.readonly gmail.compose";
     let core = TestCore::new().await;
     let (upstream, _) = upstream(&core, |call| match call.url.as_str() {
         "https://oauth2.example/token" => {
@@ -360,7 +394,7 @@ async fn keeps_the_scopes_asked_for_apart_from_those_granted() {
     mcp.oauth_requested_scopes = None;
     mcp.save(&*core.db).await.unwrap();
     let (url, _) = start(&upstream, &mut mcp).await;
-    assert_eq!(query(&url, "scope").as_deref(), Some(ASKED));
+    assert_eq!(query(&url, "scope").as_deref(), Some(LISTED));
 }
 
 /// Google, which holds the answer to the URL the gate is armed with.
@@ -581,6 +615,56 @@ async fn a_refused_renewal_has_to_be_authorized_again() {
     assert!(matches!(mcp.health(), McpHealth::SignInRejected(_)));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewal_refused_after_a_new_sign_in_says_nothing_of_it() {
+    const TOKEN: &str = "https://oauth2.example/token";
+    for testing in [false, true] {
+        let core = TestCore::new().await;
+        let gate = Arc::new(Gate::default());
+        let upstream = held_google(&core, gate.clone());
+        let (access, refresh) = (encrypt(&core, "access-old"), encrypt(&core, "refresh-old"));
+        let mut mcp = gmail(&core, |mcp| {
+            enter_client(&core, mcp);
+            mcp.oauth_access_token = access;
+            mcp.oauth_refresh_token = refresh;
+            mcp.oauth_token_expires_at = Some(Timestamp::now() - chrono::Duration::hours(1));
+            mcp.oauth_issuer = Some(ISSUER.into());
+            mcp.status = McpStatus::Ready;
+        })
+        .await;
+        let id = mcp.id;
+        gate.arm(TOKEN);
+        let refused = tokio::spawn(async move {
+            if testing {
+                upstream.test_and_update_status(&mut mcp).await.unwrap();
+            } else {
+                let error = call(&upstream, &mut mcp).await.unwrap_err();
+                assert!(error.is_refused_refresh(), "{error}");
+            }
+            mcp
+        });
+        gate.reached().await;
+        // Signed in again while the old refresh token is being refused.
+        let mut signed_in = find_mcp(&core, id).await;
+        signed_in.oauth_access_token = encrypt(&core, "good-token");
+        signed_in.oauth_refresh_token = encrypt(&core, "refresh-new");
+        signed_in.oauth_token_expires_at = Some(Timestamp::now() + chrono::Duration::hours(1));
+        signed_in.set_health(McpHealth::Ready);
+        signed_in.save(&*core.db).await.unwrap();
+        gate.release();
+
+        let held = refused.await.unwrap();
+        let saved = find_mcp(&core, id).await;
+        for mcp in [held, saved] {
+            assert_eq!(mcp.health(), McpHealth::Ready, "testing: {testing}");
+            assert_eq!(
+                decrypt(&core, &mcp.oauth_access_token).as_deref(),
+                Some("good-token")
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_call_refused_with_the_sign_in_before_says_nothing_of_the_new_one() {
     let core = TestCore::new().await;
@@ -677,7 +761,7 @@ async fn connects_with_the_client_entered_for_it_and_then_calls_its_tools() {
     assert!(
         error.contains("Create an OAuth client")
             && error.contains(CALLBACK)
-            && error.ends_with("under OAuth client below"),
+            && error.ends_with("under Custom OAuth client"),
         "{error}"
     );
 

@@ -294,6 +294,7 @@ async fn run(call: &Value, fetch: &Replay<'_>) -> Result<Value, Error> {
                 &url(call, "serverUrl").unwrap(),
                 ServerInfoOptions {
                     resource_metadata_url: url(call, "resourceMetadataUrl"),
+                    ..Default::default()
                 },
             )
             .await?;
@@ -316,6 +317,7 @@ async fn run(call: &Value, fetch: &Replay<'_>) -> Result<Value, Error> {
                 &server_url,
                 ServerInfoOptions {
                     resource_metadata_url: params.resource_metadata_url.clone(),
+                    ..Default::default()
                 },
             )
             .await?;
@@ -457,11 +459,20 @@ fn describe(error: &Error) -> Value {
 #[tokio::test]
 async fn makes_the_requests_of_the_sdk_and_ends_as_it_does() {
     let fixture: Value = serde_json::from_str(include_str!("fixtures/scenarios.json")).unwrap();
-    let cases = fixture["cases"].as_array().unwrap();
+    let mut cases = fixture["cases"].as_array().unwrap().clone();
     assert!(cases.len() > 400);
+    // The port departs from the SDK on purpose where another scheme precedes
+    // the `Bearer` challenge: it reads that challenge.
+    let departure = cases
+        .iter_mut()
+        .find(|case| case["name"] == "after a 401: two header fields")
+        .unwrap();
+    const NAMED: &str = "https://mcp.example/meta/prm";
+    departure["requests"][1]["url"] = json!(NAMED);
+    departure["returned"]["params"]["resourceMetadataUrl"] = json!(NAMED);
 
     let mut failures = Vec::new();
-    for case in cases {
+    for case in &cases {
         let name = case["name"].as_str().unwrap();
         let call = &case["call"];
         let replay = Replay::new(case["requests"].as_array().unwrap());

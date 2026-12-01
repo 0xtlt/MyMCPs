@@ -13,6 +13,7 @@ use mymcps_builtin::oauth::{
 use mymcps_core::crypto::random_base64url;
 use mymcps_core::models::{Mcp, McpAuthType, McpOauthBasis, McpTransport};
 use mymcps_core::public_url::PublicUrlError;
+use mymcps_core::redaction::url_carries_credentials;
 use mymcps_core::{Config, Timestamp};
 use mymcps_mcp_auth::{
     AuthorizationServerMetadata, AuthorizationServerMetadataOptions, ClientAuthMethod,
@@ -590,20 +591,22 @@ impl Upstream {
         })
     }
 
-    /// Where a refused tool call said the protected resource metadata is
+    /// The protected resource metadata at the URL a refused tool call named
     /// (RFC 9728 Section 5.1), when it is there and names the provider of
     /// this MCP. Otherwise the well-known locations are looked at, as for a
-    /// server that names none. The URL is the server's choice: an address
-    /// the guard refuses ends the flow, as it does for any other endpoint.
-    async fn challenged_metadata_url(
+    /// server that names none. The URL is the server's choice: one that
+    /// carries a credential is not requested, and an address the guard
+    /// refuses ends the flow, as it does for any other endpoint.
+    async fn challenged_metadata(
         &self,
         mcp: &Mcp,
         server_url: &Url,
         endpoints: &OAuthEndpoints,
-    ) -> Result<Option<Url>, UpstreamError> {
+    ) -> Result<Option<OAuthProtectedResourceMetadata>, UpstreamError> {
         const LABEL: &str = "OAuth protected resource metadata URL";
         let Some(url) = present(&mcp.oauth_resource_metadata_url)
             .and_then(|url| parse_http_url(url, LABEL).ok())
+            .filter(|url| !url_carries_credentials(&self.core.encryption, url, mcp))
         else {
             return Ok(None);
         };
@@ -613,12 +616,12 @@ impl Upstream {
             server_url,
             ProtectedResourceMetadataOptions {
                 protocol_version: None,
-                resource_metadata_url: Some(url.clone()),
+                resource_metadata_url: Some(url),
             },
         )
         .await;
         match found {
-            Ok(metadata) => Ok(names_provider_of(mcp, &metadata).then_some(url)),
+            Ok(metadata) => Ok(names_provider_of(mcp, &metadata).then_some(metadata)),
             Err(error) => match error.downcast_fetch_error::<RestrictedEndpointError>() {
                 Some(refused) => Err(refused.clone().into()),
                 None => Ok(None),
@@ -635,9 +638,10 @@ impl Upstream {
         let mut discovery_error: Option<String> = None;
 
         let options = ServerInfoOptions {
-            resource_metadata_url: self
-                .challenged_metadata_url(mcp, &server_url, endpoints)
+            resource_metadata: self
+                .challenged_metadata(mcp, &server_url, endpoints)
                 .await?,
+            ..Default::default()
         };
         let server_info: Option<OAuthServerInfo> =
             match discover_oauth_server_info(endpoints, &server_url, options).await {
@@ -757,10 +761,7 @@ impl Upstream {
         let lookup = async {
             let endpoints = self.oauth_endpoints_for(mcp).await.ok()?;
             let server_url = parse_http_url(mcp.http_url.as_deref()?, "MCP URL").ok()?;
-            if let Ok(Some(_)) = self
-                .challenged_metadata_url(mcp, &server_url, &endpoints)
-                .await
-            {
+            if let Ok(Some(_)) = self.challenged_metadata(mcp, &server_url, &endpoints).await {
                 return Some(true);
             }
             match discover_oauth_protected_resource_metadata(
@@ -980,11 +981,11 @@ impl Upstream {
                 {
                     return Err(UpstreamError::other(if existing_client.is_some() {
                         format!(
-                            "The OAuth redirect origin changed, but this provider does not support automatic client registration. Add the redirect URI {redirect_uri} to its OAuth client, then enter the Client ID and Client Secret again under OAuth client below"
+                            "The OAuth redirect origin changed, but this provider does not support automatic client registration. Add the redirect URI {redirect_uri} to its OAuth client, then enter the Client ID and Client Secret again under Custom OAuth client"
                         )
                     } else {
                         format!(
-                            "This OAuth provider does not support automatic client registration. Create an OAuth client with it for the redirect URI {redirect_uri}, then enter its Client ID and Client Secret under OAuth client below"
+                            "This OAuth provider does not support automatic client registration. Create an OAuth client there with the redirect URI {redirect_uri}, then enter its Client ID and Client Secret under Custom OAuth client"
                         )
                     }));
                 }
@@ -1360,7 +1361,8 @@ impl Upstream {
                 resource: resource.as_ref(),
             },
         )
-        .await?;
+        .await
+        .map_err(|error| UpstreamError::from_renewal(error, &basis))?;
 
         self.save_oauth_tokens(
             &mut mcp,

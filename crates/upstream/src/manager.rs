@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use mymcps_core::models::{Mcp, McpAuthType, McpOauthSupport, McpTransport, ProbeOutcome};
-use mymcps_core::redaction::sanitize_mcp_diagnostic;
+use mymcps_core::redaction::{sanitize_mcp_diagnostic, url_carries_credentials};
 use mymcps_mcp::client::ClientError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -222,6 +222,19 @@ impl Upstream {
         }
     }
 
+    /// Whether a refusal is of the sign-in that is saved now. A renewal can
+    /// be refused once another sign-in took the place of the one it renews:
+    /// `mcp` is then read again, and what was refused says nothing of it.
+    async fn refuses_saved_sign_in(&self, mcp: &mut Mcp, error: &UpstreamError) -> bool {
+        let UpstreamError::RefusedRefresh { basis, .. } = error else {
+            return true;
+        };
+        // A caller that waited for the renewal of another can hold a row
+        // older than the one that was renewed.
+        mcp.oauth_basis() == **basis
+            || (self.reload(mcp).await.is_ok() && mcp.oauth_basis() == **basis)
+    }
+
     /// Save that a tool call was refused for want of an OAuth sign-in.
     /// `challenge`: the server had answered the handshake, so that a test
     /// of the connection would not find it.
@@ -231,7 +244,10 @@ impl Upstream {
         error: &UpstreamError,
         challenge: Option<ToolChallenge<'_>>,
     ) {
-        if mcp.auth_type != McpAuthType::Auto || !error.is_sign_in_refused() {
+        if mcp.auth_type != McpAuthType::Auto
+            || !error.is_sign_in_refused()
+            || !self.refuses_saved_sign_in(mcp, error).await
+        {
             return;
         }
         let basis = mcp.probe_basis();
@@ -255,6 +271,7 @@ impl Upstream {
         let metadata_url = challenge
             .and_then(|challenge| challenge.resource_metadata_url)
             .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .filter(|url| !url_carries_credentials(&self.core.encryption, url, mcp))
             .map(String::from)
             .filter(|url| url.len() <= MAX_RESOURCE_METADATA_URL_BYTES);
         if metadata_url.is_some() {
@@ -341,8 +358,8 @@ impl Upstream {
     }
 
     /// What connecting to an HTTP or npm MCP found. `None`: a renewal of its
-    /// sign-in was dropped because the MCP changed meanwhile, which says
-    /// nothing of the MCP as it is now.
+    /// sign-in was dropped or refused and the MCP changed meanwhile, which
+    /// says nothing of the MCP as it is now.
     async fn probe_connection(&self, mcp: &mut Mcp, held_token: bool) -> Option<ProbeOutcome> {
         Some(match self.probe(mcp).await {
             Err(error) if error.is_superseded() => return None,
@@ -358,6 +375,9 @@ impl Upstream {
                     && mcp.auth_type == McpAuthType::Auto
                     && error.is_sign_in_refused() =>
             {
+                if !self.refuses_saved_sign_in(mcp, &error).await {
+                    return None;
+                }
                 ProbeOutcome::SignInRefused {
                     held_token,
                     reason: self.refused_sign_in_reason(mcp, &error),

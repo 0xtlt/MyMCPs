@@ -111,6 +111,29 @@ fn outcome(helper: &str, input: &Value) -> Value {
     }
 }
 
+/// What the port returns where it departs from the SDK on purpose: the SDK
+/// misses a `Bearer` challenge that another scheme precedes.
+fn departure_from_the_sdk(helper: &str, input: &Value) -> Option<Value> {
+    if helper != "extractWWWAuthenticateParams" {
+        return None;
+    }
+    let (resource_metadata_url, scope) =
+        if *input == json!(r#"Negotiate, Bearer resource_metadata="https://mcp.example/prm""#) {
+            (Some("https://mcp.example/prm"), None)
+        } else if *input == json!(r#"DPoP algs="ES256", Bearer scope="x""#) {
+            (None, Some("x"))
+        } else if *input == json!([r#"Basic realm="x""#, r#"Bearer scope="second field""#]) {
+            (None, Some("second field"))
+        } else {
+            return None;
+        };
+    Some(json!({ "returned": {
+        "resourceMetadataUrl": resource_metadata_url,
+        "scope": scope,
+        "error": null,
+    } }))
+}
+
 #[test]
 fn the_helpers_without_requests_return_what_the_sdk_returns() {
     let fixture: Value = serde_json::from_str(include_str!("fixtures/helpers.json")).unwrap();
@@ -124,10 +147,11 @@ fn the_helpers_without_requests_return_what_the_sdk_returns() {
         }
         compared += 1;
         let actual = outcome(helper, &case[1]);
-        if actual != case[2] {
+        let expected = departure_from_the_sdk(helper, &case[1]).unwrap_or_else(|| case[2].clone());
+        if actual != expected {
             failures.push(format!(
-                "{helper} {}\n   sdk: {}\n  rust: {actual}",
-                case[1], case[2]
+                "{helper} {}\n   expected: {expected}\n  rust: {actual}",
+                case[1]
             ));
         }
     }

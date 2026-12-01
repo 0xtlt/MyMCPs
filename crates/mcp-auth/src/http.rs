@@ -59,11 +59,19 @@ impl HttpResponse {
     }
 }
 
-pub(crate) fn header_value(headers: &HeaderMap, name: header::HeaderName) -> Option<String> {
-    let mut values = headers.get_all(name).iter().map(|value| {
+/// Each field of one name, read one character per byte.
+pub(crate) fn header_fields(
+    headers: &HeaderMap,
+    name: header::HeaderName,
+) -> impl Iterator<Item = String> {
+    headers.get_all(name).into_iter().map(|value| {
         let value = js::latin1_string(value.as_bytes());
         value.trim_matches(['\t', '\n', '\r', ' ']).to_owned()
-    });
+    })
+}
+
+pub(crate) fn header_value(headers: &HeaderMap, name: header::HeaderName) -> Option<String> {
+    let mut values = header_fields(headers, name);
     let first = values.next()?;
     Some(values.fold(first, |joined, value| joined + ", " + &value))
 }
