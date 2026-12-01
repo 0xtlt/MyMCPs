@@ -116,6 +116,8 @@ Some services have no MCP that a self-hosted gateway is allowed to use. MyMCPs i
 
 **Google Search Console** signs in with the same kind of Google Cloud OAuth client. The client entered for one Google MCP is saved on the **Credentials** page and chosen for the next, so a team that has Google Ads only enables the Google Search Console API in the same project, chooses that client, and selects **Connect**. The MCP reads clicks, impressions, click-through rate, and position by query, page, country, device, or day, inspects how Google indexed a URL, and reads sitemaps; with **Allow write access** it submits and deletes them. You can limit it to the properties you list. See [docs/google-search-console.md](docs/google-search-console.md).
 
+**Gmail** also signs in with that Google Cloud OAuth client: enable the Gmail API in its project, choose the client, and select **Connect**. The MCP searches and reads messages, threads, and labels; with **Allow write access** it writes drafts, changes labels, moves messages to and from the Trash, and sends mail, each with a permission of its own that you can leave unchecked on Google's consent screen. See [docs/gmail.md](docs/gmail.md).
+
 ### Tool approvals
 
 An agent that can call a tool can call it wrongly. For any MCP, built-in or connected, open its **⋯** menu on the **MCPs** page, choose **Tool approvals**, and set the tools that matter to **Asks**. A call to such a tool is not run: the agent gets a link to give you, and the call runs once you have signed in and approved it, when the agent makes it again with the same arguments. Administrators decide any request, and members the ones made with their own access tokens.

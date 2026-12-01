@@ -84,6 +84,42 @@ async fn saved_credential(app: &TestApp, admin: &User) -> ProviderCredential {
 }
 
 #[tokio::test]
+async fn gmail_shares_the_google_client_of_the_team() {
+    let app = TestApp::new().await;
+    let admin = create_admin(&app).await;
+    let credential = saved_credential(&app, &admin).await;
+    assert_eq!(credential.provider, "google");
+
+    let page = app
+        .get("/mcps/new?template=gmail")
+        .login_as(&admin)
+        .send()
+        .await
+        .text();
+    assert!(page.contains(&format!(
+        "<option value=\"{}\" selected>Agency · 1234567890-abc.app…</option>",
+        credential.id
+    )));
+
+    let id = credential.id.to_string();
+    let mut form = google_mcp("Gmail", &[("oauthCredentialId", &id)]);
+    form.retain(|(name, _)| *name != "builtinKey");
+    form.push(("builtinKey", "gmail"));
+    let response = send(&app, &admin, "POST", "/mcps", &form).await;
+    assert_redirect(&response, "/mcps");
+
+    let mcp = mcp_by_slug(&app, "gmail").await.unwrap();
+    assert_eq!(mcp.builtin_key.as_deref(), Some("gmail"));
+    assert_eq!(mcp.provider_credential_id, Some(credential.id));
+    assert_eq!(mcp.oauth_client_id.as_deref(), Some(CLIENT_ID));
+    assert_eq!(
+        decrypt(&app, &mcp.oauth_client_secret).as_deref(),
+        Some(SECRET)
+    );
+    assert_eq!(credentials(&app).await.len(), 1);
+}
+
+#[tokio::test]
 async fn the_client_of_the_first_google_mcp_is_saved_and_the_next_one_chooses_it() {
     let app = TestApp::new().await;
     let admin = create_admin(&app).await;

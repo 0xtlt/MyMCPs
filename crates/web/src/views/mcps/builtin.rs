@@ -250,6 +250,38 @@ static GOOGLE_SEARCH_CONSOLE: SetupGuide = SetupGuide {
     }),
 };
 
+fn gmail_application(public_app: &PublicApp) -> Markup {
+    html! {
+        p {
+            "Already have a Google Cloud OAuth client for another Google MCP? Enable the "
+            (external_link("https://console.cloud.google.com/apis/library/gmail.googleapis.com", "Gmail API"))
+            " in the same project and choose that client in the next step. Otherwise, set up the OAuth consent screen and create an OAuth client of the type Web application with this redirect URI:"
+        }
+        (copy_field("Authorized redirect URI", &format!("{}/mcps/oauth/callback", public_app.url), "Copy authorized redirect URI"))
+        p class="text-body-sm" {
+            "Publish the consent screen to production, or make it Internal in a Google Workspace organization: while it is in testing, Google ends every authorization after 7 days. Google warns that a published app is not verified: for your own account you can continue past it."
+        }
+    }
+}
+
+static GMAIL: SetupGuide = SetupGuide {
+    provider: "Gmail",
+    endpoint: "Gmail API",
+    requirement: "Runs inside MyMCPs with an OAuth client from your own Google Cloud project",
+    sign_in: SignIn::Oauth(OauthGuide {
+        create_application_label: Some("Enable the API in a Google Cloud project"),
+        create_application: gmail_application,
+        credentials_label: Some("Choose the OAuth client"),
+        client_id_placeholder: "1234567890-abc123.apps.googleusercontent.com",
+        credentials_hint: "Google shows both when the OAuth client is created. The Client Secret can only be copied then.",
+        settings: &[],
+        read_access: "MyMCPs reads the messages, threads, and labels of the Gmail account you connect.",
+        write_access: "Lets agents write drafts, change labels, move messages to the Trash, and send mail. Permissions you uncheck on Google hide the matching tools, and Tool approvals can hold a send until you approve it.",
+        write_applies_on_save: false,
+        shares_credentials: true,
+    }),
+};
+
 static ICLOUD_MAIL: SetupGuide = SetupGuide {
     provider: "iCloud Mail",
     endpoint: "iCloud Mail over IMAP and SMTP",
@@ -297,6 +329,7 @@ pub fn builtin_setup_guide(builtin_key: Option<&str>) -> Option<&'static SetupGu
         "strava" => Some(&STRAVA),
         "google-ads" => Some(&GOOGLE_ADS),
         "google-search-console" => Some(&GOOGLE_SEARCH_CONSOLE),
+        "gmail" => Some(&GMAIL),
         "icloud-mail" => Some(&ICLOUD_MAIL),
         _ => None,
     }

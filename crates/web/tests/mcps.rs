@@ -876,7 +876,7 @@ async fn offers_the_templates_of_the_gallery() {
     assert!(gallery.contains("Start from a trusted template or configure your own server"));
     assert_eq!(
         gallery.matches("<article class=\"template-card\"").count(),
-        21
+        22
     );
     // Without the page script the gallery shows its first tab: Popular.
     assert_eq!(
@@ -884,10 +884,10 @@ async fn offers_the_templates_of_the_gallery() {
             - gallery
                 .matches("\" hidden><div class=\"template-card__header\">")
                 .count(),
-        11
+        12
     );
     assert!(gallery.contains(
-        "data-filter-count data-singular=\"template\" data-plural=\"templates\">11 templates</p>"
+        "data-filter-count data-singular=\"template\" data-plural=\"templates\">12 templates</p>"
     ));
     for name in [
         "Notion",
@@ -898,6 +898,7 @@ async fn offers_the_templates_of_the_gallery() {
         "Postman",
         "Microsoft Learn",
         "Google Ads",
+        "Gmail",
     ] {
         assert!(
             gallery.contains(&format!("<h3 class=\"template-card__name\">{name}</h3>")),
@@ -941,6 +942,7 @@ async fn offers_the_templates_of_the_gallery() {
         ("strava", "Health &amp; fitness", "popular health"),
         ("icloud mail", "Productivity", "popular productivity"),
         ("google ads", "Marketing", "popular marketing"),
+        ("gmail", "Productivity", "popular productivity"),
     ] {
         let card = between(
             gallery,
@@ -963,8 +965,8 @@ async fn offers_the_templates_of_the_gallery() {
             )
         );
     }
-    assert_eq!(gallery.matches(">Built-in</span>").count(), 4);
-    assert_eq!(gallery.matches(">Popular</span>").count(), 11);
+    assert_eq!(gallery.matches(">Built-in</span>").count(), 5);
+    assert_eq!(gallery.matches(">Popular</span>").count(), 12);
 
     assert!(gallery.contains("No templates found"));
     assert!(gallery.contains("href=\"/mcps/new?template=custom\">"));
