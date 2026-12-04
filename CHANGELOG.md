@@ -2,6 +2,12 @@
 
 Notable project changes are recorded here in English. Sections are organized by UTC merge date, newest first.
 
+## 2026-12-04
+
+### Added
+
+- **Google Ads**: `update_campaign_targeting` and `update_campaign` set who a campaign's locations reach with `positive_geo_target_type` (`PRESENCE`, `PRESENCE_OR_INTEREST`, `SEARCH_INTEREST`) and who its excluded locations keep away with `negative_geo_target_type` (`PRESENCE`, `PRESENCE_OR_INTEREST`), alone or with other targeting changes. `get_campaign` returns the current `geo_target_type_setting`.
+
 ## 2026-12-01
 
 ### Added

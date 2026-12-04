@@ -317,3 +317,42 @@ fn reads_what_google_answers_as_the_typescript_does() {
         }
     }
 }
+
+#[test]
+fn takes_only_the_geo_target_types_google_has() {
+    let targeting = |field: &str, value: &str| {
+        let mut call = json!({ "customer_id": "1234567890", "campaign_id": "111" });
+        call[field] = json!(value);
+        call
+    };
+    for kind in ["PRESENCE", "PRESENCE_OR_INTEREST", "SEARCH_INTEREST"] {
+        let call = targeting("positive_geo_target_type", kind);
+        for validator in [
+            &*UPDATE_CAMPAIGN_TARGETING_VALIDATOR,
+            &*UPDATE_CAMPAIGN_VALIDATOR,
+        ] {
+            let input: Value = tool_input(validator, &call).unwrap();
+            assert_eq!(input["positive_geo_target_type"], kind);
+        }
+    }
+    for kind in ["PRESENCE", "PRESENCE_OR_INTEREST"] {
+        let call = targeting("negative_geo_target_type", kind);
+        let input: Value = tool_input(&UPDATE_CAMPAIGN_TARGETING_VALIDATOR, &call).unwrap();
+        assert_eq!(input["negative_geo_target_type"], kind);
+    }
+
+    assert_eq!(
+        refusal(
+            &UPDATE_CAMPAIGN_TARGETING_VALIDATOR,
+            &targeting("positive_geo_target_type", "EVERYWHERE")
+        ),
+        "positive_geo_target_type must be one of: PRESENCE, PRESENCE_OR_INTEREST, SEARCH_INTEREST"
+    );
+    assert_eq!(
+        refusal(
+            &UPDATE_CAMPAIGN_VALIDATOR,
+            &targeting("negative_geo_target_type", "SEARCH_INTEREST")
+        ),
+        "negative_geo_target_type must be one of: PRESENCE, PRESENCE_OR_INTEREST"
+    );
+}

@@ -77,6 +77,11 @@ pub const GOOGLE_ADS_BIDDING_STRATEGIES: [&str; 4] = [
     "MAXIMIZE_CONVERSION_VALUE",
     "MANUAL_CPC",
 ];
+/// Who a campaign's locations reach (`campaign.geo_target_type_setting`).
+pub const GOOGLE_ADS_POSITIVE_GEO_TARGET_TYPES: [&str; 3] =
+    ["PRESENCE", "PRESENCE_OR_INTEREST", "SEARCH_INTEREST"];
+/// Who a campaign's excluded locations keep away.
+pub const GOOGLE_ADS_NEGATIVE_GEO_TARGET_TYPES: [&str; 2] = ["PRESENCE", "PRESENCE_OR_INTEREST"];
 pub const GOOGLE_ADS_PERFORMANCE_LEVELS: [&str; 3] = ["account", "campaign", "ad_group"];
 pub const GOOGLE_ADS_SEGMENTS: [&str; 5] = ["date", "week", "month", "device", "network"];
 pub const GOOGLE_ADS_ASSET_TYPES: [&str; 5] = ["IMAGE", "TEXT", "SITELINK", "CALLOUT", "ALL"];
@@ -619,6 +624,8 @@ pub static UPDATE_CAMPAIGN_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
         "end_date" => calendar_date().optional(),
         "search_partners" => boolean().optional(),
         "display_network" => boolean().optional(),
+        "positive_geo_target_type" => choice(GOOGLE_ADS_POSITIVE_GEO_TARGET_TYPES).optional(),
+        "negative_geo_target_type" => choice(GOOGLE_ADS_NEGATIVE_GEO_TARGET_TYPES).optional(),
     })
 });
 
@@ -648,6 +655,8 @@ pub static UPDATE_CAMPAIGN_TARGETING_VALIDATOR: LazyLock<Validator> = LazyLock::
         "remove_languages" => languages().optional(),
         "add_negative_keywords" => keywords().optional(),
         "remove_criterion_ids" => ids("campaign criteria", limits::CRITERIA).optional(),
+        "positive_geo_target_type" => choice(GOOGLE_ADS_POSITIVE_GEO_TARGET_TYPES).optional(),
+        "negative_geo_target_type" => choice(GOOGLE_ADS_NEGATIVE_GEO_TARGET_TYPES).optional(),
     })
 });
 

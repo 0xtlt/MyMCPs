@@ -108,7 +108,7 @@ Read tools:
 | ------------------------ | ----------------------------------------------------------------------------------------- |
 | `list_accounts`          | The accounts the sign-in opens, and the client accounts of its manager accounts           |
 | `list_campaigns`         | Campaigns with status, type, bidding, daily budget, and figures over a period             |
-| `get_campaign`           | One campaign in full: settings, budget, networks, locations, negative keywords, ad groups |
+| `get_campaign`           | One campaign in full: settings, budget, networks, geo target types, locations, negative keywords, ad groups |
 | `list_ad_groups`         | Ad groups with status, default bid, and figures                                           |
 | `list_ads`               | Ads with their texts, landing page, Google's review, ad strength, and figures             |
 | `list_keywords`          | Keywords with match type, bid, quality score, and figures                                 |
@@ -127,10 +127,10 @@ Write tools, available with [write access](#write-access):
 | Tool                           | Does                                                                                  |
 | ------------------------------ | ------------------------------------------------------------------------------------- |
 | `create_campaign`              | Creates a Search or Display campaign with its budget, bidding, locations, and dates   |
-| `update_campaign`              | Changes a name, the bidding strategy and its target, the dates, or the extra networks |
+| `update_campaign`              | Changes a name, the bidding strategy and its target, the dates, the extra networks, or the geo target types |
 | `update_campaign_budget`       | Sets the average amount a campaign spends a day                                       |
 | `set_campaign_status`          | Enables, pauses, or removes a campaign                                                |
-| `update_campaign_targeting`    | Adds and removes locations, languages, and negative keywords                          |
+| `update_campaign_targeting`    | Adds and removes locations, languages, and negative keywords; sets the geo target types |
 | `create_ad_group`              | Creates an ad group in a campaign                                                     |
 | `update_ad_group`              | Changes a name, the default bid, or the status of an ad group, or removes it          |
 | `add_keywords`                 | Adds keywords, or negative keywords, to an ad group                                   |
