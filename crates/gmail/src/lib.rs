@@ -47,6 +47,11 @@ pub fn definition() -> BuiltinMcpDefinition {
             tools::read_profile(&context).await?;
             Ok(())
         },
+    )
+    .upload(
+        |reference: serde_json::Value, context: Arc<BuiltinToolContext>| async move {
+            tools::attachment_upload(&reference, &context)
+        },
     );
 
     BuiltinMcpDefinition::Oauth {

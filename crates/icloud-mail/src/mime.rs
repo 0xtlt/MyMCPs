@@ -787,8 +787,10 @@ fn name_parameter(filename: &str) -> String {
 
 // Media types
 
-/// Port of `detectMimeType` of mime-funcs/mime-types.js.
-fn detect_media_type(filename: &str) -> &'static str {
+/// Port of `detectMimeType` of mime-funcs/mime-types.js: the media type
+/// nodemailer has for the extension of `filename`, or
+/// `application/octet-stream`. The Gmail MCP types its attachments with it too.
+pub fn detect_media_type(filename: &str) -> &'static str {
     let (name, extension) = name_and_extension(filename);
     // A name without an extension is looked up as if it were one.
     let key = extension

@@ -15,8 +15,15 @@ use crate::validators::{FAILURE_VALIDATOR, is_id};
 
 /// Every path is one of the connected account's.
 const ACCOUNT_URL: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
+/// Where a message with files is sent, as Google takes large ones: the
+/// same paths, below the account.
+const UPLOAD_URL: &str = "https://gmail.googleapis.com/upload/gmail/v1/users/me";
+/// No line of a message MyMCPs writes starts with two dashes and this.
+const UPLOAD_BOUNDARY: &str = "mymcps_upload_boundary";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// A message with files takes longer to send.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 /// A thread comes with the text of all its messages, and none of their attachments.
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -192,6 +199,11 @@ fn hint(failure: &Failure, status: u16) -> Option<&'static str> {
             "It conflicts with what the account holds now: a label needs a name that neither another label nor Gmail uses.",
         );
     }
+    if status == 413 || failure.has(&["uploadTooLarge"]) {
+        return Some(
+            "The message is larger than Gmail takes. Attach fewer or smaller files, or send them in several messages.",
+        );
+    }
     if status == 400 || failure.has(&["INVALID_ARGUMENT", "invalidArgument"]) {
         return Some(
             "Google does not accept an argument: check the IDs, the labels with list_labels, the query, the page_token, and the addresses.",
@@ -232,26 +244,38 @@ async fn gmail_failure(response: &mut FetchResponse) -> BuiltinError {
     BuiltinError::tool(said)
 }
 
+/// What a request carries.
+#[derive(Debug, Clone)]
+enum Body {
+    None,
+    Json(Value),
+    /// A message, with what Google takes in JSON beside it, such as its
+    /// `threadId`: a multipart upload.
+    Upload {
+        metadata: Value,
+        message: String,
+    },
+}
+
 /// How to call the Gmail API.
 #[derive(Debug, Clone)]
 pub struct GmailRequest {
     method: Method,
-    /// Sent as JSON.
-    body: Option<Value>,
+    body: Body,
 }
 
 impl GmailRequest {
     pub fn get() -> Self {
         Self {
             method: Method::GET,
-            body: None,
+            body: Body::None,
         }
     }
 
     pub fn post(body: Value) -> Self {
         Self {
             method: Method::POST,
-            body: Some(body),
+            body: Body::Json(body),
         }
     }
 
@@ -259,23 +283,41 @@ impl GmailRequest {
     pub fn action() -> Self {
         Self {
             method: Method::POST,
-            body: None,
+            body: Body::None,
         }
     }
 
     pub fn put(body: Value) -> Self {
         Self {
             method: Method::PUT,
-            body: Some(body),
+            body: Body::Json(body),
         }
     }
 
     pub fn delete() -> Self {
         Self {
             method: Method::DELETE,
-            body: None,
+            body: Body::None,
         }
     }
+
+    /// Hand over `message` as it travels, through the upload path of the
+    /// same resource, which takes messages up to 35 MB where `raw` in JSON
+    /// takes far less. `metadata` is the resource without its `raw`.
+    pub fn upload(method: Method, metadata: Value, message: String) -> Self {
+        Self {
+            method,
+            body: Body::Upload { metadata, message },
+        }
+    }
+}
+
+/// A `multipart/related` upload: the JSON, then the message.
+fn upload_body(metadata: &Value, message: &str) -> BuiltinResult<String> {
+    let metadata = serde_json::to_string(metadata).map_err(BuiltinError::from)?;
+    Ok(format!(
+        "--{UPLOAD_BOUNDARY}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{UPLOAD_BOUNDARY}\r\nContent-Type: message/rfc822\r\n\r\n{message}\r\n--{UPLOAD_BOUNDARY}--\r\n"
+    ))
 }
 
 /// Why there is no answer.
@@ -324,7 +366,14 @@ async fn fetch(
     let GmailRequest { method, body } = request;
     let changes = method != Method::GET;
     let is_post = method == Method::POST;
-    let url = Url::parse(&format!("{ACCOUNT_URL}{path}")).map_err(BuiltinError::internal)?;
+    let is_upload = matches!(body, Body::Upload { .. });
+    let url = if is_upload {
+        let path = with_query(path, &[("uploadType", "multipart")]);
+        Url::parse(&format!("{UPLOAD_URL}{path}"))
+    } else {
+        Url::parse(&format!("{ACCOUNT_URL}{path}"))
+    }
+    .map_err(BuiltinError::internal)?;
 
     let mut fetch = FetchRequest::new(method, url)
         .header("Accept", "application/json")
@@ -332,17 +381,36 @@ async fn fetch(
             fetch.header("Authorization", &format!("Bearer {}", context.access_token))
         })
         .map_err(BuiltinError::from)?;
-    if let Some(body) = &body {
-        fetch = fetch
-            .header("Content-Type", "application/json")
-            .map_err(BuiltinError::from)?
-            .body(serde_json::to_string(body).map_err(BuiltinError::from)?);
-    } else if is_post {
+    match &body {
+        Body::Json(body) => {
+            fetch = fetch
+                .header("Content-Type", "application/json")
+                .map_err(BuiltinError::from)?
+                .body(serde_json::to_string(body).map_err(BuiltinError::from)?);
+        }
+        Body::Upload { metadata, message } => {
+            fetch = fetch
+                .header(
+                    "Content-Type",
+                    &format!("multipart/related; boundary={UPLOAD_BOUNDARY}"),
+                )
+                .map_err(BuiltinError::from)?
+                .body(upload_body(metadata, message)?);
+        }
         // Google answers 411 to a POST that does not say how long it is.
-        fetch = fetch
-            .header("Content-Length", "0")
-            .map_err(BuiltinError::from)?;
+        Body::None if is_post => {
+            fetch = fetch
+                .header("Content-Length", "0")
+                .map_err(BuiltinError::from)?;
+        }
+        Body::None => {}
     }
+    drop(body);
+    let timeout = if is_upload {
+        UPLOAD_TIMEOUT
+    } else {
+        REQUEST_TIMEOUT
+    };
 
     let limits = UpstreamResponseLimits {
         max_response_bytes: Some(MAX_RESPONSE_BYTES),
@@ -351,7 +419,7 @@ async fn fetch(
     let mut response = context
         .env
         .fetcher
-        .fetch_with_same_origin_redirects(fetch.timeout(REQUEST_TIMEOUT), "Gmail API", limits)
+        .fetch_with_same_origin_redirects(fetch.timeout(timeout), "Gmail API", limits)
         .await
         .map_err(|error| fetch_failure(error, changes))?;
 

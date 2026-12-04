@@ -1884,8 +1884,10 @@ async fn gmail_asks_google_for_the_permissions_allowed_and_checks_them_with_the_
         .into_iter()
         .map(|tool| tool.name)
         .collect();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 18);
     assert!(tools.iter().all(|tool| !tool.starts_with("send_")));
+    // Drafts still take files.
+    assert!(tools.iter().any(|tool| tool == "create_upload_link"));
 }
 
 #[tokio::test]

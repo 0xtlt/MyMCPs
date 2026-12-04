@@ -6,6 +6,7 @@ Notable project changes are recorded here in English. Sections are organized by 
 
 ### Added
 
+- **Gmail**: `send_message`, `create_draft`, and `update_draft` attach files, replies included. An agent gets a link from the new `create_upload_link` tool, sends the file to it, then passes its `upload_id` in `attachments`, as with iCloud Mail. A message carries up to 10 files and 18 MB of them. Calls without `attachments` are sent as before. See [docs/gmail.md](docs/gmail.md#sending-files).
 - **Google Ads**: `update_campaign_targeting` and `update_campaign` set who a campaign's locations reach with `positive_geo_target_type` (`PRESENCE`, `PRESENCE_OR_INTEREST`, `SEARCH_INTEREST`) and who its excluded locations keep away with `negative_geo_target_type` (`PRESENCE`, `PRESENCE_OR_INTEREST`), alone or with other targeting changes. `get_campaign` returns the current `geo_target_type_setting`.
 
 ## 2026-12-01
