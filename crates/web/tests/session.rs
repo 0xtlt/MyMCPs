@@ -8,7 +8,7 @@ use mymcps_web::auth::{REMEMBER_COOKIE, SESSION_STAMP_KEY, SessionStamp};
 use mymcps_web::testing::factories::{
     create_admin, create_admin_with, create_member_with, create_super_admin_with,
 };
-use mymcps_web::testing::{TestApp, TestResponse};
+use mymcps_web::testing::{TestApp, TestResponse, screens};
 use serde_json::{Map, json};
 
 async fn attempt(app: &TestApp, from: &str, email: &str, password: &str) -> TestResponse {
@@ -46,9 +46,19 @@ async fn renders_the_login_page_for_guests() {
 
     assert_eq!(response.status, StatusCode::OK);
     let page = response.text();
-    assert!(page.contains("MyMCPs"));
-    assert!(page.contains("<h1 class=\"auth-card__title\" id=\"sign-in-title\">Sign in</h1>"));
-    assert!(page.contains("name=\"_csrf\""));
+    // A live screen: PrismSDK draws it, and its client keeps it current.
+    assert!(screens::is_live(&page));
+    let screen = screens::element(&page, "data-screen", "login");
+    assert!(
+        screens::text(screen)
+            .starts_with("MyMCPs Sign in Access this self-hosted MyMCPs instance.")
+    );
+    assert!(screen.contains("role=\"heading\" aria-level=\"1\">Sign in</div>"));
+    assert!(screen.contains("type=\"email\""));
+    assert!(screen.contains("type=\"password\""));
+    // No CSRF field: the form is sent over the socket, which only the
+    // page's own origin may open.
+    assert!(!page.contains("name=\"_csrf\""));
     assert!(page.contains("nonce=\""));
     let policy = response.header("content-security-policy").unwrap();
     let nonce = page
@@ -173,10 +183,13 @@ async fn allows_an_authenticated_user_to_reach_the_dashboard() {
     assert_eq!(response.status, StatusCode::OK);
     let page = response.text();
     // The dashboard greets the person, and the shell names them.
-    assert!(page.contains("Welcome back, Test."));
-    assert!(page.contains("Test User"));
-    assert!(page.contains("<body class=\"app\">"));
-    assert!(page.contains("aria-current=\"page\""));
+    assert!(screens::text(&page).contains("Welcome back, Test."));
+    let sidebar = screens::element(&page, "data-sidebar", "");
+    assert!(screens::text(sidebar).contains("Test User Admin"));
+    assert_eq!(
+        screens::attribute(screens::element(&page, "data-current", "page"), "href"),
+        Some("/")
+    );
     // An administrator of a team sees everything of that team, and the
     // team they work in at the top of the navigation. The accounts of the
     // instance are for those who run it.
@@ -189,17 +202,17 @@ async fn allows_an_authenticated_user_to_reach_the_dashboard() {
         "/team",
         "/settings",
     ] {
-        assert!(page.contains(&format!("href=\"{entry}\"")), "{entry}");
+        assert!(sidebar.contains(&format!("href=\"{entry}\"")), "{entry}");
     }
     assert!(!page.contains("href=\"/users\""));
     let super_admin = create_super_admin_with(&app, "super@example.com").await;
     let page = app.get("/").login_as(&super_admin).send().await.text();
     assert!(page.contains("href=\"/users\""));
     let page = app.get("/").login_as(&admin).send().await.text();
-    assert!(page.contains(
-        "<button type=\"button\" class=\"nav-item\" popovertarget=\"team-menu\" aria-label=\"Team: Root Team. Switch team\">"
-    ));
-    assert!(page.contains("<span class=\"nav-user__role\">Admin</span>"));
+    assert_eq!(
+        screens::text(screens::element(&page, "data-team", "1")),
+        "Root Team"
+    );
 
     // A signed-in person has no business on the login page.
     let login = app.get("/login").login_as(&admin).send().await;
@@ -213,13 +226,14 @@ async fn a_member_does_not_see_the_administration_entries() {
     let member = create_member_with(&app, "member@example.com").await;
     let page = app.get("/").login_as(&member).send().await.text();
 
+    let sidebar = screens::element(&page, "data-sidebar", "");
     for entry in ["/mcps", "/tokens", "/approvals", "/settings"] {
-        assert!(page.contains(&format!("href=\"{entry}\"")), "{entry}");
+        assert!(sidebar.contains(&format!("href=\"{entry}\"")), "{entry}");
     }
     for entry in ["/logs", "/analytics", "/invites", "/users"] {
         assert!(!page.contains(&format!("href=\"{entry}\"")), "{entry}");
     }
-    assert!(page.contains("<span class=\"nav-user__role\">Member</span>"));
+    assert!(screens::text(sidebar).ends_with("Member Log out"));
 }
 
 #[tokio::test]
@@ -347,9 +361,13 @@ async fn shows_why_a_sign_in_was_refused() {
         .send()
         .await
         .text();
-    assert!(page.contains("<p class=\"banner__title\">Invalid user credentials</p>"));
+    let form = screens::element(&page, "data-form", "login");
+    assert_eq!(
+        screens::text(screens::element(form, "data-banner", "critical")),
+        "Invalid user credentials"
+    );
     assert!(
-        page.contains("value=\"admin@example.com\""),
+        form.contains("value=\"admin@example.com\""),
         "the email is kept"
     );
     assert!(!page.contains("wrong-password"), "the password is not");
@@ -362,9 +380,9 @@ async fn shows_why_a_sign_in_was_refused() {
         .send()
         .await
         .text();
-    assert!(page.contains("The email field must be a valid email address"));
-    assert!(page.contains("The password field must be defined"));
-    assert!(page.contains("aria-invalid=\"true\""));
+    // Each field says what is wrong with it to a screen reader too.
+    assert!(page.contains("aria-description=\"The email field must be a valid email address\""));
+    assert!(page.contains("aria-description=\"The password field must be defined\""));
 }
 
 #[tokio::test]

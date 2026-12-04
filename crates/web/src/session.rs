@@ -177,7 +177,7 @@ impl Session {
         ))
     }
 
-    fn write(&self, core: &Core, cookies: &Cookies) {
+    pub(crate) fn write(&self, core: &Core, cookies: &Cookies) {
         match self.seal(core) {
             Some(sealed) => {
                 if sealed.len() > MAX_COOKIE_BYTES {

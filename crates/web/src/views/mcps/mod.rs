@@ -6,6 +6,7 @@ mod builtin;
 mod form;
 mod gallery;
 mod list;
+pub(crate) use list::{NO_APP_URL, auth_display};
 
 use std::collections::BTreeMap;
 

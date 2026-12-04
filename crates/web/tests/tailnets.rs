@@ -295,7 +295,7 @@ async fn is_for_the_admins_of_a_team() {
     assert!(api.requests().is_empty());
 
     // The navigation offers it to those who may use it.
-    let nav = r#"<a class="nav-item" href="/tailnets""#;
+    let nav = r#"data-nav="tailnets""#;
     assert!(get(&lab.app, &admin, "/mcps").await.contains(nav));
     assert!(!get(&lab.app, &member, "/mcps").await.contains(nav));
     let page = get(&lab.app, &admin, "/tailnets").await;

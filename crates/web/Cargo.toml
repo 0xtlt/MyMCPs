@@ -40,6 +40,8 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "matched-path", "original-uri"] }
 tower = { version = "0.5", features = ["util"] }
 maud = { version = "0.27", features = ["axum"] }
+# The live dashboard screens: rendered on the server, patched over a WebSocket.
+prismsdk = { version = "0.7.2", default-features = false, features = ["web"] }
 rust-embed = { version = "8", features = ["mime-guess"] }
 percent-encoding = "2"
 # The IANA time zones: Logs and Analytics cut their periods in the viewer's zone.

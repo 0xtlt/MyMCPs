@@ -605,3 +605,102 @@ pub mod factories {
         mcp
     }
 }
+
+/// Reading a page PrismSDK drew (`crate::live`): its markup is Prism's, so
+/// tests read the text a person sees and the `data-*` marks the screens
+/// put on what they test.
+pub mod screens {
+    /// The element whose opening tag carries `name="value"`, whole: from
+    /// its `<` to its closing tag. Panics when there is none.
+    pub fn element<'a>(page: &'a str, name: &str, value: &str) -> &'a str {
+        find(page, name, value).unwrap_or_else(|| panic!("no element with {name}=\"{value}\""))
+    }
+
+    /// [`element`], or `None`.
+    pub fn find<'a>(page: &'a str, name: &str, value: &str) -> Option<&'a str> {
+        let at = page.find(&format!(" {name}=\"{value}\""))?;
+        element_around(page, at)
+    }
+
+    /// The element whose opening tag holds byte `at`.
+    fn element_around(page: &str, at: usize) -> Option<&str> {
+        let start = page[..at].rfind('<')?;
+        let tag: String = page[start + 1..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let (open, close) = (format!("<{tag}"), format!("</{tag}>"));
+        let mut depth = 0usize;
+        let mut index = start;
+        loop {
+            let next_open = page[index..].find(&open).map(|at| index + at);
+            let next_close = page[index..].find(&close).map(|at| index + at)?;
+            match next_open {
+                Some(at) if at < next_close => {
+                    // `<a ` or `<a>`, not `<abbr`.
+                    if page[at + open.len()..].starts_with([' ', '>']) {
+                        depth += 1;
+                    }
+                    index = at + open.len();
+                }
+                _ => {
+                    depth = depth.checked_sub(1)?;
+                    index = next_close + close.len();
+                    if depth == 0 {
+                        return Some(&page[start..index]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every element whose opening tag carries the attribute `name`, with
+    /// its value, in the order of the page.
+    pub fn all<'a>(page: &'a str, name: &str) -> Vec<(String, &'a str)> {
+        let mark = format!(" {name}=\"");
+        page.match_indices(&mark)
+            .filter_map(|(at, _)| {
+                let value = page[at + mark.len()..].split('"').next()?.to_string();
+                Some((value, element_around(page, at)?))
+            })
+            .collect()
+    }
+
+    /// The text of some markup as a person reads it: tags dropped, entities
+    /// decoded, blanks collapsed. The page's `<head>` is left out.
+    pub fn text(markup: &str) -> String {
+        let body = markup.find("<body").map_or(markup, |at| &markup[at..]);
+        let mut text = String::with_capacity(body.len());
+        let mut in_tag = false;
+        for c in body.chars() {
+            match c {
+                '<' => {
+                    in_tag = true;
+                    text.push(' ');
+                }
+                '>' => in_tag = false,
+                c if !in_tag => text.push(c),
+                _ => {}
+            }
+        }
+        let text = text
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'");
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// The value of attribute `name` on the first tag that has it in `markup`.
+    pub fn attribute<'a>(markup: &'a str, name: &str) -> Option<&'a str> {
+        let mark = format!(" {name}=\"");
+        let start = markup.find(&mark)? + mark.len();
+        markup[start..].split('"').next()
+    }
+
+    /// Whether the page is one PrismSDK drew, with its client.
+    pub fn is_live(page: &str) -> bool {
+        page.contains("id=\"prism-root\"") && page.contains("src=\"/_prism/client.")
+    }
+}

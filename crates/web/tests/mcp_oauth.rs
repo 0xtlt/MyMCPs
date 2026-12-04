@@ -207,11 +207,7 @@ async fn uses_a_full_page_redirect_and_completes_the_browser_callback() {
     assert_eq!(exchange.form("code").as_deref(), Some("authorization-code"));
 
     // The dialog then opens on a connected MCP that can be authorized again.
-    let page = flow
-        .app
-        .get("/mcps")
-        .session(callback.session())
-        .send()
+    let page = reopened(&flow.app, flow.app.get("/mcps").session(callback.session()))
         .await
         .text();
     assert!(page.contains("<p class=\"toast__message\">OAuth connected</p>"));

@@ -8,12 +8,7 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use axum::Router;
-use axum::extract::State;
-use axum::response::Response;
-use axum::routing::get;
 use chrono::{DateTime, Duration, Utc};
-use http::{HeaderMap, StatusCode};
 use mymcps_core::models::{
     AccessToken, GatewayToolMode, Mcp, McpCallLog, McpLogLevel, Membership, TokenStatus, User,
 };
@@ -22,24 +17,17 @@ use mymcps_vine as vine;
 use serde_json::{Map, Value};
 
 use crate::error::AppError;
-use crate::input::Input;
-use crate::respond::{fragment, page};
 use crate::routes::FeatureRoutes;
 use crate::routes::analytics::{
-    Metrics, Range, Zone, buckets, days_ending_today, metrics, resolve_time_zone, timeline,
+    Metrics, Range, Zone, buckets, days_ending_today, metrics, timeline,
 };
-use crate::routes::logs::{LogRange, fragment_target, uncached};
-use crate::session::Session;
+use crate::routes::logs::LogRange;
 use crate::state::AppState;
 use crate::views::charts::Bar;
-use crate::views::home::{activity_content, home_page};
-use crate::views::shell::PageContext;
 
+/// `/` is a live screen: `crate::live::home` draws it from [`load`].
 pub fn routes() -> FeatureRoutes {
-    FeatureRoutes {
-        signed_in: Router::new().route("/", get(show)),
-        ..Default::default()
-    }
+    FeatureRoutes::default()
 }
 
 /// How many days the activity chart covers, and the period before it that
@@ -51,7 +39,7 @@ const SOON_DAYS: i64 = 7;
 
 /// Where the viewer's time zone is kept between two visits, so that the
 /// activity chart is cut in their days from the first byte.
-const TIME_ZONE_KEY: &str = "timeZone";
+pub const TIME_ZONE_KEY: &str = "timeZone";
 
 /// The client the "Install in a client" link opens the install dialog on:
 /// the ids of `mcp_install_config.ts`.
@@ -444,63 +432,6 @@ pub async fn load(
         activity: activity_of_days,
         pending_approvals,
     })
-}
-
-/// `GET /`
-pub async fn show(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    headers: HeaderMap,
-    Input(input): Input,
-) -> Result<Response, AppError> {
-    let (Some(user), Some(team)) = (context.user.clone(), context.team.clone()) else {
-        return Err(AppError::Unauthorized);
-    };
-    let mut query = HomeQuery::read(&input);
-    // The figures of an administrator come from the call log: it is read
-    // within its retention, as the Logs and Analytics pages read it.
-    if team.role.is_admin() {
-        state.gateway.call_log.prune_expired(false).await;
-    }
-
-    // The page script names the viewer's time zone once, and the session
-    // remembers it: the next visit draws the activity in their days at once.
-    let remembered = session.get_as::<String>(TIME_ZONE_KEY);
-    let named = query
-        .time_zone
-        .take()
-        .filter(|name| Zone::parse(name).is_some());
-    if let Some(name) = &named
-        && remembered.as_ref() != Some(name)
-    {
-        session.put(TIME_ZONE_KEY, name);
-    }
-    let (time_zone, zone) = resolve_time_zone(named.or(remembered).as_deref());
-    query.time_zone = Some(time_zone);
-
-    let home = load(
-        &state,
-        &user,
-        &team,
-        query,
-        zone,
-        context.pending_approvals,
-        &state.known_tool_counts(),
-    )
-    .await?;
-
-    // The answer to the time zone the page script sent: the activity card only.
-    if context.is_fetch
-        && fragment_target(&headers).as_deref() == Some("home-activity")
-        && let Some(activity) = &home.activity
-    {
-        return Ok(uncached(fragment(
-            StatusCode::OK,
-            activity_content(activity, &home.mcps),
-        )));
-    }
-    Ok(page(home_page(&context, &home)))
 }
 
 #[cfg(test)]

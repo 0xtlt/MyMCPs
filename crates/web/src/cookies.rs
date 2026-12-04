@@ -121,7 +121,7 @@ impl Cookies {
         })
     }
 
-    fn take_outgoing(&self) -> Vec<String> {
+    pub(crate) fn take_outgoing(&self) -> Vec<String> {
         std::mem::take(&mut self.jar().outgoing)
     }
 }

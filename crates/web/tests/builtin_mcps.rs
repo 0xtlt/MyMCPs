@@ -251,13 +251,14 @@ async fn strava_creates_the_mcp_with_encrypted_credentials_and_waits_for_authori
     assert!(calls.is_empty());
 
     // The dialog opens again on what is left to do: connect the account.
-    let page = app
-        .get("/mcps")
-        .login_as(&admin)
-        .session(response.session())
-        .send()
-        .await
-        .text();
+    let page = reopened(
+        &app,
+        app.get("/mcps")
+            .login_as(&admin)
+            .session(response.session()),
+    )
+    .await
+    .text();
     let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
     assert!(dialog.contains("<p class=\"banner__title\">Authorization required</p><p>Connect opens Strava so you can approve access with your account.</p>"));
     assert!(dialog.contains(&format!(
@@ -633,10 +634,7 @@ async fn strava_sends_the_admin_to_strava_and_stores_the_tokens_and_granted_scop
     assert!(!saved.oauth_required);
 
     // Back on the registry, the dialog shows the account as connected.
-    let page = app
-        .get("/mcps")
-        .session(callback.session())
-        .send()
+    let page = reopened(&app, app.get("/mcps").session(callback.session()))
         .await
         .text();
     let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
@@ -1082,13 +1080,17 @@ async fn icloud_creates_the_mcp_with_an_encrypted_password_and_checks_it_by_sign
 
     // The registry lists it under the way it signs in.
     let page = app.get("/mcps").login_as(&admin).send().await.text();
-    let row = between(&page, "<tbody>", "</tbody>");
+    let rows = registry_rows(&page);
+    assert_eq!(rows.len(), 1);
     assert!(
-        row.contains("<td class=\"cell-secondary\">Built-in · iCloud Mail over IMAP and SMTP</td>")
+        rows[0]
+            .1
+            .contains("Built-in · iCloud Mail over IMAP and SMTP Password"),
+        "{}",
+        rows[0].1
     );
-    assert!(row.contains("<span class=\"badge badge--no-dot\">Password</span>"));
     // Nothing to authorize on Apple's side.
-    assert!(!row.contains("Re-authorize") && !row.contains("Connect"));
+    assert!(!rows[0].1.contains("Re-authorize") && !rows[0].1.contains("Connect"));
 }
 
 #[tokio::test]
@@ -1203,13 +1205,14 @@ async fn icloud_reopens_the_dialog_with_the_reason_when_the_sign_in_is_rejected(
     assert!(!mcp.oauth_required);
     assert_eq!(response.flashed("editingMcpId"), Some(json!(mcp.id)));
 
-    let page = app
-        .get("/mcps")
-        .login_as(&admin)
-        .session(response.session())
-        .send()
-        .await
-        .text();
+    let page = reopened(
+        &app,
+        app.get("/mcps")
+            .login_as(&admin)
+            .session(response.session()),
+    )
+    .await
+    .text();
     let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
     assert!(dialog.contains("<p class=\"banner__title\">Last connection error</p>"));
     assert!(dialog.contains("iCloud Mail rejected the sign-in."));

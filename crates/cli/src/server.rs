@@ -14,8 +14,8 @@ use axum::response::Response;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::server::graceful::GracefulShutdown;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tower::{Service, ServiceExt};
 
 /// How patient the server is with a connection.
@@ -57,7 +57,9 @@ pub async fn serve<S>(
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
         .header_read_timeout(limits.header_read);
-    let connections = GracefulShutdown::new();
+    // What tells each connection to finish its request and close. Every
+    // connection holds a receiver: once all are dropped, all are closed.
+    let (stop, _) = watch::channel(false);
     tokio::pin!(shutdown);
 
     loop {
@@ -85,10 +87,25 @@ pub async fn serve<S>(
                 .insert(ConnectInfo::<SocketAddr>(remote));
             service.clone().oneshot(request)
         });
-        let connection =
-            connections.watch(http.serve_connection(TokioIo::new(stream), per_request));
+        // With upgrades: the live screens keep a WebSocket open on `/ws`. A
+        // connection that upgraded is the handler's from then on, and is
+        // not waited for on shutdown.
+        let connection = http
+            .serve_connection(TokioIo::new(stream), per_request)
+            .with_upgrades();
+        let mut stopping = stop.subscribe();
         tokio::spawn(async move {
-            if let Err(error) = connection.await {
+            tokio::pin!(connection);
+            let served = tokio::select! {
+                served = connection.as_mut() => served,
+                () = async {
+                    let _ = stopping.wait_for(|stop| *stop).await;
+                } => {
+                    connection.as_mut().graceful_shutdown();
+                    connection.await
+                }
+            };
+            if let Err(error) = served {
                 // A client that went away, sent something that is not HTTP,
                 // or ran out of time: its problem, worth a line only when
                 // someone is looking for it.
@@ -99,8 +116,9 @@ pub async fn serve<S>(
 
     // Stop accepting, then let what is under way finish.
     drop(listener);
+    let _ = stop.send(true);
     tokio::select! {
-        () = connections.shutdown() => {}
+        () = stop.closed() => {}
         () = tokio::time::sleep(limits.shutdown_grace) => {
             tracing::warn!("closing connections that did not finish in time");
         }
@@ -224,6 +242,65 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("the server stops once the request is answered")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn hands_an_upgraded_connection_to_its_handler() {
+        use hyper::header::{CONNECTION, UPGRADE};
+
+        // What a WebSocket handler does: answer 101, then talk over the
+        // connection, here an echo.
+        let echo = |mut request: Request| async move {
+            let upgrade = hyper::upgrade::on(&mut request);
+            tokio::spawn(async move {
+                let mut io = TokioIo::new(upgrade.await.unwrap());
+                let mut buffer = [0u8; 4];
+                io.read_exact(&mut buffer).await.unwrap();
+                io.write_all(&buffer).await.unwrap();
+            });
+            Response::builder()
+                .status(101)
+                .header(CONNECTION, "upgrade")
+                .header(UPGRADE, "echo")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let app = Router::new().route("/", get(echo)).into_service::<Body>();
+        let server = tokio::spawn(serve(listener, app, Limits::default(), async {
+            let _ = stopped.await;
+        }));
+
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).await.unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head);
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        stream.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut echoed))
+            .await
+            .expect("the handler answers over the upgraded connection")
+            .unwrap();
+        assert_eq!(&echoed, b"ping");
+
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("an upgraded connection does not hold the server")
             .unwrap();
     }
 }

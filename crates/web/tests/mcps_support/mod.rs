@@ -289,3 +289,67 @@ pub fn between<'a>(page: &'a str, start: &str, end: &str) -> &'a str {
         .map_or(rest.len(), |position| position + start.len());
     &rest[..to]
 }
+
+/// `/mcps` after a handler flashed an MCP to edit, followed as the browser
+/// follows it: the live registry sends it on to the edit dialog of that MCP,
+/// a page the server draws, with the messages of the save.
+pub async fn reopened<'a>(app: &'a TestApp, registry: TestRequest<'a>) -> TestResponse {
+    let sent = registry.send().await;
+    assert_eq!(sent.status, StatusCode::FOUND, "{}", sent.text());
+    let location = sent.location().expect("a redirect").to_string();
+    assert!(
+        location.starts_with("/mcps/") && location.contains("/edit"),
+        "{location}"
+    );
+    let page = app.get(&location).session(sent.session()).send().await;
+    assert_eq!(page.status, StatusCode::OK, "{location}");
+    page
+}
+
+/// The rows of the live registry, each the text of its cells, by the slug
+/// of its MCP.
+pub fn registry_rows(page: &str) -> Vec<(String, String)> {
+    use mymcps_web::testing::screens::{all, text};
+    let Some(body) = page.split("<tbody>").nth(1) else {
+        return Vec::new();
+    };
+    let body = &body[..body.find("</tbody>").unwrap_or(body.len())];
+    body.split("<tr ")
+        .skip(1)
+        .map(|row| {
+            let slug = all(row, "data-mcp")
+                .first()
+                .map(|(slug, _)| slug.clone())
+                .unwrap_or_default();
+            (slug, text(&format!("<tr {row}")))
+        })
+        .collect()
+}
+
+/// The names of the MCPs of the live registry, in its order.
+pub fn registry_names(page: &str) -> Vec<String> {
+    use mymcps_web::testing::screens::{all, text};
+    all(page, "data-mcp")
+        .into_iter()
+        .map(|(_, element)| {
+            let name = text(element);
+            // Its name, then its slug.
+            name.rsplit_once(' ')
+                .map_or(name.clone(), |(name, _)| name.to_string())
+        })
+        .collect()
+}
+
+/// The value of the attribute `name` of the choice pressed among those that
+/// carry it: a filter of the registry.
+pub fn pressed(page: &str, name: &str) -> String {
+    let chosen: Vec<String> = mymcps_web::testing::screens::all(page, name)
+        .into_iter()
+        .filter(|(_, element)| {
+            element[..element.find('>').unwrap()].contains("aria-pressed=\"true\"")
+        })
+        .map(|(value, _)| value)
+        .collect();
+    assert_eq!(chosen.len(), 1, "{name}: {chosen:?}");
+    chosen[0].clone()
+}
