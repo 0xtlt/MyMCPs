@@ -482,6 +482,202 @@ async fn removes_a_location_by_what_the_campaign_says_it_is_never_an_exclusion()
     );
 }
 
+/// A Google whose campaign 111 reaches people in or interested in its
+/// locations, and keeps away people in its excluded ones.
+async fn google_with_geo_target_types() -> Google {
+    Google::new(FakeGoogleAds::responding(|request| {
+        request.query().contains(" FROM campaign ").then(|| {
+            let mut campaign = fixtures::campaign();
+            campaign["campaign"]["geoTargetTypeSetting"] = json!({
+                "positiveGeoTargetType": "PRESENCE_OR_INTEREST",
+                "negativeGeoTargetType": "PRESENCE",
+            });
+            google_json(&json!({ "results": [campaign] }), 200)
+        })
+    }))
+    .await
+}
+
+fn geo_target_type_update(setting: Value, mask: &str) -> Value {
+    json!({
+        "campaignOperation": {
+            "update": {
+                "resourceName": format!("{}/campaigns/111", customer()),
+                "geoTargetTypeSetting": setting,
+            },
+            "updateMask": mask,
+        },
+    })
+}
+
+#[tokio::test]
+async fn sets_who_the_locations_of_a_campaign_reach_without_any_other_targeting_change() {
+    for kind in ["PRESENCE", "PRESENCE_OR_INTEREST", "SEARCH_INTEREST"] {
+        let google = google_with_geo_target_types().await;
+        let result = google
+            .call(
+                "update_campaign_targeting",
+                json!({ "customer_id": GOOGLE_ADS_CUSTOMER, "campaign_id": "111", "positive_geo_target_type": kind }),
+                &[],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result,
+            json!({
+                "campaign_id": "111",
+                "added": 0,
+                "removed": 0,
+                "changed": ["geo_target_type_setting.positive_geo_target_type"],
+            })
+        );
+        assert_eq!(
+            google.fake.mutations(),
+            [json!([geo_target_type_update(
+                json!({ "positiveGeoTargetType": kind }),
+                "geo_target_type_setting.positive_geo_target_type",
+            )])],
+            "{kind}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sets_who_the_excluded_locations_keep_away_alongside_other_targeting() {
+    let google = google_with_geo_target_types().await;
+    let result = google
+        .call(
+            "update_campaign_targeting",
+            json!({
+                "customer_id": GOOGLE_ADS_CUSTOMER,
+                "campaign_id": "111",
+                "negative_geo_target_type": "PRESENCE_OR_INTEREST",
+                "add_negative_keywords": [{ "text": "free", "match_type": "BROAD" }],
+            }),
+            &[],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result,
+        json!({
+            "campaign_id": "111",
+            "added": 1,
+            "removed": 0,
+            "changed": ["geo_target_type_setting.negative_geo_target_type"],
+        })
+    );
+    // The campaign changes first, then its criteria, in one request.
+    assert_eq!(
+        google.fake.mutations(),
+        [json!([
+            geo_target_type_update(
+                json!({ "negativeGeoTargetType": "PRESENCE_OR_INTEREST" }),
+                "geo_target_type_setting.negative_geo_target_type",
+            ),
+            {
+                "campaignCriterionOperation": {
+                    "create": {
+                        "campaign": format!("{}/campaigns/111", customer()),
+                        "negative": true,
+                        "keyword": { "text": "free", "matchType": "BROAD" },
+                    },
+                },
+            },
+        ])]
+    );
+}
+
+#[tokio::test]
+async fn changes_both_geo_target_types_as_a_campaign_setting_from_what_google_says_now() {
+    let google = google_with_geo_target_types().await;
+    let call = json!({
+        "customer_id": GOOGLE_ADS_CUSTOMER,
+        "campaign_id": "111",
+        "positive_geo_target_type": "PRESENCE",
+        "negative_geo_target_type": "PRESENCE_OR_INTEREST",
+    });
+
+    let summary = google
+        .describe("update_campaign", call.clone(), &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        summary.details.contains(
+            &ApprovalDetail::new("Locations reach", "People in or regularly in the locations")
+                .replacing("People in, regularly in, or interested in the locations")
+        ),
+        "{:?}",
+        summary.details
+    );
+    assert!(
+        summary.details.contains(
+            &ApprovalDetail::new(
+                "Excluded locations keep away",
+                "People in, regularly in, or interested in the locations"
+            )
+            .replacing("People in or regularly in the locations")
+        ),
+        "{:?}",
+        summary.details
+    );
+
+    let changed = google.call("update_campaign", call, &[]).await.unwrap();
+    assert_eq!(
+        changed,
+        json!({
+            "campaign_id": "111",
+            "changed": [
+                "geo_target_type_setting.positive_geo_target_type",
+                "geo_target_type_setting.negative_geo_target_type",
+            ],
+        })
+    );
+    assert_eq!(
+        google.fake.mutations(),
+        [json!([geo_target_type_update(
+            json!({ "positiveGeoTargetType": "PRESENCE", "negativeGeoTargetType": "PRESENCE_OR_INTEREST" }),
+            "geo_target_type_setting.positive_geo_target_type,geo_target_type_setting.negative_geo_target_type",
+        )])]
+    );
+}
+
+#[tokio::test]
+async fn refuses_geo_target_types_google_does_not_have_before_calling_google() {
+    let google = google_with_geo_target_types().await;
+    for (tool, field, value) in [
+        (
+            "update_campaign_targeting",
+            "positive_geo_target_type",
+            "EVERYWHERE",
+        ),
+        (
+            "update_campaign_targeting",
+            "negative_geo_target_type",
+            "SEARCH_INTEREST",
+        ),
+        ("update_campaign", "positive_geo_target_type", "presence"),
+        (
+            "update_campaign",
+            "negative_geo_target_type",
+            "SEARCH_INTEREST",
+        ),
+    ] {
+        let mut call = json!({ "customer_id": GOOGLE_ADS_CUSTOMER, "campaign_id": "111" });
+        call[field] = json!(value);
+        let refusal = refused(google.call(tool, call, &[]).await);
+        assert!(refusal.contains(field), "{tool} {field}={value}: {refusal}");
+        assert!(
+            refusal.contains("PRESENCE"),
+            "{tool} {field}={value}: {refusal}"
+        );
+    }
+    assert!(google.fake.mutations().is_empty());
+}
+
 #[tokio::test]
 async fn adds_keywords_to_an_ad_group_and_returns_their_ids() {
     let google = Google::new(FakeGoogleAds::new()).await;

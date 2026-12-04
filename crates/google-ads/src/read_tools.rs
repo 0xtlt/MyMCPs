@@ -466,7 +466,7 @@ async fn get_campaign(input: GetCampaign, context: &BuiltinToolContext) -> Built
         context,
         &customer,
         &format!(
-            "SELECT campaign.id, campaign.name, campaign.status, campaign.primary_status, campaign.primary_status_reasons, campaign.advertising_channel_type, campaign.bidding_strategy_type, campaign.start_date_time, campaign.end_date_time, campaign.network_settings.target_google_search, campaign.network_settings.target_search_network, campaign.network_settings.target_content_network, campaign.target_spend.cpc_bid_ceiling_micros, campaign.maximize_conversions.target_cpa_micros, campaign.maximize_conversion_value.target_roas, campaign.contains_eu_political_advertising, campaign.optimization_score, campaign_budget.id, campaign_budget.amount_micros, campaign_budget.reference_count, customer.currency_code FROM campaign WHERE campaign.id = {campaign_id} LIMIT 1"
+            "SELECT campaign.id, campaign.name, campaign.status, campaign.primary_status, campaign.primary_status_reasons, campaign.advertising_channel_type, campaign.bidding_strategy_type, campaign.start_date_time, campaign.end_date_time, campaign.network_settings.target_google_search, campaign.network_settings.target_search_network, campaign.network_settings.target_content_network, campaign.geo_target_type_setting.positive_geo_target_type, campaign.geo_target_type_setting.negative_geo_target_type, campaign.target_spend.cpc_bid_ceiling_micros, campaign.maximize_conversions.target_cpa_micros, campaign.maximize_conversion_value.target_roas, campaign.contains_eu_political_advertising, campaign.optimization_score, campaign_budget.id, campaign_budget.amount_micros, campaign_budget.reference_count, customer.currency_code FROM campaign WHERE campaign.id = {campaign_id} LIMIT 1"
         ),
         1,
     )
@@ -502,6 +502,7 @@ async fn get_campaign(input: GetCampaign, context: &BuiltinToolContext) -> Built
     let campaign = js::resource(row, "campaign")?;
     let budget = row.get("campaignBudget");
     let networks = js::get(campaign, "networkSettings");
+    let geo_target_types = js::get(campaign, "geoTargetTypeSetting");
     let criteria = criteria
         .rows
         .iter()
@@ -605,6 +606,19 @@ async fn get_campaign(input: GetCampaign, context: &BuiltinToolContext) -> Built
                 )
                 .into_value(),
         )
+        .set(
+            "geo_target_type_setting",
+            Object::new()
+                .set(
+                    "positive_geo_target_type",
+                    js::or_null(js::get(geo_target_types, "positiveGeoTargetType")),
+                )
+                .set(
+                    "negative_geo_target_type",
+                    js::or_null(js::get(geo_target_types, "negativeGeoTargetType")),
+                )
+                .into_value(),
+        )
         .flag(
             "eu_political_ads",
             js::get(campaign, "containsEuPoliticalAdvertising").and_then(Value::as_str)
@@ -645,7 +659,7 @@ fn get_campaign_tool() -> Tool {
     BuiltinTool::new(
         "get_campaign",
         format!(
-            "Get one campaign in full: settings, budget, bidding, networks, the locations and languages it targets, its negative keywords, and its ad groups. Criterion IDs are the ones update_campaign_targeting removes. {MONEY}"
+            "Get one campaign in full: settings, budget, bidding, networks, who its locations reach (geo_target_type_setting), the locations and languages it targets, its negative keywords, and its ad groups. Criterion IDs are the ones update_campaign_targeting removes. {MONEY}"
         ),
         input_schema(
             properties([

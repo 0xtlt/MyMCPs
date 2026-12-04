@@ -47,7 +47,8 @@ use crate::validators::{
     ADD_CAMPAIGN_IMAGES_VALIDATOR, ADD_KEYWORDS_VALIDATOR, CREATE_AD_GROUP_VALIDATOR,
     CREATE_CAMPAIGN_VALIDATOR, CREATE_DISPLAY_AD_VALIDATOR, CREATE_IMAGE_ASSET_VALIDATOR,
     CREATE_IMAGE_UPLOAD_LINK_VALIDATOR, CREATE_SEARCH_AD_VALIDATOR, GOOGLE_ADS_BIDDING_STRATEGIES,
-    GOOGLE_ADS_CHANNELS, GOOGLE_ADS_MATCH_TYPES, GOOGLE_ADS_STATUSES, GoogleAdsKeyword,
+    GOOGLE_ADS_CHANNELS, GOOGLE_ADS_MATCH_TYPES, GOOGLE_ADS_NEGATIVE_GEO_TARGET_TYPES,
+    GOOGLE_ADS_POSITIVE_GEO_TARGET_TYPES, GOOGLE_ADS_STATUSES, GoogleAdsKeyword,
     IMAGE_UPLOAD_REFERENCE_VALIDATOR, SET_AD_STATUS_VALIDATOR, SET_CAMPAIGN_STATUS_VALIDATOR,
     UPDATE_AD_GROUP_VALIDATOR, UPDATE_CAMPAIGN_BUDGET_VALIDATOR,
     UPDATE_CAMPAIGN_TARGETING_VALIDATOR, UPDATE_CAMPAIGN_VALIDATOR, UPDATE_KEYWORD_VALIDATOR,
@@ -1030,6 +1031,100 @@ fn create_campaign_tool() -> Tool {
     .asks_approval()
 }
 
+/// What `campaign.geo_target_type_setting` becomes: who the locations of a
+/// campaign reach, and who its excluded locations keep away.
+struct GeoTargetTypes {
+    setting: Value,
+    mask: Vec<&'static str>,
+    rows: Vec<ApprovalDetail>,
+}
+
+fn geo_target_type_label(kind: &str) -> String {
+    match kind {
+        "PRESENCE" => "People in or regularly in the locations".to_owned(),
+        "PRESENCE_OR_INTEREST" => {
+            "People in, regularly in, or interested in the locations".to_owned()
+        }
+        "SEARCH_INTEREST" => "People searching for the locations".to_owned(),
+        "" => "Not set".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// The change to `campaign.geo_target_type_setting`, if one was asked, read
+/// against what the campaign has now. Nothing is read when nothing changes.
+async fn geo_target_types(
+    context: &BuiltinToolContext,
+    customer: &str,
+    campaign_id: &str,
+    positive: Option<&str>,
+    negative: Option<&str>,
+) -> BuiltinResult<Option<GeoTargetTypes>> {
+    if positive.is_none() && negative.is_none() {
+        return Ok(None);
+    }
+    let found = search_google_ads(
+        context,
+        customer,
+        &format!(
+            "SELECT campaign.geo_target_type_setting.positive_geo_target_type, campaign.geo_target_type_setting.negative_geo_target_type FROM campaign WHERE campaign.id = {campaign_id} LIMIT 1"
+        ),
+        1,
+    )
+    .await?;
+    let setting_now = found
+        .rows
+        .first()
+        .and_then(|row| js::get(row.get("campaign"), "geoTargetTypeSetting"));
+    let now = |key: &str| {
+        js::get(setting_now, key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    };
+
+    let mut setting = Object::new();
+    let mut mask = Vec::new();
+    let mut rows = Vec::new();
+    if let Some(positive) = positive {
+        setting = setting.text("positiveGeoTargetType", positive);
+        mask.push("geo_target_type_setting.positive_geo_target_type");
+        rows.push(change(
+            "Locations reach",
+            geo_target_type_label(positive),
+            geo_target_type_label(now("positiveGeoTargetType")),
+        ));
+    }
+    if let Some(negative) = negative {
+        setting = setting.text("negativeGeoTargetType", negative);
+        mask.push("geo_target_type_setting.negative_geo_target_type");
+        rows.push(change(
+            "Excluded locations keep away",
+            geo_target_type_label(negative),
+            geo_target_type_label(now("negativeGeoTargetType")),
+        ));
+    }
+    Ok(Some(GeoTargetTypes {
+        setting: setting.into_value(),
+        mask,
+        rows,
+    }))
+}
+
+fn geo_target_type_properties() -> Value {
+    json!({
+        "positive_geo_target_type": {
+            "type": "string",
+            "enum": GOOGLE_ADS_POSITIVE_GEO_TARGET_TYPES,
+            "description": "Who the targeted locations reach (geo_target_type_setting.positive_geo_target_type). PRESENCE: only people in or regularly in them. PRESENCE_OR_INTEREST: also people who show interest in them. SEARCH_INTEREST: people searching for them.",
+        },
+        "negative_geo_target_type": {
+            "type": "string",
+            "enum": GOOGLE_ADS_NEGATIVE_GEO_TARGET_TYPES,
+            "description": "Who the excluded locations keep away (geo_target_type_setting.negative_geo_target_type). PRESENCE: people in them. PRESENCE_OR_INTEREST: also people who show interest in them.",
+        },
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct UpdateCampaign {
     customer_id: String,
@@ -1043,6 +1138,8 @@ struct UpdateCampaign {
     end_date: Option<String>,
     search_partners: Option<bool>,
     display_network: Option<bool>,
+    positive_geo_target_type: Option<String>,
+    negative_geo_target_type: Option<String>,
 }
 
 async fn update_campaign(
@@ -1159,6 +1256,20 @@ async fn update_campaign(
         fields = fields.set("networkSettings", networks.into_value());
     }
 
+    if let Some(geo) = geo_target_types(
+        &context,
+        &customer,
+        &campaign.id,
+        input.positive_geo_target_type.as_deref(),
+        input.negative_geo_target_type.as_deref(),
+    )
+    .await?
+    {
+        fields = fields.set("geoTargetTypeSetting", geo.setting);
+        mask.extend(geo.mask);
+        rows.extend(geo.rows);
+    }
+
     if mask.is_empty() {
         return Err(BuiltinError::tool("Pass at least one setting to change"));
     }
@@ -1202,7 +1313,7 @@ fn update_campaign_tool() -> Tool {
     write_tool(
         "update_campaign",
         format!(
-            "Change the settings of a campaign: its name, its bidding strategy and target, its start and end dates, and for a Search campaign the extra networks it shows on. Only what you pass is changed. Its budget is changed with update_campaign_budget, its status with set_campaign_status, and its targeting with update_campaign_targeting. {MONEY}"
+            "Change the settings of a campaign: its name, its bidding strategy and target, its start and end dates, for a Search campaign the extra networks it shows on, and who its locations reach (positive_geo_target_type, negative_geo_target_type). Only what you pass is changed. Its budget is changed with update_campaign_budget, its status with set_campaign_status, and its targeting with update_campaign_targeting. {MONEY}"
         ),
         input_schema(
             properties([
@@ -1229,6 +1340,7 @@ fn update_campaign_tool() -> Tool {
                         "description": "Search campaigns only: show the ads on the Google Display Network.",
                     },
                 }),
+                geo_target_type_properties(),
             ]),
             &["customer_id", "campaign_id"],
         ),
@@ -1448,6 +1560,8 @@ struct UpdateCampaignTargeting {
     remove_languages: Option<Vec<String>>,
     add_negative_keywords: Option<Vec<GoogleAdsKeyword>>,
     remove_criterion_ids: Option<Vec<String>>,
+    positive_geo_target_type: Option<String>,
+    negative_geo_target_type: Option<String>,
 }
 
 /// `rows.map((row) => row.campaignCriterion!).find(matches)`. A row without
@@ -1636,6 +1750,25 @@ async fn update_campaign_targeting(
             json!({ "text": keyword.text, "matchType": keyword.match_type.as_str() }),
         ))
     }));
+    let geo = geo_target_types(
+        &context,
+        &customer,
+        &campaign.id,
+        input.positive_geo_target_type.as_deref(),
+        input.negative_geo_target_type.as_deref(),
+    )
+    .await?;
+    if let Some(geo) = &geo {
+        let update = Object::new()
+            .text("resourceName", campaign.resource_name.clone())
+            .set("geoTargetTypeSetting", geo.setting.clone());
+        operations.insert(
+            0,
+            json!({
+                "campaignOperation": { "update": update.into_value(), "updateMask": geo.mask.join(",") },
+            }),
+        );
+    }
     if operations.is_empty() {
         return Err(BuiltinError::tool(
             "Pass at least one thing to add or remove",
@@ -1701,6 +1834,10 @@ async fn update_campaign_targeting(
         .map(|criterion| criterion_label(criterion))
         .collect();
     details.extend(listed("Remove", &removed_labels));
+    let geo_mask = geo.map(|geo| {
+        details.extend(geo.rows);
+        geo.mask
+    });
 
     let added = added_locations.len() + added_languages.len() + negatives.len();
     let taken_away = removed_locations.len() + removed_languages.len() + criterion_ids.len();
@@ -1714,11 +1851,14 @@ async fn update_campaign_targeting(
             warnings: None,
         },
         result: Box::new(move |_| {
-            Object::new()
+            let result = Object::new()
                 .text("campaign_id", campaign_id)
                 .set("added", json!(added))
-                .set("removed", json!(taken_away))
-                .into_value()
+                .set("removed", json!(taken_away));
+            match geo_mask {
+                Some(mask) => result.set("changed", json!(mask)).into_value(),
+                None => result.into_value(),
+            }
         }),
     })
 }
@@ -1726,7 +1866,7 @@ async fn update_campaign_targeting(
 fn update_campaign_targeting_tool() -> Tool {
     write_tool(
         "update_campaign_targeting",
-        "Change who a campaign reaches: add or remove locations, add or remove languages (Display campaigns only), add negative keywords that keep its ads away from searches, and remove any criterion by the ID get_campaign lists.",
+        "Change who a campaign reaches: add or remove locations, add or remove languages (Display campaigns only), add negative keywords that keep its ads away from searches, remove any criterion by the ID get_campaign lists, and set who its locations reach (positive_geo_target_type, negative_geo_target_type), alone or with the rest.",
         input_schema(
             properties([
                 customer_id_property(),
@@ -1753,6 +1893,7 @@ fn update_campaign_targeting_tool() -> Tool {
                         "Criteria to remove, such as negative keywords, by the criterion IDs get_campaign returns.",
                     ),
                 }),
+                geo_target_type_properties(),
             ]),
             &["customer_id", "campaign_id"],
         ),
