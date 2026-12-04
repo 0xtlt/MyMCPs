@@ -4,6 +4,7 @@
 
 use mymcps_builtin::{
     BuiltinEnv, BuiltinMcpDefinition, BuiltinProvider, BuiltinResult, BuiltinToolContext,
+    BuiltinUploadTarget,
 };
 use mymcps_core::TestCore;
 use mymcps_gmail::testing::{ALL_SCOPES, FakeGmail, gmail_context_with};
@@ -62,5 +63,29 @@ impl Gmail {
         let error = self.call(tool, arguments).await.unwrap_err();
         assert!(error.is_tool_error(), "{error}");
         error.to_string()
+    }
+
+    /// Keep a file as if it had been sent to an upload link, and return its upload_id.
+    pub async fn upload_file(
+        &self,
+        filename: &str,
+        content: impl Into<Vec<u8>>,
+        content_type: Option<&str>,
+    ) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let target = BuiltinUploadTarget {
+            id: id.clone(),
+            filename: filename.to_owned(),
+            content_type: content_type.map(str::to_owned),
+            max_bytes: 18_000_000,
+        };
+        let body =
+            futures::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(content.into()))]);
+        self.env
+            .uploads
+            .save(1, &target, body)
+            .await
+            .expect("the upload is kept");
+        id
     }
 }

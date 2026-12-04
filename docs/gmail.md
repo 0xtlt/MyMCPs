@@ -53,9 +53,9 @@ The MCP is read-only unless you check **Allow write access** in its dialog: MyMC
 | Permission of Google | Asked for         | Tools                                                                      |
 | -------------------- | ----------------- | -------------------------------------------------------------------------- |
 | `gmail.readonly`     | Always            | Profile, labels, messages, and threads                                     |
-| `gmail.compose`      | With write access | Drafts                                                                     |
+| `gmail.compose`      | With write access | Drafts, and `create_upload_link`                                           |
 | `gmail.modify`       | With write access | Labels and the Trash. Google also lets it read, so it opens the read tools |
-| `gmail.send`         | With write access | Sending. `send_draft` also needs `gmail.compose` or `gmail.modify`         |
+| `gmail.send`         | With write access | Sending, and `create_upload_link`. `send_draft` also needs `gmail.compose` or `gmail.modify` |
 
 Keep `gmail.readonly` checked: MyMCPs needs it, `gmail.compose`, or `gmail.modify` to check the connection.
 
@@ -77,6 +77,7 @@ Through the gateway, tool names are prefixed with the MCP's slug, such as `gmail
 | `get_thread`            | Reads the messages of a thread                                                     |
 | `list_drafts`           | Lists or searches drafts                                                           |
 | `get_draft`             | Reads a draft                                                                      |
+| `create_upload_link`    | Returns a temporary link that takes one file to attach to a message                |
 | `create_draft`          | Saves a draft                                                                      |
 | `update_draft`          | Replaces the whole content of a draft                                              |
 | `delete_draft`          | Deletes a draft permanently                                                        |
@@ -93,9 +94,24 @@ Searches use the syntax of [Gmail's search box](https://support.google.com/mail/
 
 A message has a plain `text` and, optionally, an `html` version of it. To answer a message, pass its `thread_id`, its `rfc822_message_id` as `in_reply_to`, and its `references`, as `get_message` returns them, and its subject after `Re: `.
 
+## Sending files
+
+A file is too large to pass through a tool call, so an agent attaches one in three steps, as with [iCloud Mail](icloud-mail.md#sending-files):
+
+1. `create_upload_link`, with the `filename` the recipient should see, returns an `upload_id` and a link to this instance.
+2. The agent, or you, sends the file to the link as the body of a `PUT` request:
+
+   ```bash
+   curl -T report.pdf "https://mcp.example.com/uploads/12/eyJ1cGxvYWQiOi…?signature=…"
+   ```
+
+3. `send_message`, `create_draft`, or `update_draft` takes the `upload_id` in `attachments`, replies included. A message carries up to 10 files and 18 MB of them: Gmail sends messages of up to 25 MB, and files take a third more once encoded for mail.
+
+A link takes one file, for the minutes it was made for (15 by default, 60 at most), and an uploaded file can be attached for 60 minutes. A link only takes a file while write access is on and `gmail.compose` or `gmail.send` is granted. A message with files is handed to Gmail through its upload endpoint; one without is sent as before.
+
 ## Limits
 
-- **Attachments** are listed, and neither downloaded nor sent. `update_draft` removes those of the draft it replaces.
+- **Attachments** of the mail read are listed, not downloaded. Files are attached through `create_upload_link`, 10 and 18 MB at most to a message. `update_draft` removes the files of the draft it replaces: pass again those it should keep.
 - **Addresses** are written without display names, 50 at most in each of `to`, `cc`, and `bcc`, and mail is sent from the address of the account.
 - **Size.** A page holds 50 results at most. A message returns 20,000 characters of text by default and 100,000 at most, and a thread 50 messages and 100,000 characters together. What is cut is flagged. Of a thread too large to read at once, the messages are read one by one, the newest first, until that limit; `warning` says which ones come with their headers only.
 - **HTML mail** without a text version is converted to text.

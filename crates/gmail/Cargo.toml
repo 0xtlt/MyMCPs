@@ -26,8 +26,10 @@ http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 mymcps-gmail = { path = ".", features = ["test-util"] }
 mymcps-core = { workspace = true, features = ["test-util"] }
 tokio.workspace = true

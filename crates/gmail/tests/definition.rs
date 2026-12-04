@@ -76,7 +76,7 @@ fn asks_google_for_no_more_than_the_admin_allowed() {
 
 #[test]
 fn needs_one_permission_for_each_kind_of_tool() {
-    let expected: [(&str, &[&str], bool); 19] = [
+    let expected: [(&str, &[&str], bool); 20] = [
         ("get_profile", &[READ_SCOPE, MODIFY_SCOPE], false),
         ("list_labels", &[READ_SCOPE, MODIFY_SCOPE], false),
         ("list_messages", &[READ_SCOPE, MODIFY_SCOPE], false),
@@ -85,6 +85,7 @@ fn needs_one_permission_for_each_kind_of_tool() {
         ("get_thread", &[READ_SCOPE, MODIFY_SCOPE], false),
         ("list_drafts", &[COMPOSE_SCOPE], false),
         ("get_draft", &[COMPOSE_SCOPE], false),
+        ("create_upload_link", &[COMPOSE_SCOPE, SEND_SCOPE], true),
         ("create_draft", &[COMPOSE_SCOPE], true),
         ("update_draft", &[COMPOSE_SCOPE], true),
         ("delete_draft", &[COMPOSE_SCOPE], true),

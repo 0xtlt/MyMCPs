@@ -7,10 +7,12 @@ use std::sync::LazyLock;
 
 use mymcps_builtin::arguments::{
     TOOL_VINE, VineArgument, argument, blank_as_missing, boolean, choice, integer, line,
-    list_length, pattern, text,
+    list_length, media_type, pattern, text, uploaded_file_name,
 };
+use mymcps_builtin::upload_store::is_builtin_upload_id;
 use mymcps_icloud_mail::message::is_address;
 use mymcps_vine as vine;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use vine::js::JsRegex;
 use vine::{Rule, Schema, Validator, VineArray};
@@ -33,6 +35,12 @@ pub mod limits {
     /// Google takes at most 100 labels in one change.
     pub const CHANGED_LABELS: usize = 100;
     pub const LABEL_NAME_LENGTH: usize = 225;
+    pub const LINK_MINUTES: i64 = 60;
+    pub const ATTACHMENTS: usize = 10;
+    /// Gmail sends messages of up to 25 MB, counted as they travel. Files
+    /// take a third more in base64, so 18 MB of them leave room for the text.
+    pub const ATTACHMENT_BYTES: u64 = 18_000_000;
+    pub const FILENAME_LENGTH: usize = 255;
 }
 
 pub const LABEL_LIST_VISIBILITIES: [&str; 3] = ["labelShow", "labelShowIfUnread", "labelHide"];
@@ -155,6 +163,47 @@ fn references() -> VineArray {
         ))
 }
 
+fn attachments_sentence() -> String {
+    format!(
+        "{{{{ field }}}} must be a list of at most {} upload IDs, as returned by create_upload_link",
+        limits::ATTACHMENTS
+    )
+}
+
+fn upload_id_rule() -> Rule {
+    let sentence = attachments_sentence();
+    vine::rule(move |value, field| {
+        if !value.as_str().is_some_and(is_builtin_upload_id) {
+            field.report(&sentence, "uploadId");
+        }
+    })
+    .json_schema(|schema| {
+        schema.insert("type".to_owned(), json!("string"));
+    })
+}
+
+/// One uploaded file. What is not text is refused like a wrong ID.
+fn upload_id() -> VineArgument {
+    argument(upload_id_rule()).parse(|value, _| match value {
+        Some(Value::String(written)) => {
+            Some(Value::String(vine::js::trim(&written).to_lowercase()))
+        }
+        _ => Some(Value::String(String::new())),
+    })
+}
+
+/// The files to attach. A single ID is a list of one.
+fn attachments() -> VineArray {
+    vine::array(upload_id())
+        .parse(as_list)
+        .use_rule(list_length(..=limits::ATTACHMENTS, &attachments_sentence()))
+}
+
+/// What the recipient sees the file as. It never names a file on the instance.
+fn file_name() -> VineArgument {
+    uploaded_file_name(limits::FILENAME_LENGTH)
+}
+
 fn query() -> VineArgument {
     line(limits::QUERY_LENGTH)
 }
@@ -220,6 +269,7 @@ fn composition() -> Vec<(String, Schema)> {
         "thread_id" => thread_id().optional(),
         "in_reply_to" => header_message_id().optional(),
         "references" => references().optional(),
+        "attachments" => attachments().optional(),
     }
 }
 
@@ -233,6 +283,37 @@ pub static UPDATE_DRAFT_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
         ..composition(),
     })
 });
+
+pub static CREATE_UPLOAD_LINK_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
+    TOOL_VINE.create(vine::object! {
+        "filename" => file_name(),
+        "content_type" => media_type().optional(),
+        "expires_in_minutes" => integer(1..=limits::LINK_MINUTES).optional(),
+    })
+});
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct CreateUploadLink {
+    pub filename: String,
+    pub content_type: Option<String>,
+    pub expires_in_minutes: Option<u64>,
+}
+
+/// What create_upload_link puts in a link, and gets back when a file is sent to it.
+pub static UPLOAD_REFERENCE_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
+    TOOL_VINE.create(vine::object! {
+        "upload" => upload_id(),
+        "filename" => file_name(),
+        "content_type" => media_type().optional(),
+    })
+});
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct UploadReference {
+    pub upload: String,
+    pub filename: String,
+    pub content_type: Option<String>,
+}
 
 /// One draft, to delete or to send.
 pub static DRAFT_VALIDATOR: LazyLock<Validator> =

@@ -37,6 +37,7 @@ pub const ALL_SCOPES: [&str; 4] = [READ_SCOPE, COMPOSE_SCOPE, MODIFY_SCOPE, SEND
 
 const ORIGIN: &str = "https://gmail.googleapis.com";
 const ACCOUNT_PATH: &str = "/gmail/v1/users/me/";
+const UPLOAD_PATH: &str = "/upload/gmail/v1/users/me/";
 
 /// A request the fake received.
 #[derive(Debug, Clone)]
@@ -45,6 +46,8 @@ pub struct GmailTestRequest {
     pub url: Url,
     pub headers: HeaderMap,
     pub json: Option<Value>,
+    /// The body as it was sent.
+    pub body: String,
 }
 
 impl GmailTestRequest {
@@ -55,7 +58,44 @@ impl GmailTestRequest {
             url: request.url.clone(),
             headers: request.headers.clone(),
             json: (!body.is_empty()).then(|| serde_json::from_str(&body).unwrap_or(Value::Null)),
+            body,
         }
+    }
+
+    /// Whether the message went through the upload path, in a `multipart/related` body.
+    pub fn is_upload(&self) -> bool {
+        self.url.path().starts_with(UPLOAD_PATH)
+    }
+
+    /// The parts of a `multipart/related` upload: the JSON, then the message.
+    fn upload_parts(&self) -> Option<(Value, String)> {
+        let content_type = self.header("content-type")?;
+        let boundary = content_type.split("boundary=").nth(1)?.trim_matches('"');
+        let delimiter = format!("--{boundary}");
+        let mut parts = self.body.split(&delimiter).skip(1);
+        let part = |part: &str| {
+            let (_, content) = part.split_once("\r\n\r\n")?;
+            Some(content.strip_suffix("\r\n").unwrap_or(content).to_owned())
+        };
+        let metadata = serde_json::from_str(&part(parts.next()?)?).ok()?;
+        let message = part(parts.next()?)?;
+        Some((metadata, message))
+    }
+
+    /// What was sent besides the message: the JSON of an upload, or the
+    /// JSON body without its `raw`.
+    pub fn metadata(&self) -> Value {
+        if let Some((metadata, _)) = self.upload_parts() {
+            return metadata;
+        }
+        let mut json = self.json.clone().unwrap_or(Value::Null);
+        if let Some(object) = json.as_object_mut() {
+            object.remove("raw");
+        }
+        if let Some(message) = json.get_mut("message").and_then(Value::as_object_mut) {
+            message.remove("raw");
+        }
+        json
     }
 
     pub fn header(&self, name: &str) -> Option<String> {
@@ -65,11 +105,11 @@ impl GmailTestRequest {
             .map(str::to_owned)
     }
 
-    /// The path below the account, such as `messages/18c`.
+    /// The path below the account, such as `messages/18c`, the same for an upload.
     pub fn path(&self) -> &str {
-        self.url
-            .path()
-            .strip_prefix(ACCOUNT_PATH)
+        let path = self.url.path();
+        path.strip_prefix(ACCOUNT_PATH)
+            .or_else(|| path.strip_prefix(UPLOAD_PATH))
             .unwrap_or_default()
     }
 
@@ -82,8 +122,12 @@ impl GmailTestRequest {
             .collect()
     }
 
-    /// The mail handed over in `raw`, in the message or in the draft sent.
+    /// The mail handed over in `raw`, in the message or in the draft sent,
+    /// or uploaded.
     pub fn mail(&self) -> SentMail {
+        if let Some((_, message)) = self.upload_parts() {
+            return SentMail(message);
+        }
         let json = self.json.as_ref().unwrap_or(&Value::Null);
         let raw = json["raw"]
             .as_str()
@@ -130,6 +174,20 @@ impl SentMail {
                     .decode(encoded.replace("\r\n", ""))
                     .unwrap_or_default();
                 String::from_utf8(bytes).unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// The files attached: the headers of each, unfolded, and its content.
+    pub fn attachments(&self) -> Vec<(String, Vec<u8>)> {
+        self.0
+            .split("--=_mymcps_mixed\r\n")
+            .skip(2)
+            .filter_map(|part| {
+                let (head, body) = part.split_once("\r\n\r\n")?;
+                let encoded = body.split("--=_mymcps_mixed").next().unwrap_or_default();
+                let content = STANDARD.decode(encoded.replace("\r\n", "")).ok()?;
+                Some((head.replace("\r\n ", " "), content))
             })
             .collect()
     }
