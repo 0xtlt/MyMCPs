@@ -1,0 +1,203 @@
+//! What joins a screen to the rest of the server: who is looking, the
+//! runtime the server's async code runs on, and the session and cookies a
+//! handler writes, which the socket then gives to the browser.
+
+use std::future::Future;
+use std::time::Duration;
+
+use axum::body::to_bytes;
+use axum::response::Response;
+use http::StatusCode;
+use http::header::LOCATION;
+use mymcps_core::models::{Membership, User};
+use prism::{AsyncApp, Cookie};
+use serde_json::{Map, Value};
+
+use crate::cookies::Cookies;
+use crate::forms::FormState;
+use crate::session::Session;
+use crate::state::AppState;
+use crate::views::shell::PageContext;
+
+/// Who looks at a screen, as the layers of the request saw them: the page
+/// request during the first paint, the socket handshake in the live session.
+#[derive(Clone)]
+pub struct Viewer {
+    pub state: AppState,
+    /// The runtime of the server. Screens run on threads of their own (the
+    /// page on the blocking pool, the session on its thread, work on
+    /// Prism's background pool), where they wait on it.
+    pub runtime: tokio::runtime::Handle,
+    /// What every page needs: the user, their team, the flashed messages,
+    /// the count of approvals that wait.
+    pub page: PageContext,
+    /// The form the previous request sent back with its errors, flashed.
+    pub form: FormState,
+    /// The browser's session as the request carried it.
+    pub session: Map<String, Value>,
+    pub cookie_header: Option<String>,
+    pub client_ip: String,
+    /// Whether the cookies the server sets are `Secure`.
+    pub secure_cookies: bool,
+}
+
+impl Viewer {
+    pub fn user(&self) -> Option<&User> {
+        self.page.user.as_ref()
+    }
+
+    pub fn team(&self) -> Option<&Membership> {
+        self.page.team.as_ref()
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.page.is_team_admin()
+    }
+
+    /// Runs the server's async code from a screen's thread. Never from a
+    /// thread of the runtime itself: screens are not.
+    pub fn block_on<F: Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
+    }
+
+    /// The browser's session and cookies, for a handler to read and write.
+    /// What it writes reaches the browser through [`set_cookies`].
+    pub fn browser(&self) -> Browser {
+        Browser {
+            session: Session::from_values(self.session.clone()),
+            cookies: Cookies::parse(self.cookie_header.as_deref(), self.secure_cookies),
+            secure: self.secure_cookies,
+        }
+    }
+}
+
+/// A browser's session and cookies, written by a handler outside of a request.
+#[derive(Clone)]
+pub struct Browser {
+    pub session: Session,
+    pub cookies: Cookies,
+    secure: bool,
+}
+
+impl Browser {
+    /// The cookies to give the browser: the session, sealed as the session
+    /// layer seals it, and every cookie the handler set.
+    pub fn outgoing(&self, state: &AppState) -> Vec<Cookie> {
+        self.session.write(&state.core, &self.cookies);
+        self.cookies
+            .take_outgoing()
+            .iter()
+            .filter_map(|header| set_cookie_to_prism(header, self.secure))
+            .collect()
+    }
+}
+
+/// `name=value; Max-Age=…; Path=/; HttpOnly; SameSite=Lax[; Secure]`, as
+/// [`Cookies::set`] writes it, as a Prism cookie. The value is already
+/// percent-encoded.
+fn set_cookie_to_prism(header: &str, secure: bool) -> Option<Cookie> {
+    let mut parts = header.split(';').map(str::trim);
+    let (name, value) = parts.next()?.split_once('=')?;
+    let max_age = parts
+        .find_map(|attribute| attribute.strip_prefix("Max-Age="))
+        .and_then(|seconds| seconds.parse::<u64>().ok());
+    let cookie = match max_age {
+        Some(0) => Cookie::remove(name),
+        Some(seconds) => Cookie::new(name, value).max_age(Duration::from_secs(seconds)),
+        None => Cookie::new(name, value),
+    };
+    Some(cookie.path("/").http_only(true).secure(secure))
+}
+
+/// Gives the browser `cookies`, one after the other, then loads `path` as a
+/// page: the pages drawn by the server read the new session at once.
+pub async fn set_cookies_and_open(
+    cx: &AsyncApp,
+    cookies: Vec<Cookie>,
+    path: String,
+) -> Result<(), String> {
+    for cookie in cookies {
+        cx.set_cookie(cookie)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    cx.update(|cx| cx.open_url(path));
+    Ok(())
+}
+
+/// What a handler answered, read back by a screen.
+#[derive(Debug, Clone)]
+pub struct Answer {
+    pub status: StatusCode,
+    /// Where it sends the browser: its redirect, or the `X-Location` the
+    /// page script follows.
+    pub location: Option<String>,
+    pub body: String,
+}
+
+impl Answer {
+    pub async fn read(response: Response) -> Self {
+        let status = response.status();
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+        };
+        let location = header(LOCATION.as_str()).or_else(|| header("x-location"));
+        let body = to_bytes(response.into_body(), 1 << 20)
+            .await
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        Self {
+            status,
+            location,
+            body,
+        }
+    }
+
+    /// The `message` of a JSON answer.
+    pub fn message(&self) -> Option<String> {
+        serde_json::from_str::<Value>(&self.body)
+            .ok()?
+            .get("message")?
+            .as_str()
+            .map(str::to_string)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_cookies_the_server_sets() {
+        let session = set_cookie_to_prism(
+            "mymcps_session=e%3Agcm.v1%3Aabc; Max-Age=7200; Path=/; HttpOnly; SameSite=Lax; Secure",
+            true,
+        )
+        .unwrap();
+        assert_eq!(session.name(), "mymcps_session");
+        assert!(session.check().is_ok());
+        let header = session.to_header();
+        assert!(
+            header.starts_with("mymcps_session=e%3Agcm.v1%3Aabc"),
+            "{header}"
+        );
+        assert!(header.contains("Max-Age=7200"), "{header}");
+
+        let cleared = set_cookie_to_prism(
+            "remember_web=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax",
+            false,
+        )
+        .unwrap();
+        assert!(cleared.check().is_ok());
+        assert!(
+            cleared.to_header().contains("Max-Age=0"),
+            "{}",
+            cleared.to_header()
+        );
+        assert!(!cleared.to_header().contains("Secure"));
+    }
+}

@@ -22,6 +22,7 @@ use mymcps_upstream::Upstream;
 use mymcps_web::AppState;
 use mymcps_web::state::builtins;
 use mymcps_web::testing::factories::{create_admin, create_mcp, create_member, create_team};
+use mymcps_web::testing::screens::{element, is_live, text};
 use mymcps_web::testing::{TestApp, TestResponse};
 use serde_json::json;
 
@@ -90,18 +91,19 @@ async fn invites_to_add_the_first_mcp() {
 
     let page = page(&app, &admin, "/mcps").await.text();
 
+    // A live screen: PrismSDK draws it, and keeps it current.
+    assert!(is_live(&page));
     assert!(page.contains("<title>MCPs · MyMCPs</title>"));
-    assert!(page.contains(
+    let shown = text(&page);
+    assert!(shown.contains(
         "Register upstream MCP servers. Agents reach them through MyMCPs with an access token."
     ));
-    assert!(page.contains("No MCPs yet"));
-    assert!(page.contains("Create an MCP to start routing agent traffic."));
+    assert!(shown.contains("No MCPs yet Create an MCP to start routing agent traffic. Add MCP"));
     // Nothing to search or to filter yet.
-    assert!(!page.contains("role=\"search\""));
+    assert!(!page.contains("data-testid=\"mcp-search\""));
     assert!(!page.contains("<table"));
-    // The gallery is in the page, closed, for the button to open.
-    assert!(page.contains("href=\"/mcps/new\" data-dialog-open=\"#add-mcp\""));
-    assert!(page.contains("<dialog class=\"dialog dialog--xl\" id=\"add-mcp\" aria-labelledby=\"add-mcp-title\" data-dialog-return=\"/mcps\">"));
+    // The gallery is the page of `/mcps/new`: the header and the card open it.
+    assert_eq!(page.matches("href=\"/mcps/new\"").count(), 2);
 }
 
 #[tokio::test]
@@ -114,7 +116,7 @@ async fn lists_the_mcps_by_name_with_what_each_one_is() {
         mcp.http_url = Some("https://mcp.notion.com/mcp".into());
     })
     .await;
-    let shopify = create_mcp(&app, admin.id, |mcp| {
+    create_mcp(&app, admin.id, |mcp| {
         mcp.name = "Shopify Dev".into();
         mcp.slug = "shopify-dev".into();
         mcp.transport = McpTransport::Npm;
@@ -134,82 +136,53 @@ async fn lists_the_mcps_by_name_with_what_each_one_is() {
     .await;
 
     let page = page(&app, &admin, "/mcps").await.text();
-    let rows = table_rows(&page);
+    let rows = registry_rows(&page);
 
-    assert_eq!(rows.len(), 3);
-    assert!(rows[0].contains("<span class=\"cell-title\">Broken</span>"));
-    assert!(rows[1].contains("<span class=\"cell-title\">Notion</span>"));
-    assert!(rows[2].contains("<span class=\"cell-title\">Shopify Dev</span>"));
-    assert!(page.contains("3 MCPs · 2 enabled"));
-    assert!(page.contains("1–3 of 3"));
-    assert!(page.contains("25 per page"));
+    assert_eq!(
+        rows.iter()
+            .map(|(slug, _)| slug.as_str())
+            .collect::<Vec<_>>(),
+        ["broken", "notion", "shopify-dev"]
+    );
+    assert_eq!(
+        text(element(&page, "data-testid", "mcp-count")),
+        "3 MCPs · 2 enabled"
+    );
+    assert_eq!(text(element(&page, "data-testid", "mcp-range")), "1–3 of 3");
+    assert!(text(&page).contains("25 per page"));
 
-    // Status, slug, endpoint, sign-in and the icon of its template.
-    let notion_row = rows[1];
-    assert!(notion_row.contains("<span class=\"badge badge--success\">Ready</span>"));
-    assert!(notion_row.contains("<span class=\"cell-sub cell-sub--code\">notion</span>"));
-    assert!(notion_row.contains("<span class=\"cell-code\">https://mcp.notion.com/mcp</span>"));
-    assert!(notion_row.contains("<span class=\"badge badge--no-dot\">Auto</span>"));
-    assert!(notion_row.contains(&mymcps_web::views::icon("notebook-text").into_string()));
-    // No tool was listed since the server started.
-    assert!(notion_row.contains("<td class=\"cell-tertiary\">—</td>"));
-    assert!(notion_row.contains(&format!("action=\"/mcps/{}/toggle\"", notion.id)));
-    assert!(notion_row.contains("role=\"switch\" name=\"enabled\" value=\"false\" aria-checked=\"true\" aria-label=\"Notion enabled\""));
-    assert!(notion_row.contains(&format!(
-        "id=\"mcp-{id}-edit\" href=\"/mcps/{id}/edit\" data-dialog-open=\"#edit-mcp\" data-dialog-fetch data-dialog-history>Edit</a>",
-        id = notion.id
-    )));
+    // Status, name and slug, endpoint, sign-in, tools (none listed since the
+    // server started), the switch, and what opens the edit dialog.
+    assert_eq!(
+        rows[1].1,
+        "Ready Notion notion https://mcp.notion.com/mcp Auto — Notion enabled Edit ⋯"
+    );
+    let notion_row = page.split("data-mcp=\"notion\"").nth(1).unwrap();
+    let notion_row = &notion_row[..notion_row.find("</tr>").unwrap()];
+    assert!(
+        notion_row.contains("role=\"switch\" aria-label=\"Notion enabled\" aria-checked=\"true\"")
+    );
+    assert!(notion_row.contains(&format!("href=\"/mcps/{}/edit\"", notion.id)));
+    // The other actions are in a menu the client opens (Test connection,
+    // Update MCP, Tool approvals, Connect, Disable, Delete): the handlers
+    // they call are tested with the actions of a row.
+    assert!(notion_row.contains("aria-label=\"More actions for Notion\""));
 
-    // The menu of a row, in the order of the design.
-    let menu = between(notion_row, "role=\"menu\"", "</td>");
-    let position = |text: &str| {
-        menu.find(text)
-            .unwrap_or_else(|| panic!("{text} is not in the menu"))
-    };
-    assert!(position("Test connection") < position("Tool approvals"));
-    assert!(position("Tool approvals") < position("Disable"));
-    assert!(position("Disable") < position("Delete"));
-    assert!(menu.contains(&format!("action=\"/mcps/{}/probe\"", notion.id)));
-    assert!(menu.contains(&format!("href=\"/mcps/{}/tools\"", notion.id)));
-    assert!(menu.contains(&format!(
-        "action=\"/mcps/{}?_method=DELETE\" data-confirm=\"This cannot be undone.\" data-confirm-title=\"Delete Notion?\" data-confirm-label=\"Delete\" data-confirm-tone=\"critical\"",
-        notion.id
-    )));
-    // Neither OAuth nor an npm package: nothing to connect or to update.
-    assert!(!menu.contains("Update MCP"));
-    assert!(!menu.contains("Re-authorize"));
-    assert!(!menu.contains("Connect"));
-
-    // An npm MCP that follows the latest version can be updated.
-    let shopify_row = rows[2];
-    assert!(shopify_row.contains("<span class=\"cell-code\">@shopify/dev-mcp</span>"));
-    assert!(shopify_row.contains(&format!("action=\"/mcps/{}/update\"", shopify.id)));
-    assert!(shopify_row.contains("Update MCP"));
-    assert!(shopify_row.contains(&mymcps_web::views::icon("shopping-bag").into_string()));
+    // An npm MCP names its package.
+    assert_eq!(
+        rows[2].1,
+        "Ready Shopify Dev shopify-dev @shopify/dev-mcp Auto — Shopify Dev enabled Edit ⋯"
+    );
 
     // An MCP in error says why, and a disabled one reads "Disabled" and can be
     // enabled.
-    let broken_row = rows[0];
-    assert!(broken_row.contains("<span class=\"badge\">Disabled</span>"));
-    assert!(broken_row.contains("<span class=\"badge badge--no-dot\">Bearer</span>"));
-    assert!(broken_row.contains("<span class=\"cell-sub\" title=\"connect ECONNREFUSED &lt;b&gt;\">connect ECONNREFUSED &lt;b&gt;</span>"));
-    assert!(
-        broken_row.contains("value=\"true\" aria-checked=\"false\" aria-label=\"Broken enabled\"")
+    assert_eq!(
+        rows[0].1,
+        "Disabled Broken broken https://broken.example/mcp connect ECONNREFUSED <b> Bearer — Broken enabled Edit ⋯"
     );
-    assert!(broken_row.contains("Enable"));
-    assert!(broken_row.contains(&mymcps_web::views::icon("plug").into_string()));
-
-    // Under 768px the same MCPs are a list whose rows open the edit dialog.
-    let list = between(&page, "id=\"registered-mcps-title\"", "</section>");
-    assert!(list.contains("<span class=\"list-row__subtitle\">notion · HTTP</span>"));
-    assert!(list.contains("<span class=\"list-row__subtitle\">shopify-dev · npm</span>"));
-    assert!(list.contains("<span class=\"list-row__subtitle\">broken · HTTP · off</span>"));
-    assert!(list.contains("<span class=\"badge badge--success\">Ready</span>"));
-    assert!(list.contains("<span class=\"badge\">Disabled</span>"));
-    assert!(list.contains(&format!(
-        "<a class=\"list-row\" href=\"/mcps/{}/edit\" data-dialog-open=\"#edit-mcp\"",
-        broken.id
-    )));
+    assert!(page.contains(">connect ECONNREFUSED &lt;b&gt;<"));
+    assert!(page.contains("role=\"switch\" aria-label=\"Broken enabled\" aria-checked=\"false\""));
+    assert!(page.contains(&format!("href=\"/mcps/{}/edit\"", broken.id)));
 }
 
 #[tokio::test]
@@ -221,22 +194,24 @@ async fn a_member_reads_the_registry_and_changes_nothing_of_it() {
 
     // The same registry, without the controls that change it.
     let page = page(&app, &member, "/mcps").await.text();
-    assert!(page.contains("<span class=\"cell-title\">Shared</span>"));
-    assert!(page.contains("<span class=\"badge badge--success\">On</span>"));
+    let rows = registry_rows(&page);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].1.starts_with("Ready Shared"), "{}", rows[0].1);
+    assert!(rows[0].1.ends_with(" On"), "{}", rows[0].1);
     for control in [
         "Add MCP",
         "/mcps/new",
         &format!("/mcps/{}/edit", shared.id),
-        &format!("/mcps/{}/toggle", shared.id),
-        &format!("/mcps/{}/tools", shared.id),
         "role=\"switch\"",
+        "More actions",
     ] {
         assert!(!page.contains(control), "{control}");
     }
     // The page of an administrator has them.
     let managed = self::page(&app, &admin, "/mcps").await.text();
     assert!(managed.contains("Add MCP"));
-    assert!(managed.contains(&format!("/mcps/{}/toggle", shared.id)));
+    assert!(managed.contains("aria-label=\"Shared enabled\""));
+    assert!(managed.contains("More actions for Shared"));
 
     // The address of an MCP opens the registry, and no form.
     let shown = app
@@ -250,9 +225,9 @@ async fn a_member_reads_the_registry_and_changes_nothing_of_it() {
         .session(shown.session())
         .login_as(&member)
         .send()
-        .await
-        .text();
-    assert!(!registry.contains("id=\"edit-mcp\" aria-labelledby=\"edit-mcp-title\" data-dialog-static data-dialog-return=\"/mcps\" data-open"));
+        .await;
+    assert_eq!(registry.status, StatusCode::OK);
+    assert!(is_live(&registry.text()));
 
     // Every route that changes the registry, or shows the form of an MCP,
     // sends a member home.
@@ -319,7 +294,7 @@ async fn shows_how_many_tools_an_mcp_listed() {
     .await;
 
     let before = page(&app, &admin, "/mcps").await.text();
-    assert!(table_rows(&before)[0].contains("<td class=\"cell-tertiary\">—</td>"));
+    assert!(registry_rows(&before)[0].1.contains(" Auto — "));
 
     let probed = app
         .post(&format!("/mcps/{}/probe", mcp.id))
@@ -330,7 +305,7 @@ async fn shows_how_many_tools_an_mcp_listed() {
     assert_eq!(probed.flashed("success"), Some(json!("Connection OK")));
 
     let after = page(&app, &admin, "/mcps").await.text();
-    assert!(table_rows(&after)[0].contains("<td class=\"cell-secondary tabular\">2</td>"));
+    assert!(registry_rows(&after)[0].1.contains(" Auto 2 "));
 }
 
 #[tokio::test]
@@ -376,16 +351,7 @@ async fn searches_and_filters_the_registry() {
     })
     .await;
 
-    let names = |page: &str| -> Vec<String> {
-        table_rows(page)
-            .iter()
-            .map(|row| {
-                between(row, "<span class=\"cell-title\">", "</span>")
-                    ["<span class=\"cell-title\">".len()..]
-                    .to_string()
-            })
-            .collect()
-    };
+    let names = |page: &str| registry_names(page);
     let listed = async |path: &str| page(&app, &admin, path).await.text();
 
     let all = listed("/mcps").await;
@@ -393,15 +359,19 @@ async fn searches_and_filters_the_registry() {
         names(&all),
         ["Context7", "Everything", "Notion", "Strava", "iCloud Mail"]
     );
-    assert!(all.contains("5 MCPs · 4 enabled"));
-    // Every filter is a chip that opens a menu of links.
+    assert_eq!(
+        text(element(&all, "data-testid", "mcp-count")),
+        "5 MCPs · 4 enabled"
+    );
+    // Every filter is a row of choices, the one in effect pressed.
+    assert_eq!(pressed(&all, "data-status"), "all");
+    assert_eq!(pressed(&all, "data-transport"), "all");
+    assert_eq!(pressed(&all, "data-auth"), "all");
     assert!(all.contains(
-        "<button type=\"button\" class=\"chip hide-mobile\" popovertarget=\"filter-status\">Status"
+        "aria-label=\"Error\" aria-pressed=\"false\" tabindex=\"0\" data-status=\"error\""
     ));
-    assert!(all.contains("<a class=\"menu__item\" role=\"menuitemradio\" aria-checked=\"true\" href=\"/mcps\">All statuses</a>"));
-    assert!(all.contains("<a class=\"menu__item\" role=\"menuitemradio\" aria-checked=\"false\" href=\"/mcps?status=error\">Error</a>"));
-    assert!(all.contains("href=\"/mcps?transport=builtin\">Built-in</a>"));
-    assert!(all.contains("href=\"/mcps?auth=password\">Password</a>"));
+    assert!(all.contains("data-transport=\"builtin\""));
+    assert!(all.contains("data-auth=\"password\""));
 
     // The search looks at the name, the slug, the description and the endpoint.
     assert_eq!(names(&listed("/mcps?q=NOTION").await), ["Notion"]);
@@ -415,16 +385,12 @@ async fn searches_and_filters_the_registry() {
 
     let errors = listed("/mcps?status=error").await;
     assert_eq!(names(&errors), ["Everything"]);
-    assert!(errors.contains("1 MCP · 0 enabled"));
-    assert!(errors.contains("<button type=\"button\" class=\"chip__label\" popovertarget=\"filter-status\">Status: Error</button>"));
-    assert!(
-        errors.contains(
-            "<a class=\"chip__clear\" href=\"/mcps\" aria-label=\"Clear status filter\">"
-        )
+    assert_eq!(
+        text(element(&errors, "data-testid", "mcp-count")),
+        "1 MCP · 0 enabled"
     );
-    // The other filters keep this one, and the search form too.
-    assert!(errors.contains("href=\"/mcps?status=error&amp;transport=npm\">npm</a>"));
-    assert!(errors.contains("<input type=\"hidden\" name=\"status\" value=\"error\">"));
+    assert_eq!(pressed(&errors, "data-status"), "error");
+    assert_eq!(pressed(&errors, "data-transport"), "all");
 
     assert_eq!(
         names(&listed("/mcps?transport=builtin").await),
@@ -439,25 +405,26 @@ async fn searches_and_filters_the_registry() {
         names(&listed("/mcps?auth=auto").await),
         ["Everything", "Notion"]
     );
-    assert_eq!(
-        names(&listed("/mcps?q=o&status=ready&transport=http&auth=auto").await),
-        ["Notion"]
-    );
+    let combined = listed("/mcps?q=o&status=ready&transport=http&auth=auto").await;
+    assert_eq!(names(&combined), ["Notion"]);
+    assert_eq!(pressed(&combined, "data-status"), "ready");
+    assert_eq!(pressed(&combined, "data-transport"), "http");
+    assert_eq!(pressed(&combined, "data-auth"), "auto");
+    assert!(combined.contains("data-testid=\"mcp-search\" value=\"o\""));
 
     // Nothing matches: the card says so, and the filters can be cleared.
     let nothing = listed("/mcps?q=zzz&status=draft").await;
-    assert!(nothing.contains("No MCPs match"));
-    assert!(nothing.contains("Try another search or clear the filters."));
     assert!(
-        nothing.contains("<a class=\"button button--secondary\" href=\"/mcps\">Clear filters</a>")
+        text(&nothing)
+            .contains("No MCPs match Try another search or clear the filters. Clear filters")
     );
-    assert!(nothing.contains("name=\"q\" value=\"zzz\""));
+    assert!(nothing.contains("value=\"zzz\""));
     assert!(!nothing.contains("<table"));
 
     // A filter the page does not know is ignored, not refused.
     let unknown = listed("/mcps?status=broken&transport=npm&page=abc").await;
     assert_eq!(names(&unknown), ["Everything"]);
-    assert!(!unknown.contains("Status:"));
+    assert_eq!(pressed(&unknown, "data-status"), "all");
 }
 
 #[tokio::test]
@@ -474,31 +441,37 @@ async fn shows_25_mcps_a_page() {
     }
     let listed = async |path: &str| page(&app, &admin, path).await.text();
 
+    let range = |page: &str| text(element(page, "data-testid", "mcp-range"));
+    let disabled = |page: &str, button: &str| {
+        page.contains(&format!("aria-label=\"{button}\" aria-disabled=\"true\""))
+    };
+
     let first = listed("/mcps").await;
-    assert_eq!(table_rows(&first).len(), 25);
-    assert!(first.contains("27 MCPs · 26 enabled"));
-    assert!(first.contains("<span class=\"pagination__range\">1–25 of 27</span>"));
-    assert!(first.contains("<a class=\"icon-button icon-button--secondary\" aria-disabled=\"true\" aria-label=\"Previous page\">"));
-    assert!(first.contains("<a class=\"icon-button icon-button--secondary\" href=\"/mcps?page=2\" aria-label=\"Next page\">"));
+    assert_eq!(registry_rows(&first).len(), 25);
+    assert_eq!(
+        text(element(&first, "data-testid", "mcp-count")),
+        "27 MCPs · 26 enabled"
+    );
+    assert_eq!(range(&first), "1–25 of 27");
+    assert!(disabled(&first, "Previous") && !disabled(&first, "Next"));
     assert!(first.contains("MCP 25") && !first.contains("MCP 26"));
 
     let second = listed("/mcps?page=2").await;
-    assert_eq!(table_rows(&second).len(), 2);
-    assert!(second.contains("<span class=\"pagination__range\">26–27 of 27</span>"));
-    assert!(second.contains("href=\"/mcps\" aria-label=\"Previous page\">"));
-    assert!(second.contains("aria-disabled=\"true\" aria-label=\"Next page\">"));
+    assert_eq!(registry_rows(&second).len(), 2);
+    assert_eq!(range(&second), "26–27 of 27");
+    assert!(!disabled(&second, "Previous") && disabled(&second, "Next"));
     // What a row opens keeps the page it is on.
-    assert!(second.contains("/edit?page=2\" data-dialog-open=\"#edit-mcp\""));
-    assert!(second.contains("data-dialog-return=\"/mcps?page=2\""));
+    assert!(second.contains("/edit?page=2\""));
 
     // A page past the last one is the last one.
     let beyond = listed("/mcps?page=9").await;
-    assert!(beyond.contains("<span class=\"pagination__range\">26–27 of 27</span>"));
+    assert_eq!(range(&beyond), "26–27 of 27");
 
-    // A filter starts again on its first page, and pages keep the filter.
+    // Pages keep the filter.
     let filtered = listed("/mcps?transport=http&page=2").await;
-    assert!(filtered.contains("href=\"/mcps?transport=http\" aria-label=\"Previous page\">"));
-    assert!(filtered.contains("href=\"/mcps?status=ready&amp;transport=http\">Ready</a>"));
+    assert_eq!(range(&filtered), "26–27 of 27");
+    assert_eq!(pressed(&filtered, "data-transport"), "http");
+    assert!(filtered.contains("/edit?transport=http&amp;page=2\""));
 }
 
 // --- the actions of a row ---
@@ -702,22 +675,20 @@ async fn answers_the_address_of_an_mcp_by_opening_its_dialog() {
     assert_eq!(missing.flashed("editingMcpId"), None);
 
     // The registry then draws the dialog open.
-    let opened = app
-        .get("/mcps")
-        .login_as(&admin)
-        .session(shown.session())
-        .send()
-        .await
-        .text();
-    assert!(opened.contains(&format!(
-        "<dialog class=\"dialog\" id=\"edit-mcp\" aria-labelledby=\"edit-mcp-title\" data-dialog-static data-dialog-return=\"/mcps\" data-open data-dialog-trigger=\"#mcp-{}-edit\">",
-        mcp.id
-    )));
+    let opened = reopened(
+        &app,
+        app.get("/mcps").login_as(&admin).session(shown.session()),
+    )
+    .await
+    .text();
+    assert!(opened.contains("id=\"edit-mcp\""));
+    assert!(opened.contains("data-open"));
     assert!(opened.contains("<h2 class=\"dialog__title\" id=\"edit-mcp-title\">Edit Docs</h2>"));
 
-    // Without it, the dialog is there, closed and empty.
+    // Without it, the registry is the live screen, and no dialog.
     let closed = page(&app, &admin, "/mcps").await.text();
-    assert!(closed.contains("<dialog class=\"dialog\" id=\"edit-mcp\" aria-labelledby=\"edit-mcp-title\" data-dialog-static data-dialog-return=\"/mcps\"><div data-fragment></div></dialog>"));
+    assert!(is_live(&closed));
+    assert!(!closed.contains("edit-mcp"));
 
     // A flashed id that is not one the server wrote opens nothing.
     for forged in [json!("7"), json!(1.5), json!({ "id": mcp.id }), json!(999)] {
@@ -728,12 +699,9 @@ async fn answers_the_address_of_an_mcp_by_opening_its_dialog() {
             .login_as(&admin)
             .session(session)
             .send()
-            .await
-            .text();
-        assert!(
-            page.contains("<div data-fragment></div></dialog>"),
-            "{forged}"
-        );
+            .await;
+        assert_eq!(page.status, StatusCode::OK, "{forged}");
+        assert!(is_live(&page.text()), "{forged}");
     }
 }
 
@@ -828,11 +796,7 @@ async fn opens_on_the_last_error_and_says_it_once() {
         "__flash__".into(),
         json!({ "editingMcpId": mcp.id, "error": "HTTP 503 from upstream" }),
     );
-    let page = app
-        .get("/mcps")
-        .login_as(&admin)
-        .session(session)
-        .send()
+    let page = reopened(&app, app.get("/mcps").login_as(&admin).session(session))
         .await
         .text();
 
@@ -851,11 +815,7 @@ async fn opens_on_the_last_error_and_says_it_once() {
         "__flash__".into(),
         json!({ "editingMcpId": mcp.id, "error": "Update failed" }),
     );
-    let page = app
-        .get("/mcps")
-        .login_as(&admin)
-        .session(session)
-        .send()
+    let page = reopened(&app, app.get("/mcps").login_as(&admin).session(session))
         .await
         .text();
     assert!(page.contains("<p class=\"toast__message\">Update failed</p>"));
@@ -1153,13 +1113,14 @@ async fn reopens_the_dialog_of_an_mcp_that_wants_oauth() {
     // Something is left to do: the dialog opens again.
     assert_eq!(response.flashed("editingMcpId"), Some(json!(mcp.id)));
 
-    let page = app
-        .get("/mcps")
-        .login_as(&admin)
-        .session(response.session())
-        .send()
-        .await
-        .text();
+    let page = reopened(
+        &app,
+        app.get("/mcps")
+            .login_as(&admin)
+            .session(response.session()),
+    )
+    .await
+    .text();
     let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
     assert!(page.contains("<p class=\"toast__message\">MCP created</p>"));
     assert!(dialog.contains("<div class=\"banner banner--warning\" role=\"status\">"));
@@ -2814,12 +2775,18 @@ async fn says_that_the_npm_mcps_of_a_team_do_not_run_while_they_are_turned_off()
         mcp.transport = McpTransport::Npm;
     })
     .await;
-    let banner = "npm MCPs are turned off on this instance</p>";
+    let banner = "npm MCPs are turned off on this instance";
     assert!(!page_of(&app, &admin, "/mcps").await.contains(banner));
 
     turn_npm_mcps_off(&app).await;
     let list = page_of(&app, &admin, "/mcps").await;
-    assert!(list.contains(banner));
+    assert_eq!(
+        text(element(&list, "data-section", "npm-off"))
+            .split_once(" The")
+            .unwrap()
+            .0,
+        banner
+    );
     assert!(list.contains("The npm MCP of this team does not run, and agents do not see it"));
     // The MCP keeps its transport in its form, to be changed or turned into an HTTP one.
     let edit = page_of(&app, &admin, &format!("/mcps/{}/edit", npm.id)).await;

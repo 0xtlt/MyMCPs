@@ -43,7 +43,8 @@ pub fn router(state: AppState) -> axum::routing::RouterIntoService<axum::body::B
     let core = state.core.clone();
     let secure_cookies = core.config.is_production();
     let development = core.config.is_development();
-    let features = routes::all();
+    // The live screens replace the pages of the same paths.
+    let features = routes::all().merge(crate::live::routes(&state));
 
     // App routes require setup to be finished. Unauthenticated visitors
     // never see a public marketing home.

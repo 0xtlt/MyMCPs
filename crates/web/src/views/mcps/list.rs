@@ -11,7 +11,7 @@ use crate::views::mcps::{McpView, McpsPage, ROWS_PER_PAGE, href, transport_label
 use crate::views::shell::PageContext;
 
 /// What a control that starts an OAuth flow says while there is no public address.
-const NO_APP_URL: &str = "Set APP_URL to connect with OAuth";
+pub(crate) const NO_APP_URL: &str = "Set APP_URL to connect with OAuth";
 
 /// One choice of a filter: its value in the address, and how it reads.
 struct Choice {
@@ -126,7 +126,7 @@ fn filters(query: &McpListQuery) -> [Filter<'_>; 3] {
 
 /// How an auth type reads in the table and its filter: an attribute badge,
 /// sentence case like every other label.
-fn auth_display(value: &'static str) -> &'static str {
+pub(crate) fn auth_display(value: &'static str) -> &'static str {
     match value {
         "auto" => "Auto",
         "bearer" => "Bearer",

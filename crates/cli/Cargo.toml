@@ -25,7 +25,7 @@ tokio.workspace = true
 tracing.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
-hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server-graceful"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 tower = { version = "0.5", features = ["util"] }
 clap = { version = "4", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

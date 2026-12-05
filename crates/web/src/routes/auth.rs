@@ -29,13 +29,13 @@ use crate::validators::session::{
     APPROVAL_RETURN_TO_VALIDATOR, INVITE_RETURN_TO_VALIDATOR, OAUTH_RETURN_TO_VALIDATOR,
 };
 use crate::validators::user::{LOGIN_VALIDATOR, ONBOARDING_VALIDATOR, REGISTER_VALIDATOR};
-use crate::views::auth::{login_page, onboarding_page, register_page};
+use crate::views::auth::{onboarding_page, register_page};
 use crate::views::shell::PageContext;
 
 pub fn routes() -> FeatureRoutes {
     FeatureRoutes {
         guest: Router::new()
-            .route("/login", get(show_login).post(login))
+            .route("/login", post(login))
             .route("/signup", get(show_register).post(register)),
         signed_in: Router::new().route("/logout", post(logout)),
         first_run: Router::new().route("/onboarding", get(show_onboarding).post(onboarding)),
@@ -71,18 +71,14 @@ pub async fn consume(limiter: &Limiter, key: &str) -> Result<Result<(), Response
     }
 }
 
-/// `GET /login`
-pub async fn show_login(context: PageContext, session: Session) -> Response {
-    page(login_page(&context, &FormState::from_session(&session)))
-}
-
 #[derive(Deserialize)]
 struct Credentials {
     email: String,
     password: String,
 }
 
-/// `POST /login`
+/// `POST /login`: the form of the sign-in screen (`crate::live::login`)
+/// goes through it too.
 pub async fn login(
     State(state): State<AppState>,
     session: Session,

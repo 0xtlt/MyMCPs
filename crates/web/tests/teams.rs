@@ -18,6 +18,7 @@ use mymcps_web::testing::factories::{
     PASSWORD, create_account, create_admin, create_invite, create_mcp, create_member, create_owner,
     create_super_admin, create_team, create_user, join_team, make_super_admin,
 };
+use mymcps_web::testing::screens::{element, text};
 use mymcps_web::testing::{TestApp, TestRequest, TestResponse};
 use serde_json::json;
 use support::*;
@@ -191,8 +192,9 @@ async fn registration_is_closed_until_someone_who_runs_the_instance_opens_it() {
 
     // The screens before sign-in say so, and lead to the sign-up page.
     let login = app.get("/login").send().await.text();
-    assert!(
-        login.contains("<a class=\"button button--block\" href=\"/signup\">Create an account</a>")
+    assert_eq!(
+        text(element(&login, "href", "/signup")),
+        "Create an account"
     );
     assert!(!login.contains("invite only"));
     assert!(login.contains("registration open"));
@@ -343,10 +345,10 @@ async fn anyone_creates_a_team_and_goes_from_one_of_theirs_to_another() {
     // The switcher of every page: the team they work in, their teams, and
     // the way to a new one.
     let home = app.get("/").login_as(&member).send().await.text();
-    assert!(home.contains("aria-label=\"Team: Root Team. Switch team\""));
-    assert!(home.contains("<form method=\"post\" action=\"/teams/switch\">"));
-    assert!(home.contains("href=\"/teams/new\" data-dialog-open=\"#create-team\""));
-    assert!(home.contains("<dialog class=\"dialog dialog--sm\" id=\"create-team\""));
+    let root_team = element(&home, "data-team", "1");
+    assert_eq!(text(root_team), "Root Team");
+    assert!(root_team.contains("aria-current=\"true\""));
+    assert_eq!(text(element(&home, "href", "/teams/new")), "+ Create team");
     assert!(!home.contains("Foreign"));
 
     let created = app
@@ -722,12 +724,7 @@ async fn someone_in_two_teams_sees_each_in_turn_and_a_slug_is_taken_in_its_team_
     assert!(!root.contains("The notes of research") && !root.contains("notes-2"));
     let other = page(&app, &admin, research.id, "/mcps").await;
     assert!(other.contains("notes-2"));
-    assert_eq!(
-        other
-            .matches("<span class=\"cell-title\">Notes</span>")
-            .count(),
-        2
-    );
+    assert_eq!(mcps_support::registry_names(&other), ["Notes", "Notes"]);
 }
 
 // ------------------------------------------------------------------- roles

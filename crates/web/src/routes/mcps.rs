@@ -47,7 +47,6 @@ use crate::validators::mcp::{
     McpPayload, UPDATE_MCP_VALIDATOR,
 };
 use crate::validators::route_params::record_id;
-use crate::validators::session::FLASHED_RECORD_ID_VALIDATOR;
 use crate::views::mcps::{
     CreateDialog, CredentialChoice, Dialog, EDIT_DIALOG_ID, EditDialog, FormValues, McpForm,
     McpView, McpsPage, PublicApp, ROWS_PER_PAGE, TailnetChoice, create_fragment, edit_fragment,
@@ -60,7 +59,7 @@ const MAX_NPM_ENV_TOTAL_BYTES: usize = 64 * 1024;
 const MAX_BUILTIN_ALIASES: usize = 20;
 
 /// Flashed for the page that follows: the MCP whose edit dialog reopens.
-const EDITING_KEY: &str = "editingMcpId";
+pub(crate) const EDITING_KEY: &str = "editingMcpId";
 
 const NOT_FOUND: &str = "MCP not found";
 
@@ -72,9 +71,7 @@ pub fn routes() -> FeatureRoutes {
     FeatureRoutes {
         // Everyone in a team reads its registry. What changes it, or shows
         // the form of an MCP, is for its owners and administrators.
-        signed_in: Router::new()
-            .route("/mcps", get(index))
-            .route("/mcps/{id}", get(show)),
+        signed_in: Router::new().route("/mcps/{id}", get(show)),
         admin: Router::new()
             .route("/mcps", post(store))
             .route("/mcps/new", get(new))
@@ -1043,7 +1040,7 @@ pub(crate) async fn discard_uploads(upstream: &Upstream, mcp_id: i64) {
 
 /// The MCP a route names, or `None` when its `{id}` is not an id, matches
 /// none, or names the MCP of another team: all three get the same answer.
-async fn find_mcp(
+pub(crate) async fn find_mcp(
     state: &AppState,
     team: &CurrentTeam,
     id: &str,
@@ -1126,7 +1123,6 @@ fn list_environment_rows(input: &mut Map<String, Value>) {
 
 /// What the page behind a dialog opens on.
 enum Open {
-    Nothing,
     Gallery,
     Create(Option<&'static McpTemplate>),
     Edit(i64),
@@ -1142,6 +1138,50 @@ fn keeps(query: &McpListQuery, mcp: &McpView) -> bool {
             .auth
             .as_deref()
             .is_none_or(|auth| mcp.auth_label() == auth)
+}
+
+/// Every MCP of a team as the pages show it, by name, and whether npm MCPs
+/// run on this instance.
+#[derive(Debug, Clone)]
+pub struct Registry {
+    pub mcps: Vec<McpView>,
+    pub npm_enabled: bool,
+}
+
+impl Registry {
+    pub async fn read(state: &AppState, team_id: i64) -> Result<Self, AppError> {
+        let mcps: Vec<Mcp> = sqlx::query_as(
+            "select * from `mcps` where `team_id` = ? order by `name` asc, `id` asc",
+        )
+        .bind(team_id)
+        .fetch_all(&*state.core.db)
+        .await?;
+        let tool_counts = state.known_tool_counts();
+        let tailnets = tailnet_choices(&state.core.db, team_id).await?;
+        Ok(Self {
+            mcps: mcps
+                .iter()
+                .map(|mcp| {
+                    McpView::of(&state.upstream, mcp, tool_counts.get(&mcp.id).copied())
+                        .through(&tailnets)
+                })
+                .collect(),
+            npm_enabled: InstanceSetting::npm_enabled(&*state.core.db).await?,
+        })
+    }
+
+    /// The MCPs the search and the filters keep.
+    pub fn matching(&self, query: &McpListQuery) -> Vec<&McpView> {
+        self.mcps.iter().filter(|mcp| keeps(query, mcp)).collect()
+    }
+
+    /// How many of the team's MCPs run an npm package.
+    pub fn npm_registered(&self) -> usize {
+        self.mcps
+            .iter()
+            .filter(|mcp| mcp.transport == McpTransport::Npm)
+            .count()
+    }
 }
 
 /// The page of the registry, with one of its dialogs open or none.
@@ -1202,7 +1242,6 @@ async fn registry_page(
         ))
     };
     Ok(match open {
-        Open::Nothing => render(Dialog::None),
         Open::Gallery => render(Dialog::Gallery),
         Open::Create(template) => {
             let form = McpForm::new(template.map(FormValues::from_template).unwrap_or_default())
@@ -1231,23 +1270,6 @@ async fn registry_page(
             None => render(Dialog::None),
         },
     })
-}
-
-/// `GET /mcps`
-pub async fn index(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    Input(input): Input,
-) -> Result<Response, AppError> {
-    // The form of an MCP is for those who may change it.
-    let editing = session
-        .flashed(EDITING_KEY)
-        .and_then(|id| FLASHED_RECORD_ID_VALIDATOR.validate(&id).ok())
-        .and_then(|id| id.as_i64())
-        .filter(|_| context.is_team_admin());
-    let open = editing.map_or(Open::Nothing, Open::Edit);
-    registry_page(&state, &context, McpListQuery::read(&input), open).await
 }
 
 /// `GET /mcps/new`: the registry with the gallery open, or with the create

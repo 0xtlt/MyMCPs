@@ -855,9 +855,10 @@ async fn a_passkey_signs_in_alone_or_as_the_second_step() {
     add_passkey(&app, &other, &theirs, "Phone").await;
     let db = &*app.core.db;
 
-    // The sign-in page offers it, hidden until the script finds passkeys.
+    // The sign-in page offers it: its button asks the browser over the
+    // socket, through the handlers of the two requests below.
     let login = app.get("/login").send().await.text();
-    assert!(login.contains("<form class=\"form\" method=\"post\" action=\"/login/passkey\" data-passkey=\"get\" data-passkey-options=\"/login/passkey/options\" hidden>"));
+    assert!(login.contains("aria-label=\"Sign in with a passkey\""));
 
     // Alone: any passkey the browser has for this instance, which says
     // whose it is.

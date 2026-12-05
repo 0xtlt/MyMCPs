@@ -277,13 +277,14 @@ async fn answers_the_row_and_the_dialog_that_asked_for_the_update() {
     assert_eq!(*reloaded.lock().unwrap(), [mcp.id, mcp.id]);
 
     // The registry then shows the message over the dialog, open again.
-    let page = app
-        .get("/mcps")
-        .login_as(&admin)
-        .session(scripted.session())
-        .send()
-        .await
-        .text();
+    let page = reopened(
+        &app,
+        app.get("/mcps")
+            .login_as(&admin)
+            .session(scripted.session()),
+    )
+    .await
+    .text();
     assert!(page.contains("<p class=\"toast__message\">MCP updated to latest</p>"));
     assert!(page.contains("data-open data-dialog-trigger="));
     assert!(page.contains("Edit Shopify Dev"));

@@ -1,6 +1,7 @@
 //! The home page. The Node app's was three links; this one is the "01 Home"
 //! screen of the redesign, so these tests are new: what each kind of person
-//! is shown, and where each figure comes from.
+//! is shown, and where each figure comes from. The page is a live screen:
+//! these read its first paint, which PrismSDK draws on the server.
 
 mod support;
 
@@ -17,8 +18,7 @@ use mymcps_web::routes::analytics::Zone;
 use mymcps_web::routes::home::{HomeQuery, load};
 use mymcps_web::testing::TestApp;
 use mymcps_web::testing::factories::{create_admin, create_invite, create_mcp, create_member};
-use mymcps_web::views::home::home_page;
-use mymcps_web::views::shell::PageContext;
+use mymcps_web::testing::screens::{all, attribute, element, find, is_live, text};
 use serde_json::{Map, json};
 use support::*;
 
@@ -121,75 +121,83 @@ async fn populate(app: &TestApp, admin: &User) {
     .await;
 }
 
-/// The value and the footer of the KPI card with this label, as text. A
-/// value that is not known ("—") is marked empty, and only that one.
+/// The texts of some markup, one per text element, in order.
+fn texts(markup: &str) -> Vec<String> {
+    all(markup, "data-kind")
+        .into_iter()
+        .filter(|(kind, _)| kind == "text")
+        .map(|(_, element)| text(element))
+        .collect()
+}
+
+/// The value and the footer of the KPI card with this label. A value that
+/// is not known ("—") is marked empty, and only that one.
 fn kpi(page: &str, label: &str) -> (String, String) {
-    let card = between(
-        page,
-        &format!("<p class=\"kpi__label\">{label}</p>"),
-        "</div>",
-    );
-    let (class, value) = between(card, "<p class=\"kpi__value", "</p>")
-        .split_once('>')
-        .unwrap();
-    let value = text_of(value);
-    assert_eq!(
-        class.contains("kpi__value--empty"),
-        value == "—",
-        "{label}: {class}"
-    );
-    (
-        value,
-        text_of(between(card, "<p class=\"kpi__footer\">", "</p>")),
-    )
+    let card = element(page, "data-kpi", label);
+    let (kind, value) = &all(card, "data-kpi-value")[0];
+    let value = text(value);
+    assert_eq!(kind == "empty", value == "—", "{label}: {kind}");
+    (value, texts(card)[2].clone())
 }
 
-/// The figure of the context bar under this label. A figure that is not
-/// known ("—") is marked empty, and only that one.
-fn stat<'a>(page: &'a str, label: &str) -> &'a str {
-    let (class, value) = between(
-        page,
-        &format!("<dt class=\"stat__label\">{label}</dt><dd class=\"stat__value"),
-        "</dd>",
-    )
-    .split_once('>')
-    .unwrap();
-    assert_eq!(
-        class.contains("stat__value--empty"),
-        value == "—",
-        "{label}: {class}"
-    );
-    value
+/// The figure of the context bar under this label.
+fn stat(page: &str, label: &str) -> String {
+    texts(element(page, "data-stat", label))[1].clone()
 }
 
-/// The rows of the card whose title has this id: title, subtitle and badge.
-fn rows_of(page: &str, title_id: &str) -> Vec<(String, String, String)> {
-    let card = between(page, &format!("id=\"{title_id}\""), "</section>");
-    card.split("<a class=\"list-row")
-        .skip(1)
-        .map(|row| {
-            let badge = match row.find("<span class=\"badge") {
-                Some(start) => text_of(between(&row[start..], ">", "</span>")),
-                None => String::new(),
-            };
+/// The value of the attribute `name` of the choice pressed among those that
+/// carry it: the period, the client.
+fn chosen(page: &str, name: &str) -> String {
+    let pressed: Vec<String> = all(page, name)
+        .into_iter()
+        .filter(|(_, element)| {
+            let tag = &element[..element.find('>').unwrap()];
+            tag.contains("aria-pressed=\"true\"")
+        })
+        .map(|(value, _)| value)
+        .collect();
+    assert_eq!(pressed.len(), 1, "{name}: {pressed:?}");
+    pressed[0].clone()
+}
+
+/// The links of a section: where each goes, and its text.
+fn links(markup: &str) -> Vec<(String, String)> {
+    all(markup, "href")
+        .into_iter()
+        .filter(|(_, element)| element.starts_with("<a"))
+        .map(|(href, element)| (href.replace("&amp;", "&"), text(element)))
+        .collect()
+}
+
+/// The rows of the card of this section: title, subtitle and badge.
+fn rows_of(page: &str, section: &str) -> Vec<(String, String, String)> {
+    let Some(card) = find(page, "data-section", section) else {
+        return Vec::new();
+    };
+    all(card, "href")
+        .into_iter()
+        .filter(|(_, element)| element.starts_with("<a"))
+        .map(|(_, row)| texts(row))
+        .filter(|texts| texts.len() >= 2)
+        .map(|texts| {
             (
-                text_of(
-                    between(row, "<span class=\"list-row__title", "</span>")
-                        .split_once('>')
-                        .unwrap()
-                        .1,
-                ),
-                // The subtitle of an MCP in error also has `list-row__subtitle--clamp`.
-                text_of(
-                    between(row, "<span class=\"list-row__subtitle", "</span></span>")
-                        .split_once('>')
-                        .unwrap()
-                        .1,
-                ),
-                badge,
+                texts[0].clone(),
+                texts[1].clone(),
+                texts.get(2).cloned().unwrap_or_default(),
             )
         })
         .collect()
+}
+
+/// The title of the page and the sentence under it.
+fn header(page: &str) -> (String, String) {
+    let heading = page
+        .split("aria-level=\"1\">")
+        .nth(1)
+        .and_then(|rest| rest.split('<').next())
+        .expect("a heading");
+    let after = &page[page.find(&format!("aria-level=\"1\">{heading}<")).unwrap()..];
+    (text(heading), texts(after)[0].clone())
 }
 
 #[tokio::test]
@@ -201,59 +209,63 @@ async fn shows_an_administrator_the_whole_dashboard() {
     let response = app.get("/").login_as(&admin).send().await;
     assert_eq!(response.status, StatusCode::OK);
     let page = response.text();
+    assert!(is_live(&page));
     assert!(page.contains("<title>Home · MyMCPs</title>"));
 
     // The context bar: the period and its figures.
-    let bar = between(&page, "<div class=\"context-bar hide-mobile\">", "</dl>");
-    assert!(bar.contains("popovertarget=\"home-range\">Last 7 days"));
-    assert!(
-        bar.contains("role=\"menuitemradio\" aria-checked=\"true\" href=\"/\">Last 7 days</a>")
+    assert_eq!(chosen(&page, "data-range"), "7d");
+    let bar = element(&page, "data-section", "context");
+    assert_eq!(
+        texts(bar)[..3],
+        ["Last 24 hours", "Last 7 days", "Last 30 days"]
     );
-    assert!(bar.contains("aria-checked=\"false\" href=\"/?range=24h\">Last 24 hours</a>"));
-    assert!(bar.contains("aria-checked=\"false\" href=\"/?range=30d\">Last 30 days</a>"));
     assert_eq!(stat(&page, "Tool calls"), "5");
     assert_eq!(stat(&page, "Success rate"), "60.0%");
     assert_eq!(stat(&page, "Avg. duration"), "300 ms");
     assert_eq!(stat(&page, "Tools exposed"), "—");
 
-    // The greeting, which the page script turns into the one of the hour.
-    assert!(page.contains(
-        "<h1 class=\"hero__greeting\" data-greeting=\"Welcome back\">Welcome back, Test.<span>3 MCPs behind one endpoint.</span></h1>"
-    ));
-
-    // The gateway endpoint.
-    let card = between(
-        &page,
-        "<div class=\"hero-card\">",
-        "<div class=\"attention\">",
+    // The greeting.
+    assert_eq!(
+        header(&page),
+        (
+            "Welcome back, Test.".into(),
+            "3 MCPs behind one endpoint.".into()
+        )
     );
-    assert!(card.contains("<span class=\"badge badge--success\">Online</span>"));
-    assert!(card.contains(
-        "<span class=\"copy-field__value\" id=\"gateway-url\">http://localhost:3333/mcp</span>"
-    ));
-    assert!(card.contains("data-copy-target=\"#gateway-url\" aria-label=\"Copy gateway URL\""));
-    assert!(card.contains("<a class=\"hero-card__note\" href=\"/settings\">Tool mode: Eager</a>"));
-    assert!(card.contains("popovertarget=\"home-client\">Client: Claude Code"));
-    assert!(card.contains("aria-checked=\"false\" href=\"/?client=codex\">Codex</a>"));
-    assert!(card.contains("aria-checked=\"true\" href=\"/\">Claude Code</a>"));
-    assert!(card.contains("aria-checked=\"false\" href=\"/?client=cursor\">Cursor</a>"));
-    assert!(card.contains(
-        "<a class=\"button button--primary\" href=\"/tokens?install=1&amp;client=claude\">"
-    ));
-    assert!(card.contains("Install in a client</a>"));
+
+    // The gateway endpoint, which a click copies.
+    let card = element(&page, "data-section", "endpoint");
+    assert_eq!(text(element(card, "data-badge", "success")), "Online");
+    let url = element(card, "data-gateway-url", "http://localhost:3333/mcp");
+    assert_eq!(text(url), "http://localhost:3333/mcp");
+    assert_eq!(attribute(url, "role"), Some("button"));
+    assert!(text(card).contains("Tool mode: Eager"));
+    assert_eq!(chosen(card, "data-client"), "claude");
+    assert_eq!(
+        all(card, "data-client")
+            .iter()
+            .map(|(client, _)| client.as_str())
+            .collect::<Vec<_>>(),
+        ["codex", "claude", "cursor"]
+    );
+    assert_eq!(
+        links(card),
+        [(
+            "/tokens?install=1&client=claude".into(),
+            "Install in a client".into()
+        )]
+    );
 
     // What needs someone, each with where it is dealt with.
-    let attention = between(&page, "<div class=\"attention\">", "</section>");
-    let items: Vec<(&str, &str, String)> = attention
-        .split("<a class=\"attention__item attention__item--")
-        .skip(1)
-        .map(|item| {
-            let (tone, rest) = item.split_once("\" href=\"").unwrap();
-            (
-                tone,
-                rest.split('"').next().unwrap(),
-                text_of(&rest[rest.find('>').unwrap() + 1..]),
-            )
+    let attention = element(&page, "data-section", "attention");
+    let tones: Vec<&str> = all(attention, "data-badge")
+        .into_iter()
+        .map(|(tone, _)| {
+            if tone == "warning" {
+                "warning"
+            } else {
+                "critical"
+            }
         })
         .collect();
     let strava: i64 = sqlx::query_scalar("select `id` from `mcps` where `slug` = 'strava'")
@@ -265,36 +277,29 @@ async fn shows_an_administrator_the_whole_dashboard() {
         .await
         .unwrap();
     assert_eq!(
-        items,
+        links(attention),
         [
             (
-                "warning",
-                format!("/mcps/{strava}/edit").as_str(),
-                "Strava needs authorization".to_string()
+                format!("/mcps/{strava}/edit"),
+                "Strava needs authorization ›".to_string()
             ),
             (
-                "critical",
-                format!("/mcps/{sentry}/edit").as_str(),
-                "Sentry is in error".to_string()
+                format!("/mcps/{sentry}/edit"),
+                "Sentry is in error ›".to_string()
             ),
+            ("/tokens".into(), "1 token expires this week ›".into()),
             (
-                "warning",
-                "/tokens",
-                "1 token expires this week".to_string()
-            ),
-            (
-                "critical",
-                "/logs?range=7d&amp;outcome=error",
-                "2 errors in the last 7 days".to_string()
+                "/logs?range=7d&outcome=error".into(),
+                "2 errors in the last 7 days ›".into()
             ),
         ]
     );
+    assert_eq!(tones, ["warning", "critical", "warning", "critical"]);
 
     // The four figures.
-    assert!(page.contains("<div class=\"grid grid--4 grid--keep-2\">"));
     assert_eq!(
         kpi(&page, "MCPs"),
-        ("4".into(), "+4in the last 30 daysin 30 days".into())
+        ("4".into(), "+4 in the last 30 days".into())
     );
     assert_eq!(
         kpi(&page, "Tools exposed"),
@@ -302,59 +307,46 @@ async fn shows_an_administrator_the_whole_dashboard() {
     );
     assert_eq!(
         kpi(&page, "Active tokens"),
-        ("2".into(), "2used this week".into())
+        ("2".into(), "2 used this week".into())
     );
     assert_eq!(
         kpi(&page, "Teammates"),
-        ("2".into(), "1pending invite".into())
+        ("2".into(), "1 pending invite".into())
     );
-    // Only a growth is a badge, and green: a plain count is a figure.
-    assert!(page.contains("<span class=\"badge badge--success badge--no-dot\">+4</span>"));
-    assert!(page.contains("<span class=\"kpi__count\">2</span><span>used this week</span>"));
-    assert!(page.contains("<span class=\"kpi__count\">1</span><span>pending invite</span>"));
 
     // The activity of the last 14 days, against the 14 days before.
-    let activity = between(
-        &page,
-        "<section class=\"card\" id=\"home-activity\"",
-        "</section>",
+    let activity = element(&page, "data-section", "activity");
+    assert!(
+        text(activity).starts_with("Gateway activity Open logs Tool calls · last 14 days · UTC")
     );
-    assert!(activity.contains("<p class=\"card__subtitle\">Tool calls · last 14 days</p>"));
-    assert!(activity.contains("<a class=\"button hide-mobile\" href=\"/logs\">Open logs</a>"));
-    assert_eq!(
-        text_of(between(activity, "<p class=\"chart-total\">", "</p>")),
-        "5+25%including 2 errors"
-    );
-    let bars: Vec<&str> = activity
-        .split("class=\"bar-chart__bar\" data-pct=\"")
-        .skip(1)
-        .map(|bar| bar.split('"').next().unwrap())
-        .collect();
-    assert_eq!(bars.len(), 14);
-    assert!(bars[..13].iter().all(|share| *share == "0") && bars[13] == "100");
+    assert!(links(activity).contains(&("/logs".into(), "Open logs".into())));
+    assert_eq!(attribute(activity, "data-activity-total"), Some("5"));
+    assert!(text(activity).contains("5 calls · 2 errors · +25% vs previous 14 days"));
+    // A bar a day, each read out with its day and its count.
     let today = Utc::now();
-    assert!(activity.contains(&format!("title=\"{}: 5 calls\"", today.format("%-d %b"))));
-    assert_eq!(
-        text_of(between(
-            activity,
-            "<div class=\"chart-axis hide-mobile\" aria-hidden=\"true\">",
-            "</div>"
-        )),
-        format!(
-            "{}{}{}",
-            (today - Duration::days(13)).format("%-d %b"),
-            (today - Duration::days(7)).format("%-d %b"),
-            today.format("%-d %b")
-        )
-    );
+    let bars: Vec<String> = (0..14)
+        .rev()
+        .map(|days_ago| {
+            (today - Duration::days(days_ago))
+                .format("%-d %b")
+                .to_string()
+        })
+        .collect();
+    for (index, day) in bars.iter().enumerate() {
+        let count = if index == 13 { 5 } else { 0 };
+        assert!(
+            activity.contains(&format!("aria-label=\"{day}: {count}\"")),
+            "{day}: {count}"
+        );
+    }
     // The five latest calls, each opening its details in the Logs page.
-    let recent = rows_of(&page, "home-activity");
+    let recent = rows_of(&page, "activity");
     assert_eq!(recent.len(), 5);
     assert_eq!(
         recent[0],
         (
             "notion__search".into(),
-            "Notion · Claude Code".into(),
+            "Notion · Claude Code · just now".into(),
             "Success".into()
         )
     );
@@ -365,11 +357,10 @@ async fn shows_an_administrator_the_whole_dashboard() {
             .count(),
         5
     );
-    assert_eq!(activity.matches("data-format=\"relative\"").count(), 5);
 
     // The MCPs that need someone first, then the others.
     assert_eq!(
-        rows_of(&page, "home-mcps-title"),
+        rows_of(&page, "mcps"),
         [
             (
                 "Strava".to_string(),
@@ -389,12 +380,8 @@ async fn shows_an_administrator_the_whole_dashboard() {
             ),
         ]
     );
-    // The reason of a failure keeps two lines, and is whole in its title.
-    assert!(page.contains(
-        "<span class=\"list-row__subtitle list-row__subtitle--clamp\" title=\"OAuth token rejected (HTTP 401)\">OAuth token rejected (HTTP 401)</span>"
-    ));
     // The tokens, the most recently used first.
-    let tokens = rows_of(&page, "home-tokens-title");
+    let tokens = rows_of(&page, "tokens");
     assert_eq!(
         tokens
             .iter()
@@ -407,8 +394,8 @@ async fn shows_an_administrator_the_whole_dashboard() {
             ("CI runner", "Expired"),
         ]
     );
-    assert!(tokens[0].1.starts_with("OAuth · used "));
-    assert!(tokens[1].1.starts_with("Manual · expires "));
+    assert_eq!(tokens[0].1, "OAuth · used 6 min ago");
+    assert_eq!(tokens[1].1, "Manual · expires in 3 days");
     assert!(tokens[2].1.starts_with("Manual · revoked "));
     assert!(tokens[3].1.starts_with("Manual · expired "));
     // Nothing says when an MCP was last tested.
@@ -427,44 +414,46 @@ async fn shows_a_member_nothing_of_the_call_log() {
     let page = response.text();
 
     // The home of a member: its header, not the greeting over the figures.
-    assert!(page.contains("<h1 class=\"page-header__title\">Home</h1>"));
-    assert!(page.contains(
-        "Signed in as Test User. Use the MCPs of this team with access tokens of your own."
-    ));
+    assert_eq!(
+        header(&page),
+        (
+            "Home".into(),
+            "Signed in as Test User. Use the MCPs of this team with access tokens of your own."
+                .into()
+        )
+    );
     for hidden in [
-        "context-bar",
-        "hero__greeting",
+        "data-section=\"context\"",
+        "Welcome back",
         "Gateway activity",
-        "home-activity",
-        "bar-chart",
-        "Teammates",
+        "data-section=\"activity\"",
+        "aria-label=\"Teammates\"",
+        "data-kpi=\"Teammates\"",
         "errors in the last",
         "notion__search",
-        "data-timezone",
         "href=\"/logs",
         "href=\"/analytics",
-        "href=\"/settings\">Tool mode",
     ] {
         assert!(!page.contains(hidden), "{hidden}");
     }
 
     // What a member also sees on the MCPs and Access tokens pages.
-    assert!(page.contains(
-        "<span class=\"copy-field__value\" id=\"gateway-url\">http://localhost:3333/mcp</span>"
-    ));
-    assert!(page.contains("<span class=\"hero-card__note\">Tool mode: Eager</span>"));
-    assert!(page.contains("href=\"/tokens?install=1&amp;client=claude\""));
-    let attention = text_of(between(&page, "<div class=\"attention\">", "</section>"));
+    let card = element(&page, "data-section", "endpoint");
+    assert!(card.contains("data-gateway-url=\"http://localhost:3333/mcp\""));
+    assert!(text(card).contains("Tool mode: Eager"));
+    assert!(card.contains("href=\"/tokens?install=1&amp;client=claude\""));
     // The MCPs of the team, and nothing of the access tokens of the others:
     // a member is only told of the tokens they made.
-    assert_eq!(attention, "Strava needs authorization Sentry is in error");
-    assert!(page.contains("<div class=\"grid grid--3\">"));
+    assert_eq!(
+        text(element(&page, "data-section", "attention")),
+        "Strava needs authorization › Sentry is in error ›"
+    );
     assert_eq!(kpi(&page, "MCPs").0, "4");
-    assert_eq!(rows_of(&page, "home-mcps-title").len(), 4);
+    assert_eq!(rows_of(&page, "mcps").len(), 4);
     // The access tokens of the administrator are not a member's to see:
     // theirs are the ones they made, and they made none.
     assert_eq!(kpi(&page, "Active tokens").0, "0");
-    assert!(rows_of(&page, "home-tokens-title").is_empty());
+    assert!(rows_of(&page, "tokens").is_empty());
     // An MCP opens the registry for them, not the form that changes it.
     assert!(!page.contains("/edit\""));
 }
@@ -476,30 +465,33 @@ async fn invites_to_add_the_first_mcp() {
     let member = create_member(&app).await;
 
     let page = app.get("/").login_as(&admin).send().await.text();
-    assert!(page.contains("Welcome back, Test.<span>Add your first MCP to get started.</span>"));
-    assert!(page.contains("<p class=\"empty-state__title\">No MCPs yet</p>"));
-    assert!(page.contains(
-        "<p class=\"empty-state__description\">Create an MCP to start routing agent traffic.</p>"
-    ));
-    assert!(page.contains("<a class=\"button button--primary\" href=\"/mcps/new\">"));
-    for absent in [
-        "hero-card",
-        "kpi__label",
-        "home-activity",
-        "home-mcps-title",
-    ] {
-        assert!(!page.contains(absent), "{absent}");
+    assert_eq!(
+        header(&page),
+        (
+            "Welcome back, Test.".into(),
+            "Add your first MCP to get started.".into()
+        )
+    );
+    let empty = element(&page, "data-section", "empty");
+    assert_eq!(
+        text(empty),
+        "No MCPs yet Create an MCP to start routing agent traffic. Add MCP"
+    );
+    assert!(empty.contains("href=\"/mcps/new\""));
+    for absent in ["endpoint", "kpis", "activity", "mcps"] {
+        assert!(find(&page, "data-section", absent).is_none(), "{absent}");
     }
 
     // Adding one is for an administrator of the team: a member is told so.
     let page = app.get("/").login_as(&member).send().await.text();
-    assert!(page.contains("<h1 class=\"page-header__title\">Home</h1>"));
-    assert!(page.contains("<p class=\"empty-state__title\">No MCPs yet</p>"));
-    assert!(page.contains(
-        "<p class=\"empty-state__description\">An admin of this team adds the MCPs its agents can reach.</p>"
-    ));
+    assert_eq!(header(&page).0, "Home");
+    assert_eq!(
+        text(element(&page, "data-section", "empty")),
+        "No MCPs yet An admin of this team adds the MCPs its agents can reach."
+    );
     assert!(!page.contains("href=\"/mcps/new\""));
-    assert!(!page.contains("hero-card") && !page.contains("kpi__label"));
+    assert!(find(&page, "data-section", "endpoint").is_none());
+    assert!(find(&page, "data-section", "kpis").is_none());
 }
 
 #[tokio::test]
@@ -535,18 +527,12 @@ async fn reads_the_period_and_the_client_from_the_address() {
     };
 
     let day = home("?range=24h&client=cursor").await;
-    assert!(day.contains("popovertarget=\"home-range\">Last 24 hours"));
+    assert_eq!(chosen(&day, "data-range"), "24h");
     assert_eq!(stat(&day, "Tool calls"), "1");
     assert_eq!(stat(&day, "Success rate"), "0.0%");
     assert!(day.contains("href=\"/logs?range=24h&amp;outcome=error\""));
     assert!(day.contains("1 error in the last 24 hours"));
-    // Each menu keeps the choice of the other.
-    assert!(day.contains("aria-checked=\"false\" href=\"/?client=cursor\">Last 7 days</a>"));
-    assert!(day.contains(
-        "aria-checked=\"true\" href=\"/?range=24h&amp;client=cursor\">Last 24 hours</a>"
-    ));
-    assert!(day.contains("popovertarget=\"home-client\">Client: Cursor"));
-    assert!(day.contains("aria-checked=\"false\" href=\"/?range=24h\">Claude Code</a>"));
+    assert_eq!(chosen(&day, "data-client"), "cursor");
     assert!(day.contains("href=\"/tokens?install=1&amp;client=cursor\""));
 
     let week = home("").await;
@@ -558,12 +544,12 @@ async fn reads_the_period_and_the_client_from_the_address() {
     assert_eq!(stat(&month, "Success rate"), "33.3%");
     assert_eq!(stat(&month, "Avg. duration"), "40 ms");
     assert!(month.contains("2 errors in the last 30 days"));
-    assert!(month.contains("popovertarget=\"home-client\">Client: Codex"));
+    assert_eq!(chosen(&month, "data-client"), "codex");
 
     // The query string of a page that sent the person here is not this page's.
     let elsewhere = home("?range=all&outcome=error&client=vim&page=3").await;
-    assert!(elsewhere.contains("popovertarget=\"home-range\">Last 7 days"));
-    assert!(elsewhere.contains("popovertarget=\"home-client\">Client: Claude Code"));
+    assert_eq!(chosen(&elsewhere, "data-range"), "7d");
+    assert_eq!(chosen(&elsewhere, "data-client"), "claude");
     assert_eq!(stat(&elsewhere, "Tool calls"), "2");
 }
 
@@ -579,16 +565,11 @@ async fn shows_no_rate_without_calls_to_compute_it_from() {
     assert_eq!(stat(&page, "Success rate"), "—");
     assert_eq!(stat(&page, "Avg. duration"), "—");
     assert!(!page.contains("errors in the last"));
-    let activity = between(
-        &page,
-        "<section class=\"card\" id=\"home-activity\"",
-        "</section>",
-    );
-    assert!(
-        activity.contains("<p class=\"empty-state__title\">No tool calls in the last 14 days</p>")
-    );
-    assert!(activity.contains("Make a tool call through the MCP gateway to see it here."));
-    assert!(!activity.contains("bar-chart") && !activity.contains("list-row"));
+    let activity = element(&page, "data-section", "activity");
+    assert!(text(activity).contains(
+        "No tool calls in the last 14 days Make a tool call through the MCP gateway to see it here."
+    ));
+    assert!(!activity.contains("data-activity-total") && !activity.contains("data-call"));
 
     // Logging off: what was recorded before is counted, and says nothing of now.
     let token = create_stored_access_token(&app, admin.id, |_| {}).await;
@@ -596,22 +577,13 @@ async fn shows_no_rate_without_calls_to_compute_it_from() {
     change_settings(&app, |settings| settings.mcp_log_level = McpLogLevel::Off).await;
     let page = app.get("/").login_as(&admin).send().await.text();
     assert_eq!(stat(&page, "Tool calls"), "1");
-    assert!(page.contains(
-        "<dt class=\"stat__label\">Success rate</dt><dd class=\"stat__value stat__value--empty\" title=\"Call logging is off\">—</dd>"
-    ));
-    assert!(page.contains(
-        "<dt class=\"stat__label\">Avg. duration</dt><dd class=\"stat__value stat__value--empty\" title=\"Call logging is off\">—</dd>"
-    ));
-    // One call, and nothing before it to compare with: no change badge.
-    let activity = between(
-        &page,
-        "<section class=\"card\" id=\"home-activity\"",
-        "</section>",
-    );
-    assert_eq!(
-        text_of(between(activity, "<p class=\"chart-total\">", "</p>")),
-        "1including 0 errors"
-    );
+    assert_eq!(stat(&page, "Success rate"), "—");
+    assert_eq!(stat(&page, "Avg. duration"), "—");
+    // One call, and nothing before it to compare with: no change.
+    let activity = element(&page, "data-section", "activity");
+    assert_eq!(attribute(activity, "data-activity-total"), Some("1"));
+    assert!(text(activity).contains("1 call · 0 errors"));
+    assert!(!text(activity).contains("vs previous"));
 
     // Logging off and nothing recorded: the card says why it is empty.
     sqlx::query("delete from `mcp_call_logs`")
@@ -619,10 +591,12 @@ async fn shows_no_rate_without_calls_to_compute_it_from() {
         .await
         .unwrap();
     let page = app.get("/").login_as(&admin).send().await.text();
-    assert!(page.contains("Call logging is off. Enable logging in Settings to capture new calls."));
+    let activity = element(&page, "data-section", "activity");
     assert!(
-        page.contains("<a class=\"button button--secondary\" href=\"/settings\">Open settings</a>")
+        text(activity)
+            .contains("Call logging is off. Enable logging in Settings to capture new calls.")
     );
+    assert!(links(activity).contains(&("/settings".into(), "Open settings".into())));
 }
 
 /// What this person is in the Root Team, which the tests here work in.
@@ -633,28 +607,6 @@ async fn root_membership(app: &TestApp, user: &User) -> Membership {
         .expect("a member of the Root Team")
 }
 
-/// A page context as the request of this person would build it.
-async fn context_of(app: &TestApp, user: &User, pending_approvals: i64) -> PageContext {
-    let team = root_membership(app, user).await;
-    PageContext {
-        user: Some(user.clone()),
-        super_admin: user.is_super_admin,
-        teams: vec![team.clone()],
-        team: Some(team),
-        registration_open: false,
-        path: "/".into(),
-        csrf: "token".into(),
-        nonce: "nonce".into(),
-        flash_success: None,
-        flash_error: None,
-        pending_approvals,
-        app_url: app.core.config.public_app_url(),
-        app_url_configured: app.core.config.public_oauth_app_url().is_some(),
-        sidebar_collapsed: false,
-        is_fetch: false,
-    }
-}
-
 #[tokio::test]
 async fn counts_the_tools_of_the_mcps_that_listed_them() {
     let app = TestApp::new().await;
@@ -663,10 +615,10 @@ async fn counts_the_tools_of_the_mcps_that_listed_them() {
     let second = create_mcp(&app, admin.id, |_| {}).await;
     let never_listed = create_mcp(&app, admin.id, |_| {}).await;
     let disabled = create_mcp(&app, admin.id, |mcp| mcp.enabled = false).await;
-    let render = |counts: HashMap<i64, usize>, pending_approvals: i64| {
+    let read = |counts: HashMap<i64, usize>, pending_approvals: i64| {
         let (app, admin) = (&app, &admin);
         async move {
-            let home = load(
+            load(
                 &app.state,
                 admin,
                 &root_membership(app, admin).await,
@@ -676,14 +628,15 @@ async fn counts_the_tools_of_the_mcps_that_listed_them() {
                 &counts,
             )
             .await
-            .unwrap();
-            home_page(&context_of(app, admin, pending_approvals).await, &home).into_string()
+            .unwrap()
         }
     };
 
-    // What the server answers until an MCP is asked for its tools.
+    // What the server answers until an MCP is asked for its tools, and the
+    // page shows.
     assert!(app.state.known_tool_counts().is_empty());
-    let page = render(HashMap::new(), 0).await;
+    assert!(read(HashMap::new(), 0).await.tools.is_none());
+    let page = app.get("/").login_as(&admin).send().await.text();
     assert_eq!(
         kpi(&page, "Tools exposed"),
         ("—".into(), "listed on first use".into())
@@ -691,25 +644,18 @@ async fn counts_the_tools_of_the_mcps_that_listed_them() {
     assert_eq!(stat(&page, "Tools exposed"), "—");
     assert!(!page.contains("wait for approval"));
 
+    // The enabled MCPs that listed theirs, and nothing of the disabled one.
     let counts = HashMap::from([(first.id, 1_200), (second.id, 34), (disabled.id, 500)]);
-    let page = render(counts, 2).await;
-    assert_eq!(
-        kpi(&page, "Tools exposed"),
-        ("1,234".into(), "across 2 enabled MCPs2 enabled MCPs".into())
-    );
-    assert_eq!(stat(&page, "Tools exposed"), "1,234");
-    // Tool calls that wait for this person, as the navigation counts them.
-    assert!(
-        page.contains("<a class=\"attention__item attention__item--warning\" href=\"/approvals\">")
-    );
-    assert!(page.contains("2 tool calls wait for approval"));
+    let home = read(counts, 2).await;
+    let tools = home.tools.unwrap();
+    assert_eq!((tools.tools, tools.mcps), (1_234, 2));
+    assert_eq!(home.pending_approvals, 2);
 
-    let page = render(HashMap::from([(never_listed.id, 7)]), 1).await;
-    assert_eq!(
-        kpi(&page, "Tools exposed"),
-        ("7".into(), "across 1 enabled MCP1 enabled MCP".into())
-    );
-    assert!(page.contains("1 tool call waits for approval"));
+    let tools = read(HashMap::from([(never_listed.id, 7)]), 1)
+        .await
+        .tools
+        .unwrap();
+    assert_eq!((tools.tools, tools.mcps), (7, 1));
 }
 
 #[tokio::test]
@@ -725,9 +671,9 @@ async fn sums_up_the_ready_mcps_when_there_are_many() {
     }
 
     let page = app.get("/").login_as(&admin).send().await.text();
-    assert!(page.contains("<span>4 MCPs behind one endpoint.</span>"));
+    assert_eq!(header(&page).1, "4 MCPs behind one endpoint.");
     assert_eq!(
-        rows_of(&page, "home-mcps-title"),
+        rows_of(&page, "mcps"),
         // Not all of them are enabled: the summary is not green, and has no badge.
         [(
             "5 MCPs".to_string(),
@@ -735,10 +681,11 @@ async fn sums_up_the_ready_mcps_when_there_are_many() {
             String::new()
         )]
     );
-    assert!(!page.contains("<div class=\"attention\">"));
+    assert!(find(&page, "data-section", "attention").is_none());
     // No token yet: the card says how to get one.
-    assert!(page.contains("<p class=\"empty-state__title\">No access tokens yet</p>"));
-    assert!(page.contains("href=\"/tokens/new\""));
+    let tokens = element(&page, "data-section", "tokens");
+    assert!(text(tokens).contains("No access tokens yet"));
+    assert!(tokens.contains("href=\"/tokens/new\""));
 
     let draft = create_mcp(&app, admin.id, |mcp| {
         mcp.name = "Draft".into();
@@ -753,7 +700,7 @@ async fn sums_up_the_ready_mcps_when_there_are_many() {
     .await;
     let page = app.get("/").login_as(&admin).send().await.text();
     assert_eq!(
-        rows_of(&page, "home-mcps-title"),
+        rows_of(&page, "mcps"),
         [
             (
                 "Broken".to_string(),
@@ -772,14 +719,14 @@ async fn sums_up_the_ready_mcps_when_there_are_many() {
             ),
         ]
     );
-    assert!(page.contains(&format!(
-        "<a class=\"list-row\" href=\"/mcps/{}/edit\">",
-        draft.id
-    )));
+    assert!(
+        element(&page, "data-section", "mcps")
+            .contains(&format!("href=\"/mcps/{}/edit\"", draft.id))
+    );
     // A draft is not an error: only the broken one asks for attention.
     assert_eq!(
-        text_of(between(&page, "<div class=\"attention\">", "</section>")),
-        "Broken is in error"
+        text(element(&page, "data-section", "attention")),
+        "Broken is in error ›"
     );
 
     // One enabled MCP, and none.
@@ -788,13 +735,13 @@ async fn sums_up_the_ready_mcps_when_there_are_many() {
         .await
         .unwrap();
     let page = app.get("/").login_as(&admin).send().await.text();
-    assert!(page.contains("<span>1 MCP behind one endpoint.</span>"));
+    assert_eq!(header(&page).1, "1 MCP behind one endpoint.");
     sqlx::query("update `mcps` set `enabled` = 0")
         .execute(&*app.core.db)
         .await
         .unwrap();
     let page = app.get("/").login_as(&admin).send().await.text();
-    assert!(page.contains("<span>No MCP is enabled right now.</span>"));
+    assert_eq!(header(&page).1, "No MCP is enabled right now.");
 }
 
 #[tokio::test]
@@ -804,61 +751,59 @@ async fn cuts_the_activity_in_the_days_of_the_viewer() {
     let mcp = create_mcp(&app, admin.id, |_| {}).await;
     let token = create_stored_access_token(&app, admin.id, |_| {}).await;
     create_mcp_call_log(&app, &token, Some(&mcp), |_| {}).await;
-    let last_day = |markup: &str| {
-        text_of(between(
-            markup,
-            "<div class=\"chart-axis hide-mobile\" aria-hidden=\"true\">",
-            "</div>",
-        ))
-    };
     // Fourteen hours ahead of UTC: another day for most of the day.
     let kiritimati = Utc::now().with_timezone(&chrono_tz::Pacific::Kiritimati);
+    let today_in = |page: &str, day: String| {
+        let activity = element(page, "data-section", "activity").to_string();
+        activity.contains(&format!("aria-label=\"{day}: 1\""))
+    };
 
-    // Drawn in UTC first, with the form the page script names the viewer's zone through.
+    // Drawn in UTC, without anything that names another zone.
     let page = app.get("/").login_as(&admin).send().await.text();
-    assert!(page.contains(
-        "<form method=\"get\" action=\"/\" data-async data-async-target=\"#home-activity\" data-timezone-sync hidden><input type=\"hidden\" name=\"timeZone\" value=\"UTC\" data-timezone></form>"
-    ));
-    assert!(last_day(&page).ends_with(&Utc::now().format("%-d %b").to_string()));
+    assert!(text(&page).contains("Tool calls · last 14 days · UTC"));
+    assert!(today_in(&page, Utc::now().format("%-d %b").to_string()));
 
-    // The script's answer: the inside of the card, in the days of that zone.
-    let answer = app
+    // The zone the address names.
+    let page = app
         .get("/?timeZone=Pacific%2FKiritimati")
         .login_as(&admin)
-        .header("x-requested-with", "fetch")
-        .header("x-fragment", "home-activity")
         .send()
-        .await;
-    assert_eq!(answer.status, StatusCode::OK);
-    assert_eq!(answer.header("cache-control"), Some("no-store"));
-    let card = answer.text();
-    assert!(card.starts_with("<header class=\"card__header\">"));
-    assert!(!card.contains("<html") && !card.contains("kpi__label"));
-    assert!(last_day(&card).ends_with(&kiritimati.format("%-d %b").to_string()));
-    assert!(card.contains(&format!(
-        "title=\"{}: 1 call\"",
-        kiritimati.format("%-d %b")
-    )));
+        .await
+        .text();
+    assert!(text(&page).contains("Tool calls · last 14 days · Pacific/Kiritimati"));
+    assert!(today_in(&page, kiritimati.format("%-d %b").to_string()));
 
-    // The session remembers the zone: the next visit is drawn in it at once.
-    let session = answer.session();
-    assert_eq!(session.get("timeZone"), Some(&json!("Pacific/Kiritimati")));
-    let page = app.get("/").session(session).send().await.text();
-    assert!(page.contains("name=\"timeZone\" value=\"Pacific/Kiritimati\" data-timezone"));
-    assert!(last_day(&page).ends_with(&kiritimati.format("%-d %b").to_string()));
+    // The zone the session remembers, from the pages of the server.
+    let mut remembered = Map::new();
+    remembered.insert("timeZone".into(), json!("Pacific/Kiritimati"));
+    let page = app
+        .get("/")
+        .login_as(&admin)
+        .session(remembered)
+        .send()
+        .await
+        .text();
+    assert!(text(&page).contains("· Pacific/Kiritimati"));
 
-    // A zone nobody knows is not kept.
-    let unknown = app
+    // The offset Prism's client keeps of the browser, without a name.
+    let page = app
+        .get("/")
+        .login_as(&admin)
+        .cookie("prism_tz", "50400")
+        .send()
+        .await
+        .text();
+    assert!(text(&page).contains("Tool calls · last 14 days · +14:00"));
+    assert!(today_in(&page, kiritimati.format("%-d %b").to_string()));
+
+    // A zone nobody knows is UTC.
+    let page = app
         .get("/?timeZone=Mars%2FOlympus")
         .login_as(&admin)
         .send()
-        .await;
-    assert!(unknown.session().get("timeZone").is_none());
-    assert!(
-        unknown
-            .text()
-            .contains("name=\"timeZone\" value=\"UTC\" data-timezone")
-    );
+        .await
+        .text();
+    assert!(text(&page).contains("Tool calls · last 14 days · UTC"));
 }
 
 #[tokio::test]
@@ -868,18 +813,19 @@ async fn says_when_the_gateway_has_no_public_address() {
     create_mcp(&app, admin.id, |_| {}).await;
 
     let page = app.get("/").login_as(&admin).send().await.text();
-    let card = between(&page, "<div class=\"hero-card\">", "</section>");
-    assert!(card.contains("<span class=\"badge badge--warning\">APP_URL not set</span>"));
-    assert!(card.contains(
-        "<span class=\"copy-field__value\">Configure APP_URL to reveal the gateway URL.</span>"
-    ));
-    assert!(card.contains("disabled title=\"Set APP_URL to enable public links\""));
-    assert!(!card.contains("gateway-url") && !card.contains("Online"));
+    let card = element(&page, "data-section", "endpoint");
+    assert_eq!(
+        text(element(card, "data-badge", "warning")),
+        "APP_URL not set"
+    );
+    assert!(text(card).contains("Configure APP_URL to reveal the gateway URL."));
+    assert!(!card.contains("data-gateway-url") && !text(card).contains("Online"));
     // The install dialog still explains how to connect with a token.
     assert!(card.contains("href=\"/tokens?install=1&amp;client=claude\""));
     // The shell says it too, once.
     assert_eq!(
-        page.matches("Set APP_URL to enable public links</p>")
+        text(&page)
+            .matches("Set APP_URL to enable public links")
             .count(),
         1
     );
@@ -894,16 +840,16 @@ async fn greets_by_the_first_name_when_there_is_one() {
     admin.full_name = Some("  Ada   Lovelace ".into());
     admin.save(&*app.core.db).await.unwrap();
     let page = app.get("/").login_as(&admin).send().await.text();
-    assert!(page.contains("data-greeting=\"Welcome back\">Welcome back, Ada.<span>"));
+    assert_eq!(header(&page).0, "Welcome back, Ada.");
 
     admin.full_name = None;
     admin.save(&*app.core.db).await.unwrap();
     let page = app.get("/").login_as(&admin).send().await.text();
-    assert!(page.contains("data-greeting=\"Welcome back\">Welcome back.<span>"));
+    assert_eq!(header(&page).0, "Welcome back.");
 
     // A name is text, whatever it holds.
     admin.full_name = Some("<b>Bobby</b> Tables".into());
     admin.save(&*app.core.db).await.unwrap();
     let page = app.get("/").login_as(&admin).send().await.text();
-    assert!(page.contains("Welcome back, &lt;b&gt;Bobby&lt;/b&gt;.<span>"));
+    assert!(page.contains("aria-level=\"1\">Welcome back, &lt;b&gt;Bobby&lt;/b&gt;.</div>"));
 }

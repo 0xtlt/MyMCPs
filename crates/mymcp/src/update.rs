@@ -142,10 +142,7 @@ pub fn should_check_for_updates(json_mode: bool, is_upgrade_cmd: bool) -> bool {
         return false;
     }
     let env_lookup = |key: &str| std::env::var(key).ok();
-    if is_ci_env(env_lookup) || is_update_check_disabled(env_lookup) {
-        return false;
-    }
-    true
+    !(is_ci_env(env_lookup) || is_update_check_disabled(env_lookup))
 }
 
 /// Parse a `vX.Y.Z` or `X.Y.Z` version (ignoring any `-prerelease` suffix for

@@ -96,6 +96,8 @@ pub struct AppState {
     pub file_traffic: FileTraffic,
     /// The import of a backup that is under way, and the limits of one.
     pub backups: BackupWork,
+    /// The live screens (`crate::live`), made with the first router.
+    pub prism: Arc<std::sync::OnceLock<prism::web::WebApp>>,
 }
 
 impl AppState {
@@ -124,6 +126,7 @@ impl AppState {
             mcp_gateway,
             file_traffic: FileTraffic::new(),
             backups: BackupWork::new(),
+            prism: Arc::default(),
         }
     }
 }
