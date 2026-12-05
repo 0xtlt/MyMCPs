@@ -414,9 +414,9 @@ impl TeamScreen {
         else {
             return;
         };
-        let Some(user) = viewer.user().cloned() else {
+        if viewer.user().is_none() {
             return;
-        };
+        }
         if self.busy {
             return;
         }
@@ -432,6 +432,9 @@ impl TeamScreen {
                     cx,
                     viewer,
                     move |viewer, browser| async move {
+                        let Some(user) = viewer.user().cloned() else {
+                            return kit::signed_out();
+                        };
                         crate::routes::teams::store(
                             State(viewer.state.clone()),
                             browser.session,
@@ -457,6 +460,9 @@ impl TeamScreen {
                     cx,
                     viewer,
                     move |viewer, browser| async move {
+                        let Some(user) = viewer.user().cloned() else {
+                            return kit::signed_out();
+                        };
                         let membership =
                             match kit::team_right(&viewer, &browser, Right::TeamAdmin).await {
                                 Ok(membership) => membership,
@@ -1277,9 +1283,9 @@ impl UsersScreen {
         else {
             return;
         };
-        let Some(user) = viewer.user().cloned() else {
+        if viewer.user().is_none() {
             return;
-        };
+        }
         if self.busy || !viewer.page.super_admin {
             return;
         }
@@ -1291,6 +1297,9 @@ impl UsersScreen {
             cx,
             viewer,
             move |viewer, browser| async move {
+                let Some(user) = viewer.user().cloned() else {
+                    return kit::signed_out();
+                };
                 if let Err(refused) = kit::super_admin_right(&viewer, &browser).await {
                     return *refused;
                 }

@@ -162,9 +162,13 @@ impl ConsentScreen {
         if self.manage_mcps && consent.can_manage_mcps {
             body.insert("manage_mcps".into(), json!("on"));
         }
+        let here = kit::here(cx).unwrap_or_else(|| "/authorize".into());
         cx.spawn(async move |this, cx| {
             let answer = cx
                 .background(move || {
+                    // The consent is given by the account of now, in the
+                    // teams it is in now, never by the handshake's.
+                    let viewer = viewer.current()?;
                     let browser = viewer.browser();
                     let auth = Auth {
                         user: viewer.user().cloned(),
@@ -188,9 +192,13 @@ impl ConsentScreen {
                         Ok(None) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                         Err(error) => error.into_response(),
                     };
-                    viewer.block_on(Answer::read(response))
+                    Some(viewer.block_on(Answer::read(response)))
                 })
                 .await;
+            let Some(answer) = answer else {
+                kit::reload(&cx, here);
+                return;
+            };
             match answer.location.clone() {
                 Some(location) if answer.status == StatusCode::NO_CONTENT => {
                     // The client's redirect URI, on another origin: this

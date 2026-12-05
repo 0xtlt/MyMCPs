@@ -270,9 +270,9 @@ impl SetupScreen {
         let Some(viewer) = self.viewer.clone() else {
             return;
         };
-        let Some(user) = viewer.user().cloned() else {
+        if viewer.user().is_none() {
             return;
-        };
+        }
         if self.busy {
             return;
         }
@@ -286,6 +286,9 @@ impl SetupScreen {
             cx,
             viewer,
             move |viewer, browser| async move {
+                let Some(user) = viewer.user().cloned() else {
+                    return kit::signed_out();
+                };
                 crate::routes::two_factor::enable(
                     State(viewer.state.clone()),
                     browser.session,
@@ -478,9 +481,9 @@ impl RecoveryCodesScreen {
         let Some(viewer) = self.viewer.clone() else {
             return;
         };
-        let Some(user) = viewer.user().cloned() else {
+        if viewer.user().is_none() {
             return;
-        };
+        }
         if self.busy {
             return;
         }
@@ -491,6 +494,9 @@ impl RecoveryCodesScreen {
             cx,
             viewer,
             move |viewer, browser| async move {
+                let Some(user) = viewer.user().cloned() else {
+                    return kit::signed_out();
+                };
                 crate::routes::two_factor::renew_recovery_codes(
                     State(viewer.state.clone()),
                     browser.session,

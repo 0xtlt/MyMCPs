@@ -87,6 +87,9 @@ pub struct McpsScreen {
 }
 
 fn read(viewer: &Viewer) -> Result<Registry, String> {
+    // The account of now, never the handshake's: a socket may outlive a
+    // sign-out, a new password or a removal from the team.
+    let viewer = &viewer.current().ok_or("Sign in to see this page")?;
     let team = viewer.team().ok_or("Sign in to see this page")?;
     viewer
         .block_on(Registry::read(&viewer.state, team.team.id))

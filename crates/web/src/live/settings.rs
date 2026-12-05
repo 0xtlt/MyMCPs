@@ -329,9 +329,9 @@ impl SettingsScreen {
         let (Some(viewer), Some(dialog)) = (self.viewer.clone(), self.open) else {
             return;
         };
-        let Some(user) = viewer.user().cloned() else {
+        if viewer.user().is_none() {
             return;
-        };
+        }
         if self.busy {
             return;
         }
@@ -346,6 +346,9 @@ impl SettingsScreen {
                     cx,
                     viewer,
                     move |viewer, browser| async move {
+                        let Some(user) = viewer.user().cloned() else {
+                            return kit::signed_out();
+                        };
                         crate::routes::settings::update_email(
                             State(viewer.state.clone()),
                             browser.session,
@@ -370,6 +373,9 @@ impl SettingsScreen {
                     cx,
                     viewer,
                     move |viewer, browser| async move {
+                        let Some(user) = viewer.user().cloned() else {
+                            return kit::signed_out();
+                        };
                         crate::routes::settings::update_password(
                             State(viewer.state.clone()),
                             browser.session,
@@ -390,6 +396,9 @@ impl SettingsScreen {
                     cx,
                     viewer,
                     move |viewer, browser| async move {
+                        let Some(user) = viewer.user().cloned() else {
+                            return kit::signed_out();
+                        };
                         crate::routes::two_factor::disable(
                             State(viewer.state.clone()),
                             browser.session,
@@ -409,6 +418,9 @@ impl SettingsScreen {
                     cx,
                     viewer,
                     move |viewer, browser| async move {
+                        let Some(user) = viewer.user().cloned() else {
+                            return kit::signed_out();
+                        };
                         crate::routes::passkeys::destroy(
                             State(viewer.state.clone()),
                             browser.session,
@@ -433,29 +445,36 @@ impl SettingsScreen {
     /// checks what it made. The challenge stays in this session between
     /// the two requests.
     fn add_passkey(&mut self, viewer: Viewer, cx: &mut Context<Self>) {
-        let Some(user) = viewer.user().cloned() else {
+        if viewer.user().is_none() {
             return;
-        };
+        }
         let mut input = kit::input([("currentPassword", json!(self.password))]);
         if !self.value.trim().is_empty() {
             input.insert("name".into(), json!(self.value.trim()));
         }
+        let here = kit::here(cx).unwrap_or_else(|| "/settings".into());
         cx.spawn(async move |this, cx| {
-            let asking = viewer.clone();
-            let asking_user = user.clone();
-            let (browser, answer) = cx
+            // Each step reads the account again: the socket may be older
+            // than a sign-out or a new password.
+            let asked = cx
                 .background(move || {
-                    let browser = asking.browser();
-                    let response = asking.block_on(crate::routes::passkeys::options(
-                        State(asking.state.clone()),
+                    let viewer = viewer.current()?;
+                    let user = viewer.user()?.clone();
+                    let browser = viewer.browser();
+                    let response = viewer.block_on(crate::routes::passkeys::options(
+                        State(viewer.state.clone()),
                         browser.session.clone(),
-                        CurrentUser(asking_user),
+                        CurrentUser(user),
                         Input(input),
                     ));
-                    let answer = asking.block_on(Answer::read(response.into_response()));
-                    (browser, answer)
+                    let answer = viewer.block_on(Answer::read(response.into_response()));
+                    Some((viewer, browser, answer))
                 })
                 .await;
+            let Some((viewer, browser, answer)) = asked else {
+                kit::reload(&cx, here);
+                return;
+            };
             if answer.status != StatusCode::OK {
                 let refusal = match kit::outcome(&viewer, &browser, &answer) {
                     kit::Outcome::Refused(form) => Refusal {
@@ -490,6 +509,12 @@ impl SettingsScreen {
             };
             let done = cx
                 .background(move || {
+                    let Some((viewer, user)) = viewer
+                        .current()
+                        .and_then(|viewer| Some((viewer.clone(), viewer.user()?.clone())))
+                    else {
+                        return kit::Outcome::Go(Vec::new(), here);
+                    };
                     let response = viewer.block_on(crate::routes::passkeys::store(
                         State(viewer.state.clone()),
                         browser.session.clone(),
@@ -529,13 +554,11 @@ impl SettingsScreen {
     /// The backup comes back as a file, which the browser saves while the
     /// screen stays where it is.
     fn export_backup(&mut self, viewer: Viewer, cx: &mut Context<Self>) {
-        let Some(user) = viewer.user().cloned() else {
-            return;
-        };
-        if !viewer.page.super_admin {
+        if viewer.user().is_none() || !viewer.page.super_admin {
             self.busy = false;
             return;
         }
+        let here = kit::here(cx).unwrap_or_else(|| "/settings".into());
         let input = kit::input([
             ("password", json!(self.secret)),
             ("passwordConfirmation", json!(self.confirmation)),
@@ -544,6 +567,14 @@ impl SettingsScreen {
         cx.spawn(async move |this, cx| {
             let done = cx
                 .background(move || {
+                    // The password checked and the right checked are the
+                    // account's of now, never the handshake's.
+                    let Some((viewer, user)) = viewer
+                        .current()
+                        .and_then(|viewer| Some((viewer.clone(), viewer.user()?.clone())))
+                    else {
+                        return Err(None);
+                    };
                     let browser = viewer.browser();
                     let response = viewer.block_on(async {
                         if let Err(refused) = kit::super_admin_right(&viewer, &browser).await {
@@ -571,15 +602,15 @@ impl SettingsScreen {
                             let bytes = viewer.block_on(to_bytes(response.into_body(), usize::MAX));
                             match bytes {
                                 Ok(bytes) => Ok((name, bytes.to_vec())),
-                                Err(_) => Err(Refusal {
+                                Err(_) => Err(Some(Refusal {
                                     message: Some("The backup could not be written".into()),
                                     ..Refusal::default()
-                                }),
+                                })),
                             }
                         }
                         _ => {
                             let answer = viewer.block_on(Answer::read(response));
-                            Err(match kit::outcome(&viewer, &browser, &answer) {
+                            Err(Some(match kit::outcome(&viewer, &browser, &answer) {
                                 kit::Outcome::Refused(form) => Refusal {
                                     form,
                                     message: None,
@@ -592,7 +623,7 @@ impl SettingsScreen {
                                     message: Some("The backup could not be exported".into()),
                                     ..Refusal::default()
                                 },
-                            })
+                            }))
                         }
                     }
                 })
@@ -614,11 +645,12 @@ impl SettingsScreen {
                         }
                     });
                 }
-                Err(refusal) => {
+                Err(Some(refusal)) => {
                     cx.update_entity(&this, |screen: &mut SettingsScreen, _| {
                         screen.refused(refusal)
                     });
                 }
+                Err(None) => kit::reload(&cx, here),
             }
         });
     }
@@ -627,9 +659,9 @@ impl SettingsScreen {
         let Some(viewer) = self.viewer.clone() else {
             return;
         };
-        let Some(user) = viewer.user().cloned() else {
+        if viewer.user().is_none() {
             return;
-        };
+        }
         if self.instance_busy || !viewer.page.super_admin {
             return;
         }
@@ -639,6 +671,9 @@ impl SettingsScreen {
             cx,
             viewer,
             move |viewer, browser| async move {
+                let Some(user) = viewer.user().cloned() else {
+                    return kit::signed_out();
+                };
                 if let Err(refused) = kit::super_admin_right(&viewer, &browser).await {
                     return *refused;
                 }

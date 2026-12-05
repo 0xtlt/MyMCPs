@@ -739,17 +739,23 @@ where
     Rc::new(move |_: &ClickEvent, cx: &mut App| {
         let viewer = viewer.clone();
         let call = call.clone();
+        let here = crate::live::kit::here(cx).unwrap_or_else(|| "/".into());
         cx.spawn(async move |cx| {
             let state = viewer.state.clone();
             let done = cx
                 .background(move || {
+                    // The handler gets the viewer of now, never the
+                    // handshake's: gone, the page of the path answers.
+                    let Some(viewer) = viewer.current() else {
+                        return Some((Vec::new(), Some(here)));
+                    };
                     let browser = viewer.browser();
                     let answer = viewer.block_on(call(viewer.clone(), browser.clone()))?;
-                    Some((browser.outgoing(&state), answer))
+                    Some((browser.outgoing(&state), answer.location))
                 })
                 .await;
-            if let Some((cookies, answer)) = done {
-                let path = answer.location.unwrap_or_else(|| "/".into());
+            if let Some((cookies, location)) = done {
+                let path = location.unwrap_or_else(|| "/".into());
                 if let Err(error) = set_cookies_and_open(&cx, cookies, path).await {
                     cx.update(|cx| ui::show_toast(cx, ui::toast(error).tone(ui::Variant::Danger)));
                 }

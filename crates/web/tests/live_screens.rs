@@ -14,8 +14,7 @@ use mymcps_web::auth::CurrentUser;
 use mymcps_web::input::Input;
 use mymcps_web::session::{SESSION_COOKIE, Session};
 use mymcps_web::testing::factories::{
-    create_admin, create_invite, create_mcp, create_member, create_member_with,
-    create_super_admin,
+    create_admin, create_invite, create_mcp, create_member, create_member_with, create_super_admin,
 };
 use mymcps_web::testing::screens::{attribute, element, is_live, text};
 use mymcps_web::testing::{TestApp, session_for};
@@ -892,4 +891,229 @@ async fn refuses_a_member_the_handlers_the_credentials_screen_calls() {
     assert_eq!(after[0].id, credential.id);
     assert_eq!(after[0].name, LEAKY_CLIENT);
     assert_eq!(after[0].client_id, credential.client_id);
+}
+
+/// Changes what the database says of an account, as another request would.
+async fn run_sql(app: &TestApp, sql: &'static str, user_id: i64) {
+    sqlx::query(sql)
+        .bind(user_id)
+        .execute(&*app.core.db)
+        .await
+        .unwrap();
+}
+
+/// Ends every session of an account, as a sign-out elsewhere or a new
+/// password does.
+const END_SESSIONS: &str =
+    "update `users` set `session_version` = `session_version` + 1 where `id` = ?";
+
+/// Whether the session sends the browser to the page of `path`.
+fn opens(said: &str, path: &str) -> bool {
+    said.contains(&format!("\"call\":\"open_url\",\"url\":\"{path}\""))
+}
+
+/// Whether the session sends the browser to a page, whose guards answer.
+/// A screen refused while the socket moves to it names the page it leaves:
+/// the router has not moved yet.
+fn reloads(said: &str) -> bool {
+    said.contains("\"call\":\"open_url\"")
+}
+
+/// The socket reads the account at its handshake only once: an action, or
+/// a screen opened later, reads it again. A socket older than a sign-out
+/// elsewhere or a new password neither acts nor shows anything of the
+/// account; the page of the path answers.
+#[tokio::test]
+async fn a_socket_older_than_a_sign_out_or_a_new_password_acts_and_shows_no_more() {
+    let app = TestApp::new().await;
+    let admin = create_admin(&app).await;
+    let address = app.listen().await;
+    let team_name = async || -> String {
+        sqlx::query_scalar("select `name` from `teams` where `id` = 1")
+            .fetch_one(&*app.core.db)
+            .await
+            .unwrap()
+    };
+
+    let mut socket = open_socket(&app, address, &admin, "/team").await;
+    let said = read_until_quiet(&mut socket).await;
+    let field = node_labelled(&said, "text_input", "Name");
+    let save = node_with_attribute(&said, "data-action", "save-team");
+
+    run_sql(&app, END_SESSIONS, admin.id).await;
+    send_event(
+        &mut socket,
+        serde_json::json!({"t": "input", "id": field, "v": "Taken over"}),
+    )
+    .await;
+    send_event(&mut socket, serde_json::json!({"t": "click", "id": save})).await;
+    let said = read_until_quiet(&mut socket).await;
+    assert_eq!(team_name().await, "Root Team");
+    assert!(opens(&said, "/team"), "{said}");
+
+    // A screen the same socket opens since then shows nothing of it.
+    send_event(
+        &mut socket,
+        serde_json::json!({"t": "link", "path": "/settings"}),
+    )
+    .await;
+    let said = read_until_quiet(&mut socket).await;
+    assert!(!said.contains(&admin.email), "{said}");
+    assert!(reloads(&said), "{said}");
+}
+
+/// A super administrator demoted, or a member removed from their team,
+/// after the socket opened: the screens it opens since then show nothing
+/// they no longer may see, and what only those who run the instance may do
+/// does not run.
+#[tokio::test]
+async fn a_demoted_super_admin_or_a_removed_member_sees_and_does_nothing_over_an_open_socket() {
+    let app = TestApp::new().await;
+    let admin = create_super_admin(&app).await;
+    let member = create_member_with(&app, "member@example.com").await;
+    let address = app.listen().await;
+
+    let registration = async || {
+        mymcps_core::models::InstanceSetting::registration_enabled(&*app.core.db)
+            .await
+            .unwrap()
+    };
+    let before = registration().await;
+
+    // The settings of the instance, drawn while the role held.
+    let mut socket = open_socket(&app, address, &admin, "/settings").await;
+    let said = read_until_quiet(&mut socket).await;
+    assert!(said.contains("export-backup"), "{said}");
+    let switch = node_with_attribute(&said, "data-setting", "registrationEnabled");
+    let save = node_with_attribute(&said, "data-action", "save-instance");
+
+    run_sql(
+        &app,
+        "update `users` set `is_super_admin` = 0 where `id` = ?",
+        admin.id,
+    )
+    .await;
+    send_event(&mut socket, serde_json::json!({"t": "click", "id": switch})).await;
+    send_event(&mut socket, serde_json::json!({"t": "click", "id": save})).await;
+    read_until_quiet(&mut socket).await;
+    assert_eq!(registration().await, before, "the instance is unchanged");
+
+    // The accounts of the instance are no longer shown to them...
+    send_event(
+        &mut socket,
+        serde_json::json!({"t": "link", "path": "/users"}),
+    )
+    .await;
+    let said = read_until_quiet(&mut socket).await;
+    assert!(!said.contains("member@example.com"), "{said}");
+    assert!(!said.contains("accounts can sign in"), "{said}");
+    assert!(reloads(&said), "{said}");
+    // ...nor the settings of the instance, nor its backup.
+    send_event(&mut socket, serde_json::json!({"t": "link", "path": "/"})).await;
+    read_until_quiet(&mut socket).await;
+    send_event(
+        &mut socket,
+        serde_json::json!({"t": "link", "path": "/settings"}),
+    )
+    .await;
+    let said = read_until_quiet(&mut socket).await;
+    for reserved in ["registrationEnabled", "My instance", "export-backup"] {
+        assert!(!said.contains(reserved), "{reserved}: {said}");
+    }
+
+    // A member removed from the team they work in sees nothing of it.
+    let mut socket = open_socket(&app, address, &member, "/settings").await;
+    let said = read_until_quiet(&mut socket).await;
+    assert!(said.contains("member@example.com"), "{said}");
+    run_sql(
+        &app,
+        "delete from `team_user` where `user_id` = ?",
+        member.id,
+    )
+    .await;
+    send_event(
+        &mut socket,
+        serde_json::json!({"t": "link", "path": "/team"}),
+    )
+    .await;
+    let said = read_until_quiet(&mut socket).await;
+    assert!(!said.contains("Root Team"), "{said}");
+    assert!(!said.contains(&admin.email), "{said}");
+    assert!(reloads(&said), "{said}");
+}
+
+/// A consent screen drawn for someone in a team gives no client a code
+/// once they have left that team: the answer is read with the account of
+/// now, and the page of the request answers instead.
+#[tokio::test]
+async fn an_oauth_consent_over_the_socket_is_given_by_the_account_of_now() {
+    use sha2::{Digest, Sha256};
+
+    let app = TestApp::new().await;
+    let admin = create_admin(&app).await;
+    let address = app.listen().await;
+    let registered = app
+        .post("/register")
+        .api()
+        .json(serde_json::json!({
+            "client_name": "Socket client",
+            "redirect_uris": ["http://127.0.0.1/callback"],
+            "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "scope": "mcp:tools",
+        }))
+        .send()
+        .await;
+    assert_eq!(registered.status, StatusCode::CREATED);
+    let client_id = registered.json()["client_id"].as_str().unwrap().to_string();
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(
+        b"oauth-code-verifier-for-mymcps-tests-1234567890",
+    ));
+    let mut url = url::Url::parse("http://localhost/authorize").unwrap();
+    url.query_pairs_mut().extend_pairs([
+        ("client_id", client_id.as_str()),
+        ("redirect_uri", "http://127.0.0.1:49152/callback"),
+        ("response_type", "code"),
+        ("code_challenge", challenge.as_str()),
+        ("code_challenge_method", "S256"),
+        ("scope", "mcp:tools"),
+        ("resource", "http://localhost:3333/mcp"),
+        ("state", "state-from-client"),
+    ]);
+    let path = format!("/authorize?{}", url.query().unwrap());
+    let drawn = async || {
+        let mut socket = open_socket(&app, address, &admin, &path).await;
+        let said = read_until_quiet(&mut socket).await;
+        let approve = node_with_attribute(&said, "data-action", "approve");
+        (socket, approve)
+    };
+    let approve = async |(mut socket, approve): (Socket, u64)| {
+        send_event(
+            &mut socket,
+            serde_json::json!({"t": "click", "id": approve}),
+        )
+        .await;
+        read_until_quiet(&mut socket).await
+    };
+    const CALLBACK: &str = "http://127.0.0.1:49152/callback?code=";
+
+    // Still in the team: the client gets its code.
+    let said = approve(drawn().await).await;
+    assert!(said.contains(CALLBACK), "{said}");
+
+    // Drawn, then removed from the team: no code.
+    let screen = drawn().await;
+    run_sql(
+        &app,
+        "delete from `team_user` where `user_id` = ?",
+        admin.id,
+    )
+    .await;
+    let said = approve(screen).await;
+    assert!(!said.contains(CALLBACK), "{said}");
+    assert!(
+        said.contains("\"call\":\"open_url\",\"url\":\"/authorize?"),
+        "{said}"
+    );
 }

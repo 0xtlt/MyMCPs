@@ -117,27 +117,50 @@ pub fn is_live(cx: &App) -> bool {
         .is_some_and(|request| request.kind == RequestKind::Socket)
 }
 
-/// The viewer of a screen when they may look at it. Someone who may not,
-/// in the live session, gets the page of the path from the server, whose
-/// guards answer them (sign in, go home).
+/// The viewer of a screen when they may look at it, as the database has
+/// them now ([`Viewer::current`]): the socket may be older than a sign-out,
+/// a new password, a change of role or a removal from the team. Someone who
+/// may not, in the live session, gets the page of the path from the server,
+/// whose guards answer them (sign in, go home).
 pub fn admit(cx: &mut App, need: Need) -> Option<Viewer> {
-    let viewer = viewer(cx).map(|viewer| (*viewer).clone());
+    let viewer = viewer(cx).and_then(|viewer| viewer.current());
     match viewer {
         Some(viewer) if admitted(&viewer, need) => Some(viewer),
         _ => {
             // While the first screen of the socket is built the router has
             // no path yet: the one the client asked for is the request's.
             if is_live(cx)
-                && let Some(path) = cx
-                    .current_path()
-                    .map(str::to_string)
-                    .or_else(|| cx.request().map(|request| request.path().to_string()))
+                && let Some(path) = here(cx)
             {
                 cx.open_url(path);
             }
             None
         }
     }
+}
+
+/// What a screen says when the account it was opened for changed under it.
+pub const SESSION_CHANGED: &str = "Your session changed. Load the page again.";
+
+/// What a handler run for a screen answers when the viewer `send` read
+/// again is no longer signed in: the sign-in page.
+pub fn signed_out() -> Response {
+    crate::redirect::redirect_to("/login")
+}
+
+/// Loads the page of `path` from the server, whose guards answer a viewer
+/// whose account changed under the socket ([`Viewer::current`]).
+pub fn reload(cx: &prism::AsyncApp, path: String) {
+    cx.update(|cx| cx.open_url(path));
+}
+
+/// The address of the screen, its query string included, to load it again
+/// as a page. While the first screen of the socket is built the router has
+/// no path yet: the one the client asked for is the request's.
+pub fn here(cx: &App) -> Option<String> {
+    cx.current_path()
+        .map(str::to_string)
+        .or_else(|| cx.request().map(|request| request.path().to_string()))
 }
 
 /// The path of the screen being built: the router's, or while the first
@@ -312,9 +335,14 @@ fn send<T, F, Fut>(
     F: FnOnce(Viewer, Browser) -> Fut + Send + 'static,
     Fut: Future<Output = Response>,
 {
+    let here = here(cx).unwrap_or_else(|| "/".into());
     cx.spawn(async move |this, cx| {
         let done = cx
             .background(move || {
+                // The handler gets the viewer of now, never the handshake's.
+                let Some(viewer) = viewer.current() else {
+                    return Outcome::Go(Vec::new(), here);
+                };
                 let browser = viewer.browser();
                 let response = viewer.block_on(call(viewer.clone(), browser.clone()));
                 let answer = viewer.block_on(Answer::read(response));
