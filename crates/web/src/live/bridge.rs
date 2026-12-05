@@ -33,6 +33,9 @@ pub struct Viewer {
     pub page: PageContext,
     /// The form the previous request sent back with its errors, flashed.
     pub form: FormState,
+    /// Everything the previous request flashed: which dialog a refused form
+    /// belongs to, the invite just created, recovery codes shown once.
+    pub flashed: Map<String, Value>,
     /// The browser's session as the request carried it.
     pub session: Map<String, Value>,
     pub cookie_header: Option<String>,

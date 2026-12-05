@@ -3,21 +3,16 @@
 
 pub mod analytics;
 pub mod approvals;
-pub mod auth;
+pub mod backup;
 pub mod charts;
 pub mod credentials;
 pub mod icon;
-pub mod invites;
 pub mod logs;
 pub mod mcp_tools;
 pub mod mcps;
-pub mod oauth;
-pub mod settings;
 pub mod shell;
 pub mod tailnets;
-pub mod teams;
 pub mod tokens;
-pub mod two_factor;
 
 use maud::{Markup, html};
 use mymcps_core::Timestamp;

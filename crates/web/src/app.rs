@@ -69,7 +69,7 @@ pub fn router(state: AppState) -> axum::routing::RouterIntoService<axum::body::B
     let first_run = features
         .first_run
         .layer(from_fn_with_state(core.clone(), guards::setup_complete));
-    let browser = browser_layers(pages.merge(first_run), &core);
+    let browser = browser_layers(pages.merge(first_run).merge(features.anytime), &core);
     // The layers of a browser route, less the two that read the body.
     let first_run_raw = features
         .first_run_raw

@@ -9,8 +9,8 @@
 use axum::Router;
 use axum::extract::{OriginalUri, Path, State};
 use axum::response::Response;
-use axum::routing::{delete, get, patch, post};
-use http::{HeaderMap, StatusCode};
+use axum::routing::{delete, patch, post};
+use http::HeaderMap;
 use mymcps_core::Timestamp;
 use mymcps_core::models::{AccountRemovalRefusal, Invite, Team, TeamRole, User};
 use serde::Deserialize;
@@ -24,10 +24,9 @@ use crate::forms::{FormState, refusal};
 use crate::guards::SUPER_ADMIN_REQUIRED;
 use crate::input::Input;
 use crate::redirect::{redirect_back, redirect_to};
-use crate::respond::{fragment, invalid_form, navigate, page};
+use crate::respond::{navigate, refused_form};
 use crate::routes::FeatureRoutes;
-use crate::routes::invites::{CREATED_INVITE_KEY, forwarded};
-use crate::routes::logs::{fragment_target, uncached};
+use crate::routes::invites::forwarded;
 use crate::routes::settings::{PasswordCheck, confirm_current_password, wrong_current_password};
 use crate::routes::tailnets;
 use crate::session::Session;
@@ -37,43 +36,30 @@ use crate::validators::user::{
     DELETE_USER_VALIDATOR, MEMBER_ROLE_VALIDATOR, SUPER_ADMIN_VALIDATOR, SWITCH_TEAM_VALIDATOR,
     TEAM_VALIDATOR,
 };
-use crate::views::shell::PageContext;
-use crate::views::teams::{
-    OpenUserDialog, TeamPage, UserDialog, UserRow, UsersPage, create_team_form, team_page,
-    users_page,
-};
 
 /// Session key naming the form of the Team page that the previous request
 /// refused, flashed along with its [`FormState`].
 pub(crate) const REFUSED_FORM_KEY: &str = "teamForm";
 pub(crate) const INVITE_FORM: &str = "invite";
-const TEAM_FORM: &str = "team";
-const CREATE_FORM: &str = "create";
+pub(crate) const TEAM_FORM: &str = "team";
+pub(crate) const CREATE_FORM: &str = "create";
 
 const MEMBER_NOT_FOUND: &str = "Member not found";
 const LAST_SUPER_ADMIN: &str = "The instance needs at least one super admin";
 
+/// `GET /team`, `/teams/new`, `/users` and the pages of the dialogs of
+/// `/users` are live screens (`crate::live::teams`).
 pub fn routes() -> FeatureRoutes {
     FeatureRoutes {
         signed_in: Router::new()
-            .route("/team", get(index))
             .route("/teams", post(store))
-            .route("/teams/new", get(new))
             .route("/teams/switch", post(switch)),
         admin: Router::new()
             .route("/team", patch(update).delete(destroy))
             .route("/members/{id}", patch(update_member).delete(destroy_member)),
         super_admin: Router::new()
-            .route("/users", get(users))
-            .route(
-                "/users/{id}/super-admin",
-                get(confirm_super_admin).patch(update_super_admin),
-            )
-            .route(
-                "/users/{id}/protection",
-                get(confirm_reset_protection).delete(reset_protection),
-            )
-            .route("/users/{id}/delete", get(confirm_destroy_user))
+            .route("/users/{id}/super-admin", patch(update_super_admin))
+            .route("/users/{id}/protection", delete(reset_protection))
             .route("/users/{id}", delete(destroy_user)),
         ..Default::default()
     }
@@ -98,7 +84,10 @@ impl<'r> sqlx::FromRow<'r, SqliteRow> for MemberRow {
 }
 
 /// The members of a team, in the order they joined it.
-async fn members_of(state: &AppState, team_id: i64) -> Result<Vec<MemberRow>, sqlx::Error> {
+pub(crate) async fn members_of(
+    state: &AppState,
+    team_id: i64,
+) -> Result<Vec<MemberRow>, sqlx::Error> {
     sqlx::query_as(
         "select `users`.*, `team_user`.`role` as `member_role`, `team_user`.`created_at` as `joined_at` \
          from `team_user` inner join `users` on `users`.`id` = `team_user`.`user_id` \
@@ -109,91 +98,36 @@ async fn members_of(state: &AppState, team_id: i64) -> Result<Vec<MemberRow>, sq
     .await
 }
 
-/// The Team page, with the dialog that creates a team open or not.
-async fn render(
+/// The invites of a team that the person may see: those of the roles they
+/// may give, newest first. Who was invited, and the links that let them
+/// in, are for those who may invite: the link of an invite is all it takes
+/// to join with its role, so an administrator who read the link of an
+/// owner's invite could make themselves an owner. Empty for a member.
+pub(crate) async fn visible_invites(
     state: &AppState,
-    context: &PageContext,
-    session: &Session,
-    user: &User,
     team: &CurrentTeam,
-    open_create: bool,
-) -> Result<Response, AppError> {
-    let db = &state.core.db;
-    let members = members_of(state, team.id()).await?;
-    // Who was invited, and the links that let them in, are for those who
-    // may invite, up to the role they may give: the link of an invite is
-    // all it takes to join with its role, so an administrator who read the
-    // link of an owner's invite could make themselves an owner.
-    let invites: Vec<Invite> = if team.is_admin() {
-        let invites: Vec<Invite> = sqlx::query_as(
-            "select * from `invites` where `team_id` = ? order by `created_at` desc, `id` desc",
-        )
-        .bind(team.id())
-        .fetch_all(&**db)
-        .await?;
-        invites
-            .into_iter()
-            .filter(|invite| team.role().may_grant(invite.role))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mcps: i64 = sqlx::query_scalar("select count(*) from `mcps` where `team_id` = ?")
-        .bind(team.id())
-        .fetch_one(&**db)
-        .await?;
-
-    let refused = session.flashed_text(REFUSED_FORM_KEY);
-    let form = |name: &str| {
-        if refused.as_deref() == Some(name) {
-            FormState::from_session(session)
-        } else {
-            FormState::default()
-        }
-    };
-    let create_form = form(CREATE_FORM);
-    let created = session
-        .flashed(CREATED_INVITE_KEY)
-        .and_then(|id| id.as_i64())
-        .and_then(|id| invites.iter().find(|invite| invite.id == id));
-    Ok(page(team_page(
-        context,
-        &TeamPage {
-            team: &team.0,
-            members: &members,
-            invites: &invites,
-            current_user_id: user.id,
-            mcps,
-            team_form: &form(TEAM_FORM),
-            invite_form: &form(INVITE_FORM),
-            open_create: open_create || create_form.has_errors(),
-            create_form: &create_form,
-            created,
-        },
-    )))
+) -> Result<Vec<Invite>, sqlx::Error> {
+    if !team.is_admin() {
+        return Ok(Vec::new());
+    }
+    let invites: Vec<Invite> = sqlx::query_as(
+        "select * from `invites` where `team_id` = ? order by `created_at` desc, `id` desc",
+    )
+    .bind(team.id())
+    .fetch_all(&*state.core.db)
+    .await?;
+    Ok(invites
+        .into_iter()
+        .filter(|invite| team.role().may_grant(invite.role))
+        .collect())
 }
 
-/// `GET /team`
-pub async fn index(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    CurrentUser(user): CurrentUser,
-    team: CurrentTeam,
-) -> Result<Response, AppError> {
-    render(&state, &context, &session, &user, &team, false).await
-}
-
-/// `GET /teams/new`: the Team page with the dialog that creates a team
-/// open, for a browser that follows the link of the team switcher itself.
-pub async fn new(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    CurrentUser(user): CurrentUser,
-    team: CurrentTeam,
-) -> Result<Response, AppError> {
-    render(&state, &context, &session, &user, &team, true).await
+/// How many MCPs a team has: it is not deleted while it has some.
+pub(crate) async fn mcp_count(state: &AppState, team_id: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("select count(*) from `mcps` where `team_id` = ?")
+        .bind(team_id)
+        .fetch_one(&*state.core.db)
+        .await
 }
 
 #[derive(Deserialize)]
@@ -215,7 +149,6 @@ impl TeamDetails {
 /// Anyone creates a team, which they own, and work in from then on.
 pub async fn store(
     State(state): State<AppState>,
-    context: PageContext,
     session: Session,
     CurrentUser(mut user): CurrentUser,
     headers: HeaderMap,
@@ -225,20 +158,14 @@ pub async fn store(
         Ok(details) => details,
         Err(error) => {
             let form = FormState::new(&refusal(error)?, &input);
-            // Without the script the page is drawn again, with the dialog
-            // open on what was refused.
-            if !is_fetch(&headers) {
-                form.flash(&session);
-                session.flash(REFUSED_FORM_KEY, CREATE_FORM);
-                return Ok(redirect_to("/teams/new"));
+            // A script gets what is wrong. Without one the page is drawn
+            // again, with the dialog open on what was refused.
+            if is_fetch(&headers) {
+                return Ok(refused_form(&form));
             }
-            return Ok(invalid_form(
-                &headers,
-                &session,
-                create_team_form(&context, &form),
-                form.first_error().unwrap_or_default(),
-                "/teams/new",
-            ));
+            form.flash(&session);
+            session.flash(REFUSED_FORM_KEY, CREATE_FORM);
+            return Ok(redirect_to("/teams/new"));
         }
     };
 
@@ -367,7 +294,7 @@ pub async fn destroy(
 
 /// The account a route names, or `None` when its `{id}` is not an id or
 /// matches none.
-async fn find_account(state: &AppState, id: &str) -> Result<Option<User>, sqlx::Error> {
+pub(crate) async fn find_account(state: &AppState, id: &str) -> Result<Option<User>, sqlx::Error> {
     match record_id(id) {
         Some(id) => User::find(&*state.core.db, id).await,
         None => Ok(None),
@@ -515,9 +442,53 @@ pub async fn destroy_member(
     Ok(navigate(&headers, &page))
 }
 
+/// An account of the instance, with the teams it is in.
+#[derive(Clone)]
+pub struct UserRow {
+    pub user: User,
+    /// The name of each team, and what the account is in it.
+    pub teams: Vec<(String, TeamRole)>,
+    /// Whether the account asks for more than its password at sign-in.
+    pub protected: bool,
+}
+
+/// A dialog of the Users page. It acts on one account, and asks the person
+/// for their own password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserDialog {
+    /// Make the account a super admin, or an account like any other.
+    SuperAdmin,
+    /// Take away what the account asks for besides its password at sign-in.
+    Protection,
+    Delete,
+}
+
+impl UserDialog {
+    pub const ALL: [Self; 3] = [Self::SuperAdmin, Self::Protection, Self::Delete];
+
+    /// The name of the dialog, which also names its refused form.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::SuperAdmin => "super-admin",
+            Self::Protection => "reset-protection",
+            Self::Delete => "delete-user",
+        }
+    }
+
+    /// Where the dialog of an account is drawn open: the address a row
+    /// links to.
+    pub fn href(self, account: &User) -> String {
+        match self {
+            Self::SuperAdmin => format!("/users/{}/super-admin", account.id),
+            Self::Protection => format!("/users/{}/protection", account.id),
+            Self::Delete => format!("/users/{}/delete", account.id),
+        }
+    }
+}
+
 /// What someone is told who tries a dialog of the Users page on their own
 /// account: another super admin decides for them.
-fn own_account_refusal(dialog: UserDialog) -> &'static str {
+pub(crate) fn own_account_refusal(dialog: UserDialog) -> &'static str {
     match dialog {
         UserDialog::SuperAdmin => "You cannot change your own super admin access",
         UserDialog::Protection => "Turn your own sign-in protection off under Settings",
@@ -540,13 +511,8 @@ async fn still_super_admin(
     Ok(found.unwrap_or(false))
 }
 
-/// The Users page, with one of its dialogs open on an account or not.
-async fn users_page_for(
-    state: &AppState,
-    context: &PageContext,
-    user: &User,
-    open: Option<OpenUserDialog<'_>>,
-) -> Result<Response, AppError> {
+/// Every account of the instance, oldest first, with its teams.
+pub(crate) async fn user_rows(state: &AppState) -> Result<Vec<UserRow>, sqlx::Error> {
     let db = &state.core.db;
     let accounts: Vec<User> =
         sqlx::query_as("select * from `users` order by `created_at` asc, `id` asc")
@@ -562,7 +528,7 @@ async fn users_page_for(
         .fetch_all(&**db)
         .await?;
 
-    let rows: Vec<UserRow> = accounts
+    Ok(accounts
         .into_iter()
         .map(|account| {
             let teams: Vec<(String, TeamRole)> = memberships
@@ -576,74 +542,13 @@ async fn users_page_for(
                 teams,
             }
         })
-        .collect();
-    Ok(page(users_page(
-        context,
-        &UsersPage {
-            users: &rows,
-            current_user_id: user.id,
-            open,
-        },
-    )))
-}
-
-/// `GET /users`
-///
-/// Every account of the instance, for those who run it.
-pub async fn users(
-    State(state): State<AppState>,
-    context: PageContext,
-    CurrentUser(user): CurrentUser,
-) -> Result<Response, AppError> {
-    users_page_for(&state, &context, &user, None).await
-}
-
-/// The Users page with this dialog open on an account. The page script asks
-/// for the content of the dialog alone.
-async fn user_dialog(
-    state: &AppState,
-    context: &PageContext,
-    session: &Session,
-    actor: &User,
-    headers: &HeaderMap,
-    id: &str,
-    dialog: UserDialog,
-) -> Result<Response, AppError> {
-    let refuse = |message: &str| {
-        session.flash("error", message);
-        navigate(headers, "/users")
-    };
-    let Some(account) = find_account(state, id).await? else {
-        return Ok(refuse("User not found"));
-    };
-    if account.id == actor.id {
-        return Ok(refuse(own_account_refusal(dialog)));
-    }
-
-    if is_fetch(headers) && fragment_target(headers).as_deref() == Some(dialog.id()) {
-        return Ok(uncached(fragment(
-            StatusCode::OK,
-            dialog.form(context, &account, &FormState::default()),
-        )));
-    }
-    let form = if session.flashed_text(REFUSED_FORM_KEY).as_deref() == Some(dialog.id()) {
-        FormState::from_session(session)
-    } else {
-        FormState::default()
-    };
-    let open = OpenUserDialog {
-        dialog,
-        account: &account,
-        form: &form,
-    };
-    users_page_for(state, context, actor, Some(open)).await
+        .collect())
 }
 
 /// What a dialog of the Users page answers when its form is refused. The
 /// script gets the form again with what is wrong. Without it, the browser
 /// goes to the page that shows the dialog open on it.
 fn refused_user_form(
-    context: &PageContext,
     session: &Session,
     headers: &HeaderMap,
     dialog: UserDialog,
@@ -651,28 +556,11 @@ fn refused_user_form(
     form: FormState,
 ) -> Response {
     if is_fetch(headers) {
-        return fragment(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            dialog.form(context, account, &form),
-        );
+        return refused_form(&form);
     }
     form.flash(session);
     session.flash(REFUSED_FORM_KEY, dialog.id());
     redirect_to(&dialog.href(account))
-}
-
-/// `GET /users/{id}/super-admin`: the Users page with the dialog that makes
-/// this account a super admin, or takes that from it, open.
-pub async fn confirm_super_admin(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    CurrentUser(actor): CurrentUser,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Response, AppError> {
-    let dialog = UserDialog::SuperAdmin;
-    user_dialog(&state, &context, &session, &actor, &headers, &id, dialog).await
 }
 
 #[derive(Deserialize)]
@@ -690,7 +578,6 @@ struct SuperAdminChange {
 /// again: a signed-in browser is no proof that it is them.
 pub async fn update_super_admin(
     State(state): State<AppState>,
-    context: PageContext,
     session: Session,
     CurrentUser(actor): CurrentUser,
     headers: HeaderMap,
@@ -710,8 +597,7 @@ pub async fn update_super_admin(
         return Ok(refuse(own_account_refusal(dialog)));
     }
 
-    let refused =
-        |form: FormState| refused_user_form(&context, &session, &headers, dialog, &account, form);
+    let refused = |form: FormState| refused_user_form(&session, &headers, dialog, &account, form);
     let SuperAdminChange {
         super_admin,
         current_password,
@@ -746,20 +632,6 @@ pub async fn update_super_admin(
     Ok(navigate(&headers, "/users"))
 }
 
-/// `GET /users/{id}/protection`: the Users page with the dialog that
-/// removes the sign-in protection of this account open.
-pub async fn confirm_reset_protection(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    CurrentUser(actor): CurrentUser,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Response, AppError> {
-    let dialog = UserDialog::Protection;
-    user_dialog(&state, &context, &session, &actor, &headers, &id, dialog).await
-}
-
 /// `DELETE /users/{id}/protection`
 ///
 /// Take away the authenticator app, the passkeys and the recovery codes of
@@ -768,7 +640,6 @@ pub async fn confirm_reset_protection(
 /// of someone else's account, so the person types their own password.
 pub async fn reset_protection(
     State(state): State<AppState>,
-    context: PageContext,
     session: Session,
     CurrentUser(actor): CurrentUser,
     headers: HeaderMap,
@@ -795,7 +666,7 @@ pub async fn reset_protection(
             Err(error) => {
                 let form = FormState::new(&refusal(error)?, &input);
                 return Ok(refused_user_form(
-                    &context, &session, &headers, dialog, &account, form,
+                    &session, &headers, dialog, &account, form,
                 ));
             }
         };
@@ -804,7 +675,7 @@ pub async fn reset_protection(
         PasswordCheck::Wrong => {
             let form = wrong_current_password(&input);
             return Ok(refused_user_form(
-                &context, &session, &headers, dialog, &account, form,
+                &session, &headers, dialog, &account, form,
             ));
         }
         PasswordCheck::Limited(response) => return Ok(response),
@@ -824,20 +695,6 @@ pub async fn reset_protection(
     Ok(navigate(&headers, "/users"))
 }
 
-/// `GET /users/{id}/delete`: the Users page with the dialog that deletes
-/// this account open.
-pub async fn confirm_destroy_user(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    CurrentUser(actor): CurrentUser,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Response, AppError> {
-    let dialog = UserDialog::Delete;
-    user_dialog(&state, &context, &session, &actor, &headers, &id, dialog).await
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Deletion {
@@ -852,7 +709,6 @@ struct Deletion {
 /// proof that it is them.
 pub async fn destroy_user(
     State(state): State<AppState>,
-    context: PageContext,
     session: Session,
     CurrentUser(actor): CurrentUser,
     headers: HeaderMap,
@@ -872,8 +728,7 @@ pub async fn destroy_user(
         return Ok(refuse(own_account_refusal(dialog)));
     }
 
-    let refused =
-        |form: FormState| refused_user_form(&context, &session, &headers, dialog, &account, form);
+    let refused = |form: FormState| refused_user_form(&session, &headers, dialog, &account, form);
     let Deletion { current_password } =
         match DELETE_USER_VALIDATOR.validate_as(&Value::Object(input.clone())) {
             Ok(deletion) => deletion,

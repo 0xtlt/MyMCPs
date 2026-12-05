@@ -7,7 +7,7 @@
 use axum::Router;
 use axum::extract::{OriginalUri, Path, State};
 use axum::response::Response;
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, post};
 use http::{HeaderMap, Uri};
 use mymcps_core::Timestamp;
 use mymcps_core::models::{Invite, Team, TeamRole, User};
@@ -20,7 +20,7 @@ use crate::error::{AppError, is_fetch};
 use crate::forms::{FormState, refusal};
 use crate::input::Input;
 use crate::redirect::{redirect_back, redirect_to, with_query};
-use crate::respond::{invalid_form, navigate, page};
+use crate::respond::{invalid_form_json, navigate};
 use crate::routes::FeatureRoutes;
 use crate::routes::auth::INVITE_RETURN_TO_KEY;
 use crate::routes::teams::{INVITE_FORM, REFUSED_FORM_KEY};
@@ -28,8 +28,6 @@ use crate::session::Session;
 use crate::state::AppState;
 use crate::validators::route_params::{invite_token, record_id};
 use crate::validators::user::{ACCEPT_INVITE_VALIDATOR, CREATE_INVITE_VALIDATOR};
-use crate::views::invites::{accept_page, create_invite_form, join_page};
-use crate::views::shell::PageContext;
 
 /// Session key of the invite the previous request created, whose link the
 /// Team page shows once.
@@ -45,7 +43,8 @@ pub fn routes() -> FeatureRoutes {
         // The page behind an invite link is for a visitor, who makes an
         // account there or is sent to sign in, and for someone signed in
         // with the invited address: it looks at who is signed in itself.
-        open: Router::new().route("/invite/{token}", get(show).post(accept)),
+        // (`GET` is the live screen, `crate::live::invites`.)
+        open: Router::new().route("/invite/{token}", post(accept)),
         signed_in: Router::new().route("/invites", get(index)),
         admin: Router::new()
             .route("/invites", axum::routing::post(store))
@@ -100,14 +99,13 @@ struct NewInvite {
 /// above their own.
 pub async fn store(
     State(state): State<AppState>,
-    context: PageContext,
     session: Session,
     CurrentUser(user): CurrentUser,
+    team: CurrentTeam,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     Input(input): Input,
 ) -> Result<Response, AppError> {
-    let team = context.current_team()?;
     let db = &state.core.db;
     let team_page = forwarded("/team", &uri);
     let refused = |form: FormState| {
@@ -117,13 +115,7 @@ pub async fn store(
             form.flash(&session);
             session.flash(REFUSED_FORM_KEY, INVITE_FORM);
         }
-        invalid_form(
-            &headers,
-            &session,
-            create_invite_form(&context, &form, team.role()),
-            form.first_error().unwrap_or_default(),
-            "/team",
-        )
+        invalid_form_json(&headers, &session, &form, "/team")
     };
     let NewInvite { email, role } =
         match CREATE_INVITE_VALIDATOR.validate_as(&serde_json::Value::Object(input.clone())) {
@@ -263,35 +255,41 @@ fn other_account(session: &Session, invite: &Invite) -> Response {
     redirect_to("/")
 }
 
-/// `GET /invite/{token}`
-pub async fn show(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    OriginalUri(uri): OriginalUri,
-    Path(token): Path<String>,
-) -> Result<Response, AppError> {
-    let db = &state.core.db;
-    let Some((invite, team)) = usable_invite(&**db, &token).await? else {
-        session.flash("error", INVALID_INVITE);
-        return Ok(redirect_to(&forwarded("/", &uri)));
-    };
+/// What `GET /invite/{token}` shows.
+pub(crate) enum InvitePage {
+    /// Someone signed in with the invited address: one button joins.
+    Join(Invite, Team),
+    /// A visitor whose address has no account: they make one.
+    Accept(Invite, Team),
+    /// Anything else: where the browser goes, with a message.
+    Elsewhere(Response),
+}
 
-    if let Some(user) = &context.user {
+/// The page behind an invite link, for who follows it: the live screen
+/// (`crate::live::invites`) shows the first two, the server answers the
+/// rest.
+pub(crate) async fn invite_page(
+    state: &AppState,
+    session: &Session,
+    user: Option<&User>,
+    uri: &Uri,
+    token: &str,
+) -> Result<InvitePage, AppError> {
+    let db = &state.core.db;
+    let Some((invite, team)) = usable_invite(&**db, token).await? else {
+        session.flash("error", INVALID_INVITE);
+        return Ok(InvitePage::Elsewhere(redirect_to(&forwarded("/", uri))));
+    };
+    if let Some(user) = user {
         if !is_invited(&**db, user, &invite).await? {
-            return Ok(other_account(&session, &invite));
+            return Ok(InvitePage::Elsewhere(other_account(session, &invite)));
         }
-        return Ok(page(join_page(&context, &invite, &team)));
+        return Ok(InvitePage::Join(invite, team));
     }
     if User::find_by_email(&**db, &invite.email).await?.is_some() {
-        return Ok(sign_in_first(&session, &invite));
+        return Ok(InvitePage::Elsewhere(sign_in_first(session, &invite)));
     }
-    Ok(page(accept_page(
-        &context,
-        &invite,
-        &team,
-        &FormState::from_session(&session),
-    )))
+    Ok(InvitePage::Accept(invite, team))
 }
 
 #[derive(Deserialize)]

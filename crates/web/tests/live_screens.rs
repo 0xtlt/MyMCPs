@@ -1,11 +1,15 @@
-//! The live screens: `/`, `/login` and `/mcps`, which PrismSDK draws on the
-//! server and then keeps current over a WebSocket. What every one of them
-//! answers, around the content the tests of each page look at.
+//! The live screens: `/`, `/login`, `/mcps`, the settings, the team, the
+//! users and the screens before sign-in, which PrismSDK draws on the server
+//! and then keeps current over a WebSocket. What every one of them answers,
+//! around the content the tests of each page look at, and what the socket,
+//! which no guard of the routes stands in front of, shows and lets do.
 
 use base64::Engine;
 use http::StatusCode;
 use mymcps_web::testing::TestApp;
-use mymcps_web::testing::factories::{create_admin, create_mcp};
+use mymcps_web::testing::factories::{
+    create_admin, create_invite, create_mcp, create_member_with, create_super_admin,
+};
 use mymcps_web::testing::screens::{attribute, element, is_live};
 
 /// The nonce of the page's scripts and styles, as its policy gives it.
@@ -198,4 +202,306 @@ async fn lays_the_registry_out_in_fixed_columns_with_its_actions() {
     let more = element(row, "data-action", "more");
     assert!(more.contains("aria-label=\"More actions for A rather long name for an MCP\""));
     assert!(more.contains("<svg"));
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The socket of the screen of `path` for a browser signed in as `user`,
+/// as the client opens it (`/ws?path=…`).
+async fn open_socket(
+    app: &TestApp,
+    address: std::net::SocketAddr,
+    user: &mymcps_core::models::User,
+    path: &str,
+) -> Socket {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let path: String = url::form_urlencoded::byte_serialize(path.as_bytes()).collect();
+    let mut request = format!("ws://{address}/ws?path={path}&tz=0&w=1440&h=900&dpr=1")
+        .into_client_request()
+        .unwrap();
+    let headers = request.headers_mut();
+    headers.insert("origin", "http://localhost:3333".parse().unwrap());
+    headers.insert("cookie", app.session_cookie(user).parse().unwrap());
+    tokio_tungstenite::connect_async(request)
+        .await
+        .expect("the socket opens")
+        .0
+}
+
+/// What the live session says until it falls quiet.
+async fn read_until_quiet(socket: &mut Socket) -> String {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let mut said = String::new();
+    let quiet = std::time::Duration::from_millis(800);
+    while let Ok(Some(Ok(message))) = tokio::time::timeout(quiet, socket.next()).await {
+        match message {
+            Message::Text(text) => said.push_str(&text),
+            Message::Binary(bytes) => said.push_str(&String::from_utf8_lossy(&bytes)),
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    said
+}
+
+/// What the live session says to `user` over the socket of the screen of
+/// `path`, until it falls quiet.
+async fn over_the_socket(
+    app: &TestApp,
+    address: std::net::SocketAddr,
+    user: &mymcps_core::models::User,
+    path: &str,
+) -> String {
+    let mut socket = open_socket(app, address, user, path).await;
+    read_until_quiet(&mut socket).await
+}
+
+/// Sends an event of the client (`{"t":"click","id":…}`).
+async fn send_event(socket: &mut Socket, event: serde_json::Value) {
+    use futures::SinkExt;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            event.to_string().into(),
+        ))
+        .await
+        .expect("the event is sent");
+}
+
+/// The ids of the nodes the session drew, by what it said of them: the
+/// node whose `data-*` attribute `name` is `value`, or whose label for
+/// assistive technology is `label` and whose kind is `kind`.
+fn node_with_attribute(said: &str, name: &str, value: &str) -> u64 {
+    operations(said)
+        .into_iter()
+        .find(|op| {
+            op["op"] == "attrs"
+                && op["attrs"].as_array().is_some_and(|attrs| {
+                    attrs.iter().any(|pair| pair[0] == name && pair[1] == value)
+                })
+        })
+        .and_then(|op| op["id"].as_u64())
+        .unwrap_or_else(|| panic!("no node with {name}={value}"))
+}
+
+fn node_labelled(said: &str, kind: &str, label: &str) -> u64 {
+    let ops = operations(said);
+    let of_kind: Vec<u64> = ops
+        .iter()
+        .filter(|op| op["op"] == "create" && op["kind"] == kind)
+        .filter_map(|op| op["id"].as_u64())
+        .collect();
+    ops.iter()
+        .filter(|op| op["op"] == "a11y" && op["a11y"]["label"] == label)
+        .filter_map(|op| op["id"].as_u64())
+        .find(|id| of_kind.contains(id))
+        .unwrap_or_else(|| panic!("no {kind} labelled {label}"))
+}
+
+/// The operations of every frame the session sent.
+fn operations(said: &str) -> Vec<serde_json::Value> {
+    serde_json::Deserializer::from_str(said)
+        .into_iter::<serde_json::Value>()
+        .filter_map(Result::ok)
+        .flat_map(|frame| frame["p"].as_array().cloned().unwrap_or_default())
+        .collect()
+}
+
+/// `/ws` is behind no guard of the routes, and a client names the screen
+/// it wants: each screen checks who looks at it, and shows nothing it
+/// reserves to someone it does not admit; it sends them to the page of
+/// the path instead, whose guard answers.
+#[tokio::test]
+async fn the_socket_shows_no_reserved_screen_to_someone_the_page_would_refuse() {
+    let app = TestApp::new().await;
+    let admin = create_super_admin(&app).await;
+    let member = create_member_with(&app, "member@example.com").await;
+    create_invite(&app, admin.id, |invite| {
+        invite.email = "invited@example.com".into()
+    })
+    .await;
+    let address = app.listen().await;
+
+    // Whoever may look at them gets them: what the screens below withhold
+    // would be said.
+    let users = over_the_socket(&app, address, &admin, "/users").await;
+    assert!(
+        users.contains("accounts can sign in to this instance"),
+        "{users}"
+    );
+    assert!(users.contains("member@example.com"));
+    let team = over_the_socket(&app, address, &admin, "/team").await;
+    assert!(team.contains("invited@example.com") && team.contains("save-team"));
+    let settings = over_the_socket(&app, address, &admin, "/settings").await;
+    assert!(settings.contains("registrationEnabled"));
+
+    // A member of the Root Team: no account of the instance, no dialog of
+    // one, and the page of the path to go to.
+    for path in [
+        "/users".to_string(),
+        format!("/users/{}/delete", admin.id),
+        format!("/users/{}/super-admin", admin.id),
+    ] {
+        let said = over_the_socket(&app, address, &member, &path).await;
+        assert!(!said.contains("accounts can sign in"), "{path}");
+        assert!(!said.contains(&admin.email), "{path}");
+        assert!(!said.contains("Your password"), "{path}");
+        assert!(
+            said.contains(&format!("\"call\":\"open_url\",\"url\":\"{path}\"")),
+            "{path}: {said}"
+        );
+    }
+    // Their team, without what only its administrators see or do.
+    let team = over_the_socket(&app, address, &member, "/team").await;
+    assert!(team.contains("Root Team"), "{team}");
+    for reserved in [
+        "invited@example.com",
+        "save-team",
+        "create-invite",
+        "member-menu",
+        "invite-menu",
+        "delete-team",
+    ] {
+        assert!(!team.contains(reserved), "{reserved}");
+    }
+    // Their settings, without the instance's.
+    let settings = over_the_socket(&app, address, &member, "/settings").await;
+    assert!(settings.contains("member@example.com"), "{settings}");
+    for reserved in ["registrationEnabled", "My instance", "export-backup"] {
+        assert!(!settings.contains(reserved), "{reserved}");
+    }
+}
+
+/// What a screen let someone do when it was drawn is checked again when
+/// they do it: a role taken from them since the socket opened acts no more.
+#[tokio::test]
+async fn an_action_over_the_socket_is_checked_against_the_role_of_now() {
+    let app = TestApp::new().await;
+    let admin = create_admin(&app).await;
+    let address = app.listen().await;
+    let rename = async |name: &str| {
+        let mut socket = open_socket(&app, address, &admin, "/team").await;
+        let said = read_until_quiet(&mut socket).await;
+        let field = node_labelled(&said, "text_input", "Name");
+        let save = node_with_attribute(&said, "data-action", "save-team");
+        (socket, field, save, name.to_string())
+    };
+    let send = async |(mut socket, field, save, name): (Socket, u64, u64, String)| {
+        send_event(
+            &mut socket,
+            serde_json::json!({"t": "input", "id": field, "v": name}),
+        )
+        .await;
+        send_event(&mut socket, serde_json::json!({"t": "click", "id": save})).await;
+        read_until_quiet(&mut socket).await
+    };
+    let team_name = async || -> String {
+        sqlx::query_scalar("select `name` from `teams` where `id` = 1")
+            .fetch_one(&*app.core.db)
+            .await
+            .unwrap()
+    };
+    let set_role = async |role: &str| {
+        sqlx::query("update `team_user` set `role` = ? where `user_id` = ?")
+            .bind(role)
+            .bind(admin.id)
+            .execute(&*app.core.db)
+            .await
+            .unwrap();
+    };
+
+    // The form is drawn for an administrator, who then loses the role.
+    let drawn = rename("Taken over").await;
+    set_role("member").await;
+    let said = send(drawn).await;
+    assert_eq!(team_name().await, "Root Team");
+    // The session takes the reason, as the guard of the route gives it,
+    // before the browser is sent on.
+    assert!(said.contains("\"call\":\"set_cookie\""), "{said}");
+
+    // An administrator still is one: the same steps rename the team.
+    set_role("admin").await;
+    send(rename("Renamed").await).await;
+    assert_eq!(team_name().await, "Renamed");
+}
+
+/// What every live page answers: drawn by Prism with its client, for this
+/// browser only, never framed, running only what the server wrote.
+fn assert_live_page(response: &mymcps_web::testing::TestResponse, path: &str, screen: &str) {
+    assert_eq!(response.status, StatusCode::OK, "{path}");
+    let page = response.text();
+    assert!(is_live(&page), "{path}");
+    element(&page, "data-screen", screen);
+    assert_eq!(response.header("cache-control"), Some("no-store"), "{path}");
+    assert_eq!(response.header("x-frame-options"), Some("DENY"), "{path}");
+    let policy = response.header("content-security-policy").unwrap();
+    assert!(
+        policy.contains("frame-ancestors 'none'"),
+        "{path}: {policy}"
+    );
+    let nonce = style_nonce(policy);
+    let script = &page[page.find("src=\"/_prism/client.").unwrap()..];
+    assert_eq!(attribute(script, "nonce"), Some(nonce), "{path}");
+    // No form posts anywhere: every change goes over the socket.
+    assert!(!page.contains("<form "), "{path}");
+    assert!(!page.contains("name=\"_csrf\""), "{path}");
+}
+
+#[tokio::test]
+async fn draws_the_screens_of_the_account_the_team_and_the_sign_in() {
+    let fresh = TestApp::new().await;
+    assert_live_page(
+        &fresh.get("/onboarding").send().await,
+        "/onboarding",
+        "onboarding",
+    );
+
+    let app = TestApp::new().await;
+    let admin = create_super_admin(&app).await;
+    let member = create_member_with(&app, "member@example.com").await;
+    let invite = create_invite(&app, admin.id, |invite| {
+        invite.email = "invited@example.com".into()
+    })
+    .await;
+    for (path, screen) in [
+        ("/settings".to_string(), "settings"),
+        ("/settings/two-factor".to_string(), "settings/two-factor"),
+        ("/team".to_string(), "team"),
+        ("/teams/new".to_string(), "teams/new"),
+        ("/users".to_string(), "users"),
+        (format!("/users/{}/delete", member.id), "users"),
+    ] {
+        let response = app.get(&path).login_as(&admin).send().await;
+        assert_live_page(&response, &path, screen);
+    }
+    let path = format!("/invite/{}", invite.token);
+    assert_live_page(&app.get(&path).send().await, &path, "invite");
+
+    // The guards of the pages they replaced still answer first.
+    for path in [
+        "/settings",
+        "/team",
+        "/teams/new",
+        "/users",
+        "/settings/two-factor",
+    ] {
+        let response = app.get(path).send().await;
+        assert_eq!(response.status, StatusCode::FOUND, "{path}");
+        assert!(response.location().unwrap().starts_with("/login"), "{path}");
+    }
+    for path in ["/users".to_string(), format!("/users/{}/delete", admin.id)] {
+        let response = app.get(&path).login_as(&member).send().await;
+        assert_eq!(response.status, StatusCode::FOUND, "{path}");
+        assert_eq!(response.location(), Some("/"), "{path}");
+    }
+    for path in ["/onboarding", "/login/two-factor"] {
+        let response = app.get(path).send().await;
+        assert_eq!(response.status, StatusCode::FOUND, "{path}");
+    }
+    // Registration is closed: the sign-up page is the sign-in page.
+    let response = app.get("/signup").send().await;
+    assert_eq!(response.location(), Some("/login"));
 }

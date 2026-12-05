@@ -34,13 +34,11 @@ use crate::auth::Auth;
 use crate::client_ip::ClientIp;
 use crate::error::{AppError, is_fetch};
 use crate::input::{Input, ParsedBody, parse_query};
-use crate::respond::{navigate, page};
+use crate::respond::navigate;
 use crate::routes::FeatureRoutes;
 use crate::session::Session;
 use crate::state::AppState;
 use crate::validators::route_params::record_id;
-use crate::views::oauth::{Consent, authorize_page, leaving_page};
-use crate::views::shell::PageContext;
 
 /// Session key of the authorization request a person signs in to answer.
 const RETURN_TO_KEY: &str = "oauthReturnTo";
@@ -65,8 +63,9 @@ pub fn routes() -> FeatureRoutes {
             .route("/revoke", post(revoke))
             .route(OAUTH_CLIENT_METADATA_PATH, get(client_metadata_document)),
         // The consent screen is a page: it has a session and a CSRF token,
-        // and looks at who is signed in itself.
-        open: Router::new().route("/authorize", get(authorize).post(authorize)),
+        // and looks at who is signed in itself. `GET` shows it as a live
+        // screen (`crate::live::oauth`), past [`authorization_gate`].
+        open: Router::new().route("/authorize", post(authorize)),
         ..Default::default()
     }
 }
@@ -242,12 +241,59 @@ fn send_to_client(
     (StatusCode::FOUND, [(LOCATION, target)]).into_response()
 }
 
+/// What a consent form posted without a script is answered with: a page
+/// that sends the browser on to the client, by itself and through a link.
+/// The policy of the pages (`form-action 'self'`) stops a form from being
+/// answered with a redirect to another site, and it stays that way.
+///
+/// The page is a whole document of its own: the instruction to move on
+/// belongs in its head, and it runs no script.
+fn leaving_page(client_name: &str, redirect_host: &str, location: &str) -> maud::Markup {
+    use crate::assets::asset_url;
+    use crate::views::icon::logo;
+    maud::html! {
+        (maud::DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                meta name="robots" content="noindex, nofollow, noarchive, nosnippet";
+                meta name="googlebot" content="noindex, nofollow, noarchive, nosnippet";
+                meta http-equiv="refresh" content=(format!("0;url={location}"));
+                title { "Returning to " (client_name) " · MyMCPs" }
+                link rel="icon" href=(asset_url("brand/favicon.svg")) type="image/svg+xml";
+                link rel="alternate icon" href="/favicon.png" type="image/png";
+                link rel="stylesheet" href=(asset_url("css/app.css"));
+            }
+            body class="auth" {
+                main class="auth__main" id="main" {
+                    section class="auth-card control-lg" aria-labelledby="leaving-title" {
+                        (logo())
+                        div class="auth-card__heading" {
+                            h1 class="auth-card__title" id="leaving-title" { "Returning to " (client_name) }
+                            p class="auth-card__subtitle" {
+                                "Your answer is on its way to " (redirect_host)
+                                ". Continue there if this page does not move on by itself."
+                            }
+                        }
+                        a class="button button--primary button--block" id="oauth-continue" href=(location) rel="noreferrer" {
+                            "Continue"
+                        }
+                    }
+                    p class="auth__footnote" {
+                        "Self-hosted · invite-only" span class="hide-mobile" { " · no public registration" }
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct AuthorizationCall<'a> {
     state: &'a AppState,
     method: &'a Method,
     headers: &'a HeaderMap,
     session: &'a Session,
-    context: &'a PageContext,
     user: Option<&'a User>,
     /// The teams of that person, and the one they work in.
     teams: &'a [Membership],
@@ -255,7 +301,11 @@ struct AuthorizationCall<'a> {
     input: &'a Value,
 }
 
-async fn answer_authorization(call: &AuthorizationCall<'_>) -> Result<Response, OauthError> {
+/// The answer to an authorization request, or `None` when it is the
+/// consent screen's to show: a valid `GET` of someone signed in.
+async fn answer_authorization(
+    call: &AuthorizationCall<'_>,
+) -> Result<Option<Response>, OauthError> {
     let oauth = &call.state.gateway.oauth;
     let request: GatewayAuthorizationRequest =
         oauth.parse_authorization_request(call.input).await?;
@@ -263,29 +313,13 @@ async fn answer_authorization(call: &AuthorizationCall<'_>) -> Result<Response, 
     let (Some(user), Some(current)) = (call.user, call.team) else {
         call.session.put(RETURN_TO_KEY, request.return_path()?);
         // To the bare sign-in page: the request waits in the session.
-        return Ok(navigate(call.headers, "/login"));
+        return Ok(Some(navigate(call.headers, "/login")));
     };
 
     if call.method == Method::GET {
-        let redirect_url = Url::parse(&request.redirect_uri)?;
-        return Ok(page(authorize_page(
-            call.context,
-            &Consent {
-                client_name: &request.client.client_name,
-                redirect_host: &host_of(&redirect_url),
-                is_loopback_redirect: is_loopback_redirect_uri(&request.redirect_uri),
-                scope: &request.scopes,
-                can_manage_mcps: call.teams.iter().any(|team| team.role.is_admin()),
-                user_email: &user.email,
-                teams: call.teams,
-                team_id: current.team.id,
-                client_id: &request.client.client_id,
-                redirect_uri: &request.redirect_uri,
-                state: request.state.as_deref(),
-                code_challenge: &request.code_challenge,
-                resource: &request.resource,
-            },
-        )));
+        // Its redirect URI is a URL: the consent screen names its host.
+        Url::parse(&request.redirect_uri)?;
+        return Ok(None);
     }
 
     let state = request.state.as_deref();
@@ -330,16 +364,15 @@ async fn answer_authorization(call: &AuthorizationCall<'_>) -> Result<Response, 
             &[("code", Some(code.as_str())), ("state", state)],
         )?
     };
-    Ok(send_to_client(
+    Ok(Some(send_to_client(
         call.method,
         call.headers,
         Some(&request.client.client_name),
         &location,
-    ))
+    )))
 }
 
-/// `GET /authorize` shows the consent screen, `POST /authorize` records the
-/// decision.
+/// `POST /authorize` records the decision of the consent screen.
 #[allow(clippy::too_many_arguments)]
 pub async fn authorize(
     State(state): State<AppState>,
@@ -347,11 +380,36 @@ pub async fn authorize(
     uri: Uri,
     headers: HeaderMap,
     session: Session,
-    Auth { user, teams, team }: Auth,
+    auth: Auth,
     ClientIp(ip): ClientIp,
-    context: PageContext,
     ParsedBody(body): ParsedBody,
 ) -> Result<Response, AppError> {
+    let answer = authorization_gate(&state, &method, &uri, &headers, &session, auth, &ip, body);
+    Ok(answer.await?.unwrap_or_else(|| {
+        refused(
+            "server_error",
+            "The OAuth request could not be completed",
+            500,
+        )
+    }))
+}
+
+/// What `/authorize` answers: its checks, its rate limit and the decision
+/// it records. `None` for a `GET` the consent screen shows: the live screen
+/// (`crate::live::oauth`) draws it then.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn authorization_gate(
+    state: &AppState,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    session: &Session,
+    Auth { user, teams, team }: Auth,
+    ip: &str,
+    body: serde_json::Map<String, Value>,
+) -> Result<Option<Response>, AppError> {
+    let method = method.clone();
+    let state = state.clone();
     // The GET route also answers HEAD, which carries no CSRF token and no
     // body. Only GET shows the consent screen and only POST records a decision.
     if method != Method::GET && method != Method::POST {
@@ -359,14 +417,18 @@ pub async fn authorize(
         response
             .headers_mut()
             .insert(ALLOW, HeaderValue::from_static("GET, POST"));
-        return Ok(response);
+        return Ok(Some(response));
     }
 
     if state.gateway.oauth.ensure_configured().is_err() {
-        return Ok(unconfigured());
+        return Ok(Some(unconfigured()));
     }
-    if !within_allowance(&state.limiters.oauth_authorization, "oauth-authorize", &ip).await? {
-        return Ok(refused("temporarily_unavailable", "Try again later", 429));
+    if !within_allowance(&state.limiters.oauth_authorization, "oauth-authorize", ip).await? {
+        return Ok(Some(refused(
+            "temporarily_unavailable",
+            "Try again later",
+            429,
+        )));
     }
 
     // A decision is read from the CSRF-protected form body alone, never from
@@ -380,16 +442,16 @@ pub async fn authorize(
     let call = AuthorizationCall {
         state: &state,
         method: &method,
-        headers: &headers,
-        session: &session,
-        context: &context,
+        headers,
+        session,
         user: user.as_ref(),
         teams: &teams,
         team: team.as_ref(),
         input: &input,
     };
     let response = match answer_authorization(&call).await {
-        Ok(response) => response,
+        Ok(None) => return Ok(None),
+        Ok(Some(response)) => response,
         // Anyone can register a client, so a rejected request is only sent
         // back to a redirect URI on the user's own device. Any other target
         // would make this endpoint an open redirect; the error is shown here
@@ -410,13 +472,20 @@ pub async fn authorize(
                 ],
             );
             match location {
-                Ok(location) => send_to_client(&method, &headers, None, &location),
+                Ok(location) => send_to_client(&method, headers, None, &location),
                 Err(error) => error_response(&OauthError::from(error)),
             }
         }
         Err(error) => error_response(&error),
     };
-    Ok(no_store(response))
+    Ok(Some(no_store(response)))
+}
+
+/// The host and port of a redirect URI, as the consent screen names it.
+pub(crate) fn redirect_host(redirect_uri: &str) -> String {
+    Url::parse(redirect_uri)
+        .map(|url| host_of(&url))
+        .unwrap_or_default()
 }
 
 /// `POST /token`

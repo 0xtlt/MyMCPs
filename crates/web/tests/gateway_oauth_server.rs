@@ -15,6 +15,7 @@ use mymcps_gateway::bearer::{BearerError, BearerRejection};
 use mymcps_web::testing::factories::{
     create_admin, create_admin_with, create_member, create_team, join_team,
 };
+use mymcps_web::testing::screens::{attribute, element, find, is_live, text};
 use mymcps_web::testing::{TestApp, TestResponse};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -508,13 +509,18 @@ async fn returns_users_to_the_authorization_request_after_credential_login() {
         .await;
     assert_eq!(consent.status, StatusCode::OK);
     let page = consent.text();
-    assert!(page.contains(
-        "<h1 class=\"auth-card__title\" id=\"authorize-title\">Authorize Codex test client</h1>"
-    ));
-    assert!(
-        page.contains("<p class=\"auth-card__subtitle\">Signed in as oauth-user@example.com</p>")
+    let screen = element(&page, "data-screen", "authorize");
+    assert_eq!(
+        text(element(screen, "aria-level", "1")),
+        "Authorize Codex test client"
     );
-    assert!(page.contains("<p class=\"text-body-sm text-tertiary\">Callback: 127.0.0.1:49152</p>"));
+    assert!(
+        text(screen).contains("Authorize Codex test client Signed in as oauth-user@example.com")
+    );
+    assert_eq!(
+        text(element(screen, "data-callback", "127.0.0.1:49152")),
+        "Callback: 127.0.0.1:49152"
+    );
     assert!(page.contains("<title>Authorize MCP client · MyMCPs</title>"));
 }
 
@@ -561,40 +567,38 @@ async fn shows_the_consent_screen_of_an_authorization_request() {
     assert_eq!(consent.status, StatusCode::OK);
     assert_eq!(consent.header("cache-control"), Some("no-store"));
     let page = consent.text();
+    assert!(is_live(&page));
+    // Never framed, whatever frames it.
+    assert_eq!(consent.header("x-frame-options"), Some("DENY"));
+    let policy = consent.header("content-security-policy").unwrap();
+    assert!(policy.contains("frame-ancestors 'none'"), "{policy}");
     // What a client calls itself is text, never markup.
-    assert!(page.contains("Authorize Claude &lt;Desktop&gt;</h1>"));
-    assert!(page.contains("<code class=\"code code--info\">mcp:tools</code>"));
-    assert!(page.contains("<p class=\"banner__title\">Local callback</p>"));
-    assert!(page.contains(
-        "After approval, the authorization code will be sent to 127.0.0.1:49152. Only continue if you started this connection from an MCP client on this device."
-    ));
-    // The form carries the request back, for the page's script to send.
-    assert!(page.contains(
-        "<form class=\"auth-card__actions\" id=\"authorize-form\" method=\"post\" action=\"/authorize\" data-async>"
-    ));
-    // And the team the client will reach: the only one of this person.
-    assert!(
-        page.contains(
-            "<input type=\"hidden\" name=\"team_id\" value=\"1\" form=\"authorize-form\">"
-        )
+    assert!(page.contains(">Authorize Claude &lt;Desktop&gt;</div>"));
+    assert!(!page.contains("<Desktop>"));
+    let access = element(&page, "data-section", "access");
+    assert_eq!(
+        text(element(access, "data-scope", "mcp:tools")),
+        "mcp:tools"
     );
-    assert!(page.contains("value=\"Root Team\" readonly"));
-    assert!(page.contains("data-fragment>"));
-    assert!(page.contains("name=\"_csrf\""));
-    for (name, value) in &payload {
-        assert!(
-            page.contains(&format!(
-                "<input type=\"hidden\" name=\"{name}\" value=\"{value}\">"
-            )),
-            "{name}"
-        );
-    }
-    assert!(page.contains(
-        "<button type=\"submit\" class=\"button button--secondary\" name=\"decision\" value=\"deny\">Cancel</button>"
+    assert!(text(&page).contains(
+        "Local callback After approval, the authorization code will be sent to 127.0.0.1:49152. Only continue if you started this connection from an MCP client on this device."
     ));
-    assert!(page.contains(
-        "<button type=\"submit\" class=\"button button--primary\" name=\"decision\" value=\"approve\">Authorize client</button>"
-    ));
+    // The request stays with the screen on the server, which sends it back
+    // with the answer: none of it is a field of the page.
+    assert!(!page.contains("<form "));
+    assert!(!page.contains("name=\"_csrf\""));
+    assert!(!page.contains(&code_challenge()));
+    assert_eq!(attribute(access, "data-requested-scope"), Some("mcp:tools"));
+    // And the team the client will reach: the only one of this person.
+    let team = element(&page, "data-field", "team");
+    assert_eq!(attribute(team, "data-team"), Some("1"));
+    assert_eq!(text(team), "Root Team");
+    let consent_form = element(&page, "data-form", "consent");
+    assert_eq!(text(element(consent_form, "data-action", "deny")), "Cancel");
+    assert_eq!(
+        text(element(consent_form, "data-action", "approve")),
+        "Authorize client"
+    );
 
     // A client somewhere else gets no warning about a local callback, and
     // a request without a state sends none back.
@@ -621,13 +625,18 @@ async fn shows_the_consent_screen_of_an_authorization_request() {
         .send()
         .await
         .text();
-    assert!(page.contains("Callback: client.example:8443</p>"));
+    assert_eq!(
+        text(element(&page, "data-callback", "client.example:8443")),
+        "Callback: client.example:8443"
+    );
     assert!(!page.contains("Local callback"));
+    assert!(text(&page).contains("Check where the access goes"));
     // The name in the title is the client's own word: the page says so, and
     // where the code goes.
     assert!(page.contains("This client chose its own name, which MyMCPs cannot verify."));
     assert!(page.contains("the authorization code will be sent to client.example:8443."));
     assert!(!page.contains("name=\"state\""));
+    assert!(!page.contains("data-state"));
 }
 
 #[tokio::test]
@@ -739,10 +748,10 @@ async fn issues_refreshes_lists_and_revokes_an_oauth_connection() {
         .await;
     assert_eq!(consent.status, StatusCode::OK);
     let page = consent.text();
-    assert!(page.contains("Authorize Claude Desktop</h1>"));
+    assert!(page.contains(">Authorize Claude Desktop</div>"));
     assert!(page.contains("Callback: 127.0.0.1:49152"));
     assert!(page.contains("Local callback"));
-    assert!(page.contains("<code class=\"code code--info\">mcp:tools</code>"));
+    assert!(find(&page, "data-scope", "mcp:tools").is_some());
 
     let approval = app
         .post("/authorize")
@@ -1096,14 +1105,15 @@ async fn grants_a_client_the_team_chosen_on_the_consent_screen() {
         .send()
         .await
         .text();
-    assert!(page.contains(
-        "<select class=\"input\" id=\"authorize-team\" name=\"team_id\" form=\"authorize-form\">"
-    ));
-    assert!(page.contains("<option value=\"1\" selected>Root Team</option>"));
-    assert!(page.contains(&format!(
-        "<option value=\"{}\">Research</option>",
-        research.id
-    )));
+    let team = element(&page, "data-field", "team");
+    assert!(team.starts_with("<select "));
+    assert_eq!(attribute(team, "aria-label"), Some("Team"));
+    assert_eq!(
+        attribute(team, "data-teams"),
+        Some(format!("1,{}", research.id).as_str())
+    );
+    assert!(team.contains("<option value=\"0\" selected>Root Team</option>"));
+    assert!(team.contains("<option value=\"1\">Research</option>"));
     assert!(!page.contains("Foreign"));
 
     let codes = async || -> Vec<i64> {
@@ -1190,8 +1200,16 @@ async fn grants_a_client_the_team_chosen_on_the_consent_screen() {
     assert!(find_by_name(&app, "Team client").await.is_revoked());
 }
 
-const MANAGE_CHECKBOX: &str =
-    "<input type=\"checkbox\" class=\"checkbox\" name=\"manage_mcps\" form=\"authorize-form\">";
+/// The switch that lets the client manage the MCPs, and whether it is on.
+fn manage_switch(page: &str) -> Option<&str> {
+    let switch = find(page, "data-setting", "manage-mcps")?;
+    assert_eq!(attribute(switch, "role"), Some("switch"));
+    assert_eq!(
+        attribute(switch, "aria-label"),
+        Some("Allow this agent to manage your MCPs")
+    );
+    attribute(switch, "aria-checked")
+}
 
 /// The code exchanged for tokens, as the client does it.
 async fn exchange(app: &TestApp, client_id: &str, code: &str) -> TestResponse {
@@ -1230,11 +1248,13 @@ async fn offers_the_permission_to_manage_mcps_unchecked_and_only_to_admins() {
         .send()
         .await
         .text();
-    assert!(page.contains(MANAGE_CHECKBOX));
+    assert_eq!(manage_switch(&page), Some("false"));
     assert!(page.contains("Allow this agent to manage your MCPs"));
     assert!(page.contains("Requires the admin or owner role in this team."));
     assert!(
-        page.contains("Managing the MCPs of the team is not included, unless you tick the box")
+        page.contains(
+            "Managing the MCPs of the team is not included, unless you turn it on below."
+        )
     );
 
     // A client that asks for it does not get the box checked for the person.
@@ -1246,13 +1266,17 @@ async fn offers_the_permission_to_manage_mcps_unchecked_and_only_to_admins() {
         .send()
         .await
         .text();
-    assert!(page.contains(MANAGE_CHECKBOX));
-    assert!(!page.contains("name=\"manage_mcps\" form=\"authorize-form\" checked"));
+    assert_eq!(manage_switch(&page), Some("false"));
     // What was asked is carried back; the permission shown is the base one.
-    assert!(
-        page.contains("<input type=\"hidden\" name=\"scope\" value=\"mcp:tools mcps:manage\">")
+    let access = element(&page, "data-section", "access");
+    assert_eq!(
+        attribute(access, "data-requested-scope"),
+        Some("mcp:tools mcps:manage")
     );
-    assert!(page.contains("<code class=\"code code--info\">mcp:tools</code>"));
+    assert_eq!(
+        text(element(access, "data-scope", "mcp:tools")),
+        "mcp:tools"
+    );
 
     // A member has nothing to tick.
     let page = app
@@ -1261,8 +1285,8 @@ async fn offers_the_permission_to_manage_mcps_unchecked_and_only_to_admins() {
         .send()
         .await
         .text();
-    assert!(!page.contains("manage_mcps"));
-    assert!(page.contains("Managing the MCPs of the team is not included.</p>"));
+    assert_eq!(manage_switch(&page), None);
+    assert!(page.contains(">Managing the MCPs of the team is not included.</div>"));
 }
 
 #[tokio::test]
