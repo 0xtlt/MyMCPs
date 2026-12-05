@@ -15,7 +15,7 @@ use mymcps_gateway::bearer::{BearerError, BearerRejection};
 use mymcps_web::testing::factories::{
     create_admin, create_admin_with, create_member, create_team, join_team,
 };
-use mymcps_web::testing::screens::{attribute, element, find, is_live, text};
+use mymcps_web::testing::screens::{self, attribute, element, find, is_live, text};
 use mymcps_web::testing::{TestApp, TestResponse};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -834,21 +834,25 @@ async fn issues_refreshes_lists_and_revokes_an_oauth_connection() {
     let token_list = app.get("/tokens").login_as(&admin).send().await;
     assert_eq!(token_list.status, StatusCode::OK);
     let list = token_list.text();
-    let row = list
-        .split("<tbody>")
-        .nth(1)
-        .unwrap()
-        .split("</tr>")
-        .find(|row| row.contains("Claude Desktop"))
+    let table = screens::element(&list, "data-table", "tokens");
+    let row = table
+        .split("<tr")
+        .find(|row| row.contains(">Claude Desktop</div>"))
         .expect("a row for the connection");
-    assert!(row.contains("<td class=\"cell-strong\">Claude Desktop</td>"));
-    assert!(row.contains("<span class=\"badge badge--no-dot\">OAuth</span>"));
-    assert!(row.contains("<span class=\"badge badge--success\">Active</span>"));
-    assert!(row.contains(&format!(
-        "<form id=\"revoke-token-{}\" method=\"post\" action=\"/tokens/{}/revoke\"",
-        oauth_token.id, oauth_token.id
-    )));
-    assert!(!row.contains(">Edit</a>"));
+    let cells: Vec<String> = row
+        .split("<td")
+        .skip(1)
+        .map(|cell| screens::text(&format!("<td{cell}")))
+        .collect();
+    assert_eq!(cells[0], "Claude Desktop");
+    assert_eq!(cells[1], "OAuth");
+    assert_eq!(cells[6], "Active");
+    assert_eq!(
+        screens::attribute(screens::element(row, "data-badge", "success"), "data-badge"),
+        Some("success")
+    );
+    // A connection is revoked from its menu, never edited.
+    assert_eq!(screens::attribute(row, "data-actions"), Some("revoke"));
 
     let refresh = token(
         &app,

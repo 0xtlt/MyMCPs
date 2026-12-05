@@ -7,8 +7,6 @@ pub mod icon;
 pub mod mcp_tools;
 pub mod mcps;
 pub mod shell;
-pub mod tailnets;
-pub mod tokens;
 
 use maud::{Markup, html};
 use mymcps_core::Timestamp;
