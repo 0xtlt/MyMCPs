@@ -21,7 +21,7 @@ use mymcps_gateway::approvals::Decision;
 use mymcps_web::testing::factories::{
     create_admin, create_admin_with, create_mcp, create_member, create_user,
 };
-use mymcps_web::testing::{TestRequest, TestResponse};
+use mymcps_web::testing::{TestRequest, TestResponse, screens};
 use serde_json::json;
 
 use support::*;
@@ -338,10 +338,14 @@ async fn shows_what_mymcps_read_in_the_call_and_the_exact_arguments() {
     let html = response.text();
     let page = text_of(&html);
     assert!(html.contains("<title>Approval request · MyMCPs</title>"));
-    assert!(html.contains(
-        "<h1 class=\"page-header__title break-anywhere\">Run the tool &quot;delete_contact&quot; of CRM</h1>"
-    ));
-    assert!(html.contains("<span class=\"badge badge--warning\">Waiting</span>"));
+    assert_eq!(
+        screens::heading(&html, 1),
+        "Run the tool \"delete_contact\" of CRM"
+    );
+    assert_eq!(
+        approval_state(&html),
+        ("pending".into(), "warning".into(), "Waiting".into())
+    );
     assert!(page.contains(
         "An agent using the access token “Claude” wants to do this on CRM. Nothing has been done yet. MyMCPs wrote this page from the call itself: the agent cannot change what it says."
     ));
@@ -349,24 +353,26 @@ async fn shows_what_mymcps_read_in_the_call_and_the_exact_arguments() {
     assert!(page.contains(
         "MyMCPs does not know what this tool does It lists the arguments exactly as the agent sent them. CRM describes the tool as: Delete a contact for good."
     ));
-    assert!(html.contains("<h2 class=\"card__title\">Arguments</h2>"));
-    assert!(html.contains("<dt>id</dt><dd class=\"preserve-lines\">42</dd>"));
+    assert!(screens::headings(&html, 2).contains(&"Arguments".to_string()));
+    assert_eq!(approval_detail(&html, "id"), ("42".into(), None));
     assert!(page.contains("MCP CRM (crm) Tool delete_contact Access token Claude (mcp_"));
     assert!(page.contains("Waits until"));
-    assert!(html.contains(
-        "<pre class=\"code-block__body\" id=\"approval-arguments\">{\n  &quot;id&quot;: 42\n}</pre>"
-    ));
+    assert_eq!(approval_arguments(&html), "{\n  \"id\": 42\n}");
     assert!(!page.contains("This call can no longer run"));
 
-    // One form, two buttons, and the token that protects it.
-    let form = between(&html, "<form class=\"card__footer\"", "</form>");
-    assert!(form.contains(&format!(
-        "method=\"post\" action=\"{}\" data-async",
-        page_of(&request)
-    )));
-    assert!(form.contains("name=\"_csrf\""));
-    assert!(form.contains("name=\"decision\" value=\"deny\">Deny</button>"));
-    assert!(form.contains("name=\"decision\" value=\"approve\">Approve</button>"));
+    // Two buttons, which decide over the page's socket: it only opens for
+    // a page of the instance (`live_screens.rs`), and the form post keeps
+    // its CSRF token (`takes_a_decision_only_from_the_form_of_the_page`).
+    let footer = screens::element(&html, "data-section", "decision");
+    for (choice, label) in [("deny", "Deny"), ("approve", "Approve")] {
+        let button = screens::element(footer, "data-decision", choice);
+        assert!(button.contains("role=\"button\""), "{choice}");
+        assert!(
+            button.contains(&format!("aria-label=\"{label}\"")),
+            "{choice}"
+        );
+        assert_eq!(screens::text(button), label);
+    }
     // The request counts among those the navigation says are waiting.
     assert!(html.contains("aria-label=\"Approvals, 1 waiting\""));
 }
@@ -400,12 +406,20 @@ async fn writes_the_page_from_the_stored_call_and_shows_what_the_agent_sent_as_t
     assert!(!html.contains("<b>safe</b>"));
     assert!(!html.contains("<img src=x>"));
     assert!(html.contains(
-        "<dd class=\"preserve-lines\">&lt;script&gt;alert(1)&lt;/script&gt;\n&quot;Approved by the owner&quot; &lt;b&gt;safe&lt;/b&gt;</dd>"
+        "&lt;script&gt;alert(1)&lt;/script&gt;\n&quot;Approved by the owner&quot; &lt;b&gt;safe&lt;/b&gt;"
     ));
-    assert!(html.contains("<dt>&lt;img src=x&gt;</dt>"));
+    assert_eq!(approval_detail(&html, "note"), (hostile.to_string(), None));
+    let label = screens::element(&html, "data-key", "&lt;img src=x&gt;");
+    assert!(screens::inner_text(label).starts_with("<img src=x>"));
     // A value is only ever a value: the title is MyMCPs' own.
-    assert!(html.contains("Run the tool &quot;delete_contact&quot; of CRM</h1>"));
-    assert!(html.contains("<span class=\"badge badge--warning\">Waiting</span>"));
+    assert_eq!(
+        screens::heading(&html, 1),
+        "Run the tool \"delete_contact\" of CRM"
+    );
+    assert_eq!(
+        approval_state(&html),
+        ("pending".into(), "warning".into(), "Waiting".into())
+    );
 }
 
 /// `hardening_gateway_timezone.spec.ts`, for what a page shows: instants,
@@ -420,14 +434,12 @@ async fn writes_the_dates_of_a_request_as_instants_whatever_the_time_zone_of_the
 
     let html = show(&gateway, &request, &admin).await.text();
 
-    assert!(html.contains(&format!(
-        "Asked on <time datetime=\"{}\">",
-        request.created_at.to_iso()
-    )));
-    assert!(html.contains(&format!(
-        "<dt>Waits until</dt><dd><time datetime=\"{}\">",
-        request.expires_at.to_iso()
-    )));
+    let asked = screens::element(&html, "data-at", &request.created_at.to_iso());
+    assert_eq!(screens::attribute(asked, "data-format"), Some("second"));
+    assert!(screens::text(&html).contains(&format!("Asked on {}", screens::text(asked))));
+    let until = screens::element(&html, "data-key", "Waits until");
+    let until = screens::element(until, "data-at", &request.expires_at.to_iso());
+    assert_eq!(screens::attribute(until, "data-format"), Some("second"));
     let list = gateway
         .get("/approvals")
         .login_as(&admin)
@@ -435,11 +447,10 @@ async fn writes_the_dates_of_a_request_as_instants_whatever_the_time_zone_of_the
         .await
         .text();
     // The list is written to the minute; the request itself, to the second.
+    let waiting = screens::element(&list, "data-table", "waiting");
     for instant in [request.created_at, request.expires_at] {
-        assert!(list.contains(&format!(
-            "<td class=\"cell-secondary\"><time datetime=\"{}\" data-format=\"minute\">",
-            instant.to_iso()
-        )));
+        let time = screens::element(waiting, "data-at", &instant.to_iso());
+        assert_eq!(screens::attribute(time, "data-format"), Some("minute"));
     }
 }
 
@@ -451,10 +462,12 @@ async fn shows_every_state_a_request_can_be_in() {
     let mcp = find_mcp(&gateway, request.mcp_id).await;
     let page = async || text_of(&show(&gateway, &request, &admin).await.text());
     let has_form = async || {
-        show(&gateway, &request, &admin)
-            .await
-            .text()
-            .contains("<form class=\"card__footer\"")
+        screens::find(
+            &show(&gateway, &request, &admin).await.text(),
+            "data-section",
+            "decision",
+        )
+        .is_some()
     };
 
     // Pending: nothing but the call and the two buttons.
@@ -506,22 +519,28 @@ async fn shows_every_state_a_request_can_be_in() {
     assert!(gateway.decide(&mcp, Decision::Deny, &admin).await);
     let html = show(&gateway, &denied, &admin).await.text();
     let text = text_of(&html);
-    assert!(html.contains("<span class=\"badge\">Denied</span>"));
-    assert!(html.contains("<div class=\"banner banner--neutral\" role=\"status\">"));
+    assert_eq!(
+        approval_state(&html),
+        ("denied".into(), "neutral".into(), "Denied".into())
+    );
+    assert!(screens::find(&html, "data-banner", "neutral").is_some());
     assert!(text.contains("Denied Denied by Test User on "));
     assert!(text.contains(". The call was not run."));
-    assert!(!html.contains("<form class=\"card__footer\""));
+    assert!(screens::find(&html, "data-section", "decision").is_none());
 
     // Nobody decided in time.
     let late = waiting_request_for(&gateway, admin.id, 44).await;
     set_expiry(&gateway, &late, Timestamp::now() - Duration::minutes(1)).await;
     let html = show(&gateway, &late, &admin).await.text();
-    assert!(html.contains("<span class=\"badge\">Expired</span>"));
-    assert!(html.contains("<div class=\"banner banner--neutral\" role=\"status\">"));
+    assert_eq!(
+        approval_state(&html),
+        ("expired".into(), "neutral".into(), "Expired".into())
+    );
+    assert!(screens::find(&html, "data-banner", "neutral").is_some());
     assert!(text_of(&html).contains(
         "Expired Nobody decided in time. The call was not run, and the agent has to ask again."
     ));
-    assert!(!html.contains("<form class=\"card__footer\""));
+    assert!(screens::find(&html, "data-section", "decision").is_none());
 }
 
 #[tokio::test]
@@ -594,18 +613,23 @@ async fn shows_nothing_of_a_call_it_can_no_longer_decrypt_and_still_lets_it_be_d
     let page = text_of(&html);
 
     // The title falls back to the tool name.
-    assert!(html.contains(
-        "<h1 class=\"page-header__title break-anywhere\">Run the tool “delete_contact”</h1>"
-    ));
-    assert!(html.contains("<div class=\"banner banner--critical\" role=\"alert\">"));
-    assert!(page.contains("This request can no longer be read"));
-    assert!(html.contains(
-        "<p>It was encrypted with another <code class=\"code\">APP_KEY</code>. Deny it and have the agent ask again.</p>"
-    ));
+    assert_eq!(screens::heading(&html, 1), "Run the tool “delete_contact”");
+    let alert = screens::element(&html, "data-banner", "critical");
+    assert!(alert.contains("role=\"alert\""));
+    assert_eq!(banner_titles(&html), ["This request can no longer be read"]);
+    assert!(
+        screens::text(alert).contains(
+            "It was encrypted with another APP_KEY. Deny it and have the agent ask again."
+        )
+    );
     assert!(!page.contains("MyMCPs does not know what this tool does"));
-    assert!(!html.contains("Arguments</h2>"));
+    assert!(
+        screens::headings(&html, 2)
+            .iter()
+            .all(|title| title != "Arguments")
+    );
     assert!(!html.contains("What it changes"));
-    assert!(!html.contains("code-block"));
+    assert!(!html.contains(" data-code-block="));
     assert!(page.contains("MCP CRM (crm) Tool delete_contact"));
 
     let list = text_of(
@@ -639,8 +663,10 @@ async fn shows_a_call_without_arguments_and_the_warnings_of_a_long_one() {
         .await;
     let empty = gateway.last_request(&mcp).await;
     let html = show(&gateway, &empty, &admin).await.text();
-    assert!(html.contains("<p class=\"text-secondary\">The call has no arguments.</p>"));
-    assert!(html.contains("<pre class=\"code-block__body\" id=\"approval-arguments\">{}</pre>"));
+    let details = screens::element(&html, "data-section", "details");
+    assert!(screens::text(details).ends_with("The call has no arguments."));
+    assert!(!details.contains(" data-detail="));
+    assert_eq!(approval_arguments(&html), "{}");
 
     let ids: Vec<i64> = (0..72).collect();
     gateway
@@ -648,11 +674,11 @@ async fn shows_a_call_without_arguments_and_the_warnings_of_a_long_one() {
         .await;
     let long = gateway.last_request(&mcp).await;
     let html = show(&gateway, &long, &admin).await.text();
-    assert!(html.contains(
-        "<p class=\"banner__title\">Only the first 60 values are listed, and 12 more are not. Read the exact arguments before you decide.</p>"
+    assert!(banner_titles(&html).contains(
+        &"Only the first 60 values are listed, and 12 more are not. Read the exact arguments before you decide.".to_string()
     ));
-    assert!(html.contains("<dt>ids[59]</dt>"));
-    assert!(!html.contains("<dt>ids[60]</dt>"));
+    assert!(screens::find(&html, "data-key", "ids[59]").is_some());
+    assert!(screens::find(&html, "data-key", "ids[60]").is_none());
 }
 
 #[tokio::test]
@@ -681,9 +707,12 @@ async fn lets_a_member_decide_the_calls_of_their_own_access_tokens_and_records_i
 
     // An administrator reads every request.
     let html = show(&gateway, &request, &admin).await.text();
-    assert!(html.contains("<span class=\"badge badge--success\">Approved</span>"));
+    assert_eq!(
+        approval_state(&html),
+        ("approved".into(), "success".into(), "Approved".into())
+    );
     assert!(text_of(&html).contains("Approved by Mona Member on "));
-    assert!(!html.contains("waiting\""));
+    assert!(!html.contains(" waiting\""));
 }
 
 #[tokio::test]
@@ -721,7 +750,7 @@ async fn keeps_the_calls_of_an_access_token_from_the_other_members() {
     assert!(list.contains("Nothing is waiting"));
     assert!(!list.contains(&request.public_id));
     assert!(!list.contains("Decided or expired"));
-    assert!(!list.contains("waiting\""));
+    assert!(!list.contains(" waiting\""));
 
     let all = gateway
         .get("/approvals")
@@ -906,42 +935,55 @@ async fn lists_what_waits_apart_from_what_was_decided() {
     assert_eq!(response.status, StatusCode::OK);
     let html = response.text();
     assert!(html.contains("<title>Approvals · MyMCPs</title>"));
-    let waiting = between(&html, "<section class=\"card hide-mobile\">", "</section>");
-    assert!(waiting.contains("<h2 class=\"card__title\">Waiting for a decision</h2><p class=\"card__subtitle\">2 requests</p>"));
-    assert!(waiting.contains("<th class=\"col-156\">Waits until</th>"));
+    let waiting = screens::element(&html, "data-section", "waiting");
+    assert_eq!(screens::heading(waiting, 2), "Waiting for a decision");
+    assert!(
+        screens::text(waiting)
+            .starts_with("Waiting for a decision 2 requests Call Asked Waits until Status Actions")
+    );
     // Newest first, each with the button that opens it.
     let third_at = waiting.find(&page_of(&third)).unwrap();
     let second_at = waiting.find(&page_of(&second)).unwrap();
     assert!(third_at < second_at);
     assert!(!waiting.contains(&page_of(&first)));
     assert!(waiting.contains(&format!(
-        "<a class=\"button\" href=\"{}\" aria-label=\"Review: Run the tool &quot;delete_contact&quot; of CRM\">Review</a>",
+        "aria-label=\"Review: Run the tool &quot;delete_contact&quot; of CRM\" href=\"{}\"",
         page_of(&second)
     )));
-    assert!(waiting.contains("<span class=\"badge badge--warning\">Waiting</span>"));
+    assert_eq!(
+        approval_state(waiting),
+        ("pending".into(), "warning".into(), "Waiting".into())
+    );
     assert!(
         text_of(waiting)
             .contains("Run the tool \"delete_contact\" of CRM delete_contact · CRM · token ")
     );
 
-    let past = &html[html.find("Decided or expired").unwrap()..];
-    let past = between(past, "<table", "</table>");
-    assert!(past.contains("<th class=\"col-156\">Expires</th>"));
-    assert!(past.contains(&format!(
-        "<a class=\"button\" href=\"{}\" aria-label=\"Open: Run the tool &quot;delete_contact&quot; of CRM\">Open</a>",
+    let past = screens::element(&html, "data-section", "past");
+    assert_eq!(screens::heading(past, 2), "Decided or expired");
+    let table = screens::element(past, "data-table", "past");
+    assert!(screens::text(table).starts_with("Call Asked Expires Status Actions"));
+    assert!(table.contains(&format!(
+        "aria-label=\"Open: Run the tool &quot;delete_contact&quot; of CRM\" href=\"{}\"",
         page_of(&first)
     )));
-    assert!(past.contains("<span class=\"badge\">Denied</span>"));
+    assert_eq!(
+        approval_state(table),
+        ("denied".into(), "neutral".into(), "Denied".into())
+    );
     // A denied call has no date it counts until.
-    assert!(past.contains("<td class=\"cell-tertiary\">—</td>"));
+    let row = &table[table.find(" data-approval=").unwrap()..];
+    let row = &row[..row.find("</tr>").unwrap()];
+    assert!(!row.contains(&format!("data-at=\"{}\"", first.expires_at.to_iso())));
+    assert!(screens::text(row).contains(" — Denied"));
     assert!(!past.contains(&page_of(&second)));
 
-    // Under 768px the same requests are a list whose rows open them.
-    assert!(html.contains(&format!(
-        "<a class=\"list-row list-row--wrap\" href=\"{}\">",
-        page_of(&second)
-    )));
-    assert!(html.contains("<span class=\"list-row__meta\">Asked <time"));
+    // On a narrow screen both tables scroll sideways rather than squeeze.
+    for listing in ["waiting", "past"] {
+        let table = html.find(&format!(" data-table=\"{listing}\"")).unwrap();
+        let scroll = html[..table].rfind("data-kind=\"scroll\"").unwrap();
+        assert!(html[scroll..table].len() < 200, "{listing}");
+    }
 
     // An approval the agent has not used yet says until when it can.
     assert!(gateway.decide(&mcp, Decision::Approve, &admin).await);
@@ -951,10 +993,14 @@ async fn lists_what_waits_apart_from_what_was_decided() {
         .send()
         .await
         .text();
-    let past = &html[html.find("Decided or expired").unwrap()..];
-    assert!(past.contains("<span class=\"badge badge--success\">Approved</span>"));
-    assert!(past.contains("<p class=\"card__subtitle\">2 requests</p>"));
-    assert!(html.contains("<p class=\"card__subtitle\">1 request</p>"));
+    let past = screens::element(&html, "data-section", "past");
+    assert_eq!(
+        approval_state(past),
+        ("approved".into(), "success".into(), "Approved".into())
+    );
+    assert!(screens::text(past).starts_with("Decided or expired 2 requests"));
+    let waiting = screens::element(&html, "data-section", "waiting");
+    assert!(screens::text(waiting).starts_with("Waiting for a decision 1 request "));
 }
 
 #[tokio::test]
@@ -970,9 +1016,8 @@ async fn shows_an_empty_list_until_a_call_asks() {
         .text();
 
     // The count stays, at 0, so every card header keeps one height.
-    assert!(html.contains(
-        "<h2 class=\"card__title\">Waiting for a decision</h2><p class=\"card__subtitle\">0 requests</p>"
-    ));
+    let waiting = screens::element(&html, "data-section", "waiting");
+    assert!(screens::text(waiting).starts_with("Waiting for a decision 0 requests"));
     assert!(text_of(&html).contains(
         "Nothing is waiting When an agent calls a tool that asks for approval, it gets a link to give you, and the call is listed here."
     ));
@@ -1009,9 +1054,9 @@ async fn lists_at_most_fifty_past_requests() {
         .await
         .text();
 
-    let past = &html[html.find("Decided or expired").unwrap()..];
+    let past = screens::element(&html, "data-section", "past");
     let table = between(past, "<tbody>", "</tbody>");
-    assert_eq!(table.matches("<tr>").count(), 50);
+    assert_eq!(table.matches("<tr ").count(), 50);
     // The last ones made, whatever came before.
     assert!(table.contains(&format!("/approvals/{:0>32}", 53)));
     assert!(!table.contains(&format!("/approvals/{:0>32}\"", 3)));

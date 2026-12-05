@@ -326,6 +326,10 @@ pub fn banner(tone: Tone, title: impl Into<String>, body: Option<String>) -> Div
     let (bg, fg, mark) = tone.colors();
     div()
         .attr("data-banner", tone.name())
+        // What went wrong is announced at once, as `role="alert"`.
+        .when(tone == Tone::Critical, |banner| {
+            banner.accessibility_role(prism::Role::Alert)
+        })
         .flex_row()
         .items_start()
         .gap(10.)
@@ -342,6 +346,7 @@ pub fn banner(tone: Tone, title: impl Into<String>, body: Option<String>) -> Div
                 .min_w(0.)
                 .child(
                     text(title)
+                        .attr("data-banner-title", "")
                         .text_size(13.)
                         .line_height(20.)
                         .semibold()
@@ -1256,4 +1261,261 @@ pub fn app_screen(viewer: &Viewer, current: &str, title: &str, content: Div) -> 
             .child(sidebar(viewer, user, current))
             .child(panel),
     )
+}
+
+/// The title of a column, as the pages write it (`.table th`).
+pub fn table_heading(title: &str) -> prism::Column {
+    column(
+        text(title)
+            .text_size(12.)
+            .line_height(16.)
+            .medium()
+            .text_color(color::text_secondary()),
+    )
+}
+
+/// What a cell holds when it has one line: cut to the width of its column.
+pub fn cell_text(value: impl Into<String>) -> prism::Text {
+    text(value)
+        .w_full()
+        .text_size(13.)
+        .line_height(20.)
+        .truncate()
+        .tooltip_when_truncated()
+}
+
+/// A figure and its label on a card (`.kpi`): `—` while it is not known.
+pub fn kpi_card(label_: &str, value: Option<String>) -> Div {
+    let empty = value.is_none();
+    card()
+        .attr("data-kpi", label_)
+        .gap(8.)
+        .p(20.)
+        .child(
+            text(label_)
+                .text_size(13.)
+                .line_height(20.)
+                .text_color(color::text_secondary()),
+        )
+        .child(
+            text(value.unwrap_or_else(|| "—".into()))
+                .attr("data-kpi-value", if empty { "empty" } else { "known" })
+                .text_size(24.)
+                .line_height(32.)
+                .semibold()
+                .tabular_nums()
+                .text_color(if empty {
+                    color::text_tertiary()
+                } else {
+                    color::text()
+                }),
+        )
+}
+
+/// The live refresh of a list (`.live`): a dot, what it does, and its
+/// switch, named for screen readers only.
+pub fn live_switch(seconds: u64, on: bool, on_click: Handler<ClickEvent>) -> Div {
+    div()
+        .attr("data-live", if on { "on" } else { "off" })
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(8.)
+        .child(div().size(8.).rounded(999.).flex_shrink_0().bg(if on {
+            color::success_dot()
+        } else {
+            color::switch_off()
+        }))
+        .child(
+            text(if on {
+                format!("Live · refreshes every {seconds} s")
+            } else {
+                "Live refresh off".into()
+            })
+            .text_size(13.)
+            .line_height(20.)
+            .nowrap()
+            .text_color(color::text_secondary())
+            .accessibility_hidden(),
+        )
+        .child(switch(
+            format!("Refresh every {seconds} seconds"),
+            on,
+            on_click,
+        ))
+}
+
+/// A round button of a pagination (`.icon-button--secondary`): greyed and
+/// inert when there is no page that way.
+pub fn page_button(label_: &str, icon_name: &str, on_click: Option<Handler<ClickEvent>>) -> Div {
+    let possible = on_click.is_some();
+    div()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(32.)
+        .rounded(999.)
+        .bg(color::fill_secondary())
+        .accessibility_role(prism::Role::Button)
+        .accessibility_label(label_.to_string())
+        .accessibility_disabled(!possible)
+        .child(icon(icon_name, 16.).text_color(if possible {
+            color::text()
+        } else {
+            color::text_tertiary()
+        }))
+        .when_some(on_click, |button, on_click| {
+            button
+                .cursor(prism::Cursor::Pointer)
+                .hover(|s| s.bg(color::fill_secondary_hover()))
+                .on_click(on_click)
+        })
+}
+
+/// A label and its value, one above the other (`.key-value`).
+pub fn key_value(label_: &str, value: impl IntoElement) -> Div {
+    div()
+        .attr("data-key", label_)
+        .flex_col()
+        .gap(2.)
+        .min_w(0.)
+        .child(
+            text(label_)
+                .text_size(12.)
+                .line_height(16.)
+                .medium()
+                .text_color(color::text_secondary()),
+        )
+        .child(value)
+}
+
+/// The text of a [`key_value`].
+pub fn value_text(value: impl Into<String>) -> prism::Text {
+    text(value)
+        .text_size(13.)
+        .line_height(20.)
+        .text_color(color::text())
+}
+
+/// A block of code with its title and a button that copies it
+/// (`.code-block`). Its lines are kept, and wrap where they must.
+pub fn code_block(title: &str, code: &str, copy_label: &str) -> Div {
+    div()
+        .attr("data-code-block", title)
+        .flex_col()
+        .min_w(0.)
+        .rounded(12.)
+        .clip()
+        .border(1.)
+        .border_color(color::border())
+        .bg(color::surface_secondary())
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .pl(12.)
+                .pr(4.)
+                .py(4.)
+                .border_bottom(1., color::border_secondary())
+                .child(
+                    text(title)
+                        .flex_1()
+                        .min_w(0.)
+                        .truncate()
+                        .text_size(12.)
+                        .line_height(16.)
+                        .medium()
+                        .text_color(color::text_secondary()),
+                )
+                .child(
+                    icon_button("copy", copy_label)
+                        .tooltip(copy_label.to_string())
+                        .copy_on_click(code.to_string()),
+                ),
+        )
+        .child(
+            scroll().fit().max_h(360.).child(
+                text(code.to_string())
+                    .attr("data-code", "")
+                    .p(12.)
+                    .text_size(12.)
+                    .line_height(18.)
+                    .font_mono()
+                    .text_color(color::text()),
+            ),
+        )
+}
+
+/// A field of a form (`.field`): its label, the control, then what is wrong
+/// with it or what helps fill it in.
+pub fn field(
+    name: &str,
+    label_: impl Into<String>,
+    control: impl IntoElement,
+    error: Option<&str>,
+    help: Option<&str>,
+) -> Div {
+    div()
+        .attr("data-field", name)
+        .flex_col()
+        .gap(6.)
+        .min_w(0.)
+        .child(
+            text(label_)
+                .text_size(13.)
+                .line_height(20.)
+                .medium()
+                .text_color(color::text()),
+        )
+        .child(control)
+        .when_some(error, |field, message| {
+            field.child(
+                text(message.to_string())
+                    .attr("data-error", name)
+                    .text_size(12.)
+                    .line_height(16.)
+                    .text_color(color::text_critical()),
+            )
+        })
+        .when_some(help, |field, help| {
+            field.child(
+                text(help.to_string())
+                    .text_size(12.)
+                    .line_height(16.)
+                    .text_color(color::text_tertiary()),
+            )
+        })
+}
+
+/// A text box of the design (`.input`): 36px, its border red while what
+/// it holds is refused.
+pub fn input_box(invalid: bool) -> prism::TextInput {
+    text_input()
+        .w_full()
+        .h(36.)
+        .px(12.)
+        .text_size(13.)
+        .rounded(8.)
+        .border(1.)
+        .border_color(if invalid {
+            color::critical()
+        } else {
+            color::border_control()
+        })
+        .bg(color::input())
+        .text_color(color::text())
+}
+
+/// A date and time to the minute, on the clock of `zone` (`05/12/2026, 14:03`).
+pub fn minute(at: mymcps_core::Timestamp, zone: crate::routes::analytics::Zone) -> String {
+    crate::routes::analytics::ZonedTime::at(at.as_datetime().timestamp(), zone)
+        .format("%d/%m/%Y, %H:%M")
+}
+
+/// A date and time to the second, on the clock of `zone`.
+pub fn second(at: mymcps_core::Timestamp, zone: crate::routes::analytics::Zone) -> String {
+    crate::routes::analytics::ZonedTime::at(at.as_datetime().timestamp(), zone)
+        .format("%d/%m/%Y, %H:%M:%S")
 }

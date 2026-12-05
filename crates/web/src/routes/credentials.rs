@@ -6,28 +6,25 @@ use std::collections::HashMap;
 
 use axum::Router;
 use axum::extract::{Path, State};
-use axum::response::Response;
-use axum::routing::{get, put};
-use http::HeaderMap;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{post, put};
+use http::header::CONTENT_TYPE;
+use http::{HeaderMap, StatusCode};
 use mymcps_core::models::ProviderCredential;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::auth::CurrentUser;
-use crate::error::AppError;
-use crate::forms::refusal;
+use crate::error::{AppError, is_fetch};
+use crate::forms::{FormState, refusal};
 use crate::input::Input;
-use crate::respond::{invalid_form, navigate, page};
+use crate::redirect::redirect_to;
+use crate::respond::navigate;
 use crate::routes::FeatureRoutes;
 use crate::session::Session;
 use crate::state::AppState;
 use crate::validators::credential::{
     CREATE_CREDENTIAL_VALIDATOR, CredentialPayload, UPDATE_CREDENTIAL_VALIDATOR, credential_id,
 };
-use crate::views::credentials::{
-    CredentialForm, CredentialRow, CredentialsPage, FORM_ERROR, credential_fragment,
-    credentials_page,
-};
-use crate::views::mcps::PublicApp;
 use crate::views::shell::PageContext;
 
 const NOT_FOUND: &str = "OAuth client not found";
@@ -40,20 +37,46 @@ pub const MAX_CREDENTIALS_PER_TEAM: usize = 50;
 /// How many names of MCPs the refusal to delete a credential lists.
 const NAMES_SHOWN: usize = 5;
 
+/// The name of the "field" that holds what is wrong with the form as a whole.
+pub const FORM_ERROR: &str = "form";
+
+/// The fields of the form, in the order it shows them.
+pub const FIELDS: [&str; 3] = ["name", "clientId", "clientSecret"];
+
+/// `GET /credentials`, `/credentials/new` and `/credentials/{id}/edit` are
+/// a live screen, `crate::live::credentials`: these are what its form and
+/// its rows send.
 pub fn routes() -> FeatureRoutes {
     FeatureRoutes {
         // As the MCPs that choose them: the owners and administrators of the team.
         admin: Router::new()
-            .route("/credentials", get(index).post(store))
-            .route("/credentials/new", get(new))
-            .route("/credentials/{id}", put(update).delete(destroy))
-            .route("/credentials/{id}/edit", get(edit)),
+            .route("/credentials", post(store))
+            .route("/credentials/{id}", put(update).delete(destroy)),
         ..Default::default()
     }
 }
 
+/// What the list shows of a credential. Never its secret.
+#[derive(Debug, Clone)]
+pub struct CredentialRow {
+    pub id: i64,
+    pub name: String,
+    pub provider: String,
+    pub client_id: String,
+    /// The MCPs that sign in with it, by name.
+    pub mcps: Vec<String>,
+}
+
+/// How the pages name a provider.
+pub fn provider_label(provider: &str) -> &str {
+    match provider {
+        "google" => "Google",
+        other => other,
+    }
+}
+
 /// The credentials of a team as the list shows them.
-async fn rows(state: &AppState, team_id: i64) -> Result<Vec<CredentialRow>, sqlx::Error> {
+pub async fn rows(state: &AppState, team_id: i64) -> Result<Vec<CredentialRow>, sqlx::Error> {
     let db = &*state.core.db;
     let credentials = ProviderCredential::of_team(db, team_id, None).await?;
     let used: Vec<(i64, String)> = sqlx::query_as(
@@ -79,38 +102,21 @@ async fn rows(state: &AppState, team_id: i64) -> Result<Vec<CredentialRow>, sqlx
         .collect())
 }
 
-async fn credentials_response(
+/// The credential of a team an address names, with how many MCPs use it.
+pub async fn find_in_team(
     state: &AppState,
-    context: &PageContext,
-    open: Option<&CredentialForm>,
-) -> Result<Response, AppError> {
-    let team = context.current_team()?;
-    let rows = rows(state, team.id()).await?;
-    let public_app = PublicApp::of(&state.core.config);
-    Ok(page(credentials_page(
-        context,
-        &CredentialsPage {
-            rows: &rows,
-            open,
-            public_app: public_app.as_ref(),
-        },
-    )))
-}
-
-/// `GET /credentials`
-pub async fn index(
-    State(state): State<AppState>,
-    context: PageContext,
-) -> Result<Response, AppError> {
-    credentials_response(&state, &context, None).await
-}
-
-/// `GET /credentials/new`: the list with the dialog that adds one open.
-pub async fn new(
-    State(state): State<AppState>,
-    context: PageContext,
-) -> Result<Response, AppError> {
-    credentials_response(&state, &context, Some(&CredentialForm::default())).await
+    team_id: i64,
+    id: &str,
+) -> Result<Option<(ProviderCredential, usize)>, sqlx::Error> {
+    let Some(id) = credential_id(id) else {
+        return Ok(None);
+    };
+    let db = &*state.core.db;
+    let Some(credential) = ProviderCredential::find_in_team(db, team_id, id).await? else {
+        return Ok(None);
+    };
+    let used_by = credential.mcps(db).await?.len();
+    Ok(Some((credential, used_by)))
 }
 
 async fn find(
@@ -125,42 +131,43 @@ async fn find(
     })
 }
 
-/// `GET /credentials/{id}/edit`: the list with the dialog of one open.
-pub async fn edit(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Response, AppError> {
-    let Some(credential) = find(&state, &context, &id).await? else {
-        session.flash("error", NOT_FOUND);
-        return Ok(navigate(&headers, "/credentials"));
-    };
-    let used_by = credential.mcps(&*state.core.db).await?.len();
-    let form = CredentialForm::new(&credential.name, &credential.client_id)
-        .editing(credential.id, used_by);
-    credentials_response(&state, &context, Some(&form)).await
-}
-
-/// A refused form: the dialog again for the page's script, the first error
-/// as a message for a plain post.
+/// A refused form. The live screen asks as a script does, and gets the
+/// messages by field; a plain post goes back to the form, which shows them
+/// with what was typed, never the secret.
 fn refused(
-    state: &AppState,
-    context: &PageContext,
     session: &Session,
     headers: &HeaderMap,
-    form: CredentialForm,
+    input: &Map<String, Value>,
+    editing: Option<i64>,
+    errors: Vec<(String, String)>,
 ) -> Response {
-    let message = form.first_error().unwrap_or_default().to_string();
-    let public_app = PublicApp::of(&state.core.config);
-    invalid_form(
-        headers,
-        session,
-        credential_fragment(context, &form, public_app.as_ref()),
-        &message,
-        "/credentials",
-    )
+    let first = errors
+        .first()
+        .map(|(_, message)| message.clone())
+        .unwrap_or_default();
+    if is_fetch(headers) {
+        let by_field: Map<String, Value> = errors
+            .iter()
+            .rev()
+            .map(|(field, message)| (field.clone(), Value::String(message.clone())))
+            .collect();
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            [(CONTENT_TYPE, "application/json; charset=utf-8")],
+            json!({ "message": first, "errors": by_field }).to_string(),
+        )
+            .into_response();
+    }
+    let old: Map<String, Value> = ["name", "clientId"]
+        .into_iter()
+        .map(|field| (field.to_string(), Value::String(text(input, field))))
+        .collect();
+    FormState::from_errors(errors, old).flash(session);
+    session.flash("error", &first);
+    redirect_to(&match editing {
+        Some(id) => format!("/credentials/{id}/edit"),
+        None => "/credentials/new".into(),
+    })
 }
 
 fn text(input: &Map<String, Value>, field: &str) -> String {
@@ -168,11 +175,6 @@ fn text(input: &Map<String, Value>, field: &str) -> String {
         Some(Value::String(text)) => text.clone(),
         _ => String::new(),
     }
-}
-
-/// The form as it was sent, without its secret.
-fn form_of(input: &Map<String, Value>) -> CredentialForm {
-    CredentialForm::new(&text(input, "name"), &text(input, "clientId"))
 }
 
 fn validated(
@@ -205,6 +207,17 @@ fn taken(error: &sqlx::Error) -> Option<(String, String)> {
     })
 }
 
+/// Signed in and administering the team, or refused: the routes sit behind
+/// the admin layer, and the live screen calls them directly.
+fn require_admin(context: &PageContext) -> Result<(), AppError> {
+    context.current_team()?;
+    if context.is_team_admin() {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden)
+    }
+}
+
 /// `POST /credentials`
 pub async fn store(
     State(state): State<AppState>,
@@ -214,16 +227,9 @@ pub async fn store(
     headers: HeaderMap,
     Input(input): Input,
 ) -> Result<Response, AppError> {
+    require_admin(&context)?;
     let team = context.current_team()?;
-    let refuse = |errors: Vec<(String, String)>| {
-        refused(
-            &state,
-            &context,
-            &session,
-            &headers,
-            form_of(&input).with_errors(errors),
-        )
-    };
+    let refuse = |errors: Vec<(String, String)>| refused(&session, &headers, &input, None, errors);
     let payload = match validated(&CREATE_CREDENTIAL_VALIDATOR, &input)? {
         Ok(payload) => payload,
         Err(errors) => return Ok(refuse(errors)),
@@ -267,23 +273,15 @@ pub async fn update(
     Path(id): Path<String>,
     Input(input): Input,
 ) -> Result<Response, AppError> {
+    require_admin(&context)?;
     let Some(mut credential) = find(&state, &context, &id).await? else {
         session.flash("error", NOT_FOUND);
         return Ok(navigate(&headers, "/credentials"));
     };
     let db = &*state.core.db;
     let credential_id = credential.id;
-    let used_by = credential.mcps(db).await?.len();
     let refuse = |errors: Vec<(String, String)>| {
-        refused(
-            &state,
-            &context,
-            &session,
-            &headers,
-            form_of(&input)
-                .editing(credential_id, used_by)
-                .with_errors(errors),
-        )
+        refused(&session, &headers, &input, Some(credential_id), errors)
     };
     let payload = match validated(&UPDATE_CREDENTIAL_VALIDATOR, &input)? {
         Ok(payload) => payload,
@@ -339,6 +337,7 @@ pub async fn destroy(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
+    require_admin(&context)?;
     let back = |kind: &str, message: &str| {
         session.flash(kind, message);
         navigate(&headers, "/credentials")

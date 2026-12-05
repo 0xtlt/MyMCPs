@@ -76,7 +76,6 @@ impl FeatureRoutes {
 /// Every route of the app.
 pub fn all() -> FeatureRoutes {
     [
-        analytics::routes(),
         approvals::routes(),
         auth::routes(),
         backup::routes(),
@@ -85,7 +84,6 @@ pub fn all() -> FeatureRoutes {
         gateway::routes(),
         home::routes(),
         invites::routes(),
-        logs::routes(),
         mcp_tools::routes(),
         mcps::routes(),
         oauth_server::routes(),

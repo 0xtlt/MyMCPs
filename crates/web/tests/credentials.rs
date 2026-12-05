@@ -9,7 +9,7 @@ use mcps_support::*;
 use mymcps_core::Timestamp;
 use mymcps_core::models::{Mcp, McpTransport, ProviderCredential, User};
 use mymcps_web::testing::factories::{create_admin, create_mcp, create_member};
-use mymcps_web::testing::{TestApp, TestResponse};
+use mymcps_web::testing::{TestApp, TestResponse, screens};
 use serde_json::json;
 
 const CLIENT_ID: &str = "1234567890-abc.apps.googleusercontent.com";
@@ -40,6 +40,21 @@ async fn send(
         _ => app.delete(path),
     };
     request.login_as(user).csrf().form(form).send().await
+}
+
+/// The rows of the list of OAuth clients, as the text of their cells.
+fn credential_rows(page: &str) -> Vec<Vec<String>> {
+    let table = screens::element(page, "data-table", "credentials");
+    let body = &table[table.find("<tbody>").unwrap()..];
+    body.split("<tr")
+        .skip(1)
+        .map(|row| {
+            row.split("<td")
+                .skip(1)
+                .map(|cell| screens::text(&format!("<td{cell}")))
+                .collect()
+        })
+        .collect()
 }
 
 async fn credentials(app: &TestApp) -> Vec<ProviderCredential> {
@@ -334,7 +349,17 @@ async fn a_credential_in_use_is_not_deleted_and_the_page_never_shows_a_secret() 
     let path = format!("/credentials/{}", credential.id);
 
     let page = app.get("/credentials").login_as(&admin).send().await.text();
-    assert!(page.contains("Agency") && page.contains(CLIENT_ID) && page.contains(">1 MCP<"));
+    let rows = credential_rows(&page);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0][..3],
+        [
+            format!("Agency {CLIENT_ID}"),
+            "Google".into(),
+            "1 MCP".into()
+        ]
+    );
+    assert!(screens::find(&page, "data-credential", &credential.id.to_string()).is_some());
     assert!(!page.contains(SECRET));
     let edit = app
         .get(&format!("{path}/edit"))
@@ -342,7 +367,14 @@ async fn a_credential_in_use_is_not_deleted_and_the_page_never_shows_a_secret() 
         .send()
         .await
         .text();
-    assert!(edit.contains("Used by 1 MCP") && !edit.contains(SECRET));
+    // The form opens beside the list, on this credential, and never holds its secret.
+    let form = screens::element(&edit, "data-section", "credential-form");
+    assert_eq!(
+        screens::attribute(form, "data-editing"),
+        Some(credential.id.to_string().as_str())
+    );
+    assert!(screens::text(form).contains("Used by 1 MCP"));
+    assert!(!edit.contains(SECRET));
 
     let refused = send(&app, &admin, "DELETE", &path, &[]).await;
     assert_eq!(
@@ -380,12 +412,14 @@ async fn the_page_refuses_a_duplicate_and_is_only_for_admins() {
         .send()
         .await;
     assert_eq!(duplicate.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(
-        duplicate
-            .text()
-            .contains("This Client ID is already saved for this team")
-    );
     assert!(!duplicate.text().contains(SECRET));
+    // The screen reads what is wrong, field by field.
+    let answer: serde_json::Value = serde_json::from_str(&duplicate.text()).unwrap();
+    assert_eq!(
+        answer["errors"]["clientId"],
+        json!("This Client ID is already saved for this team")
+    );
+    assert!(answer["message"].is_string());
 
     let member = create_member(&app).await;
     assert_redirect(&app.get("/credentials").login_as(&member).send().await, "/");

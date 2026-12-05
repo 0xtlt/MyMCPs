@@ -54,6 +54,45 @@ impl Viewer {
         self.page.is_team_admin()
     }
 
+    /// The team, only when someone is signed in and administers it. The
+    /// socket serves every screen, so the screens an administrator alone
+    /// may see check this, not [`team`](Self::team).
+    pub fn admin_team(&self) -> Option<&Membership> {
+        self.user()?;
+        self.team().filter(|membership| membership.role.is_admin())
+    }
+
+    /// The id of [`admin_team`](Self::admin_team).
+    pub fn admin_team_id(&self) -> Option<i64> {
+        self.admin_team().map(|membership| membership.team.id)
+    }
+
+    /// [`admin_team`](Self::admin_team), read again from the database: the
+    /// handshake may be older than a change of role. For what writes.
+    pub fn admin_team_now(&self) -> Option<Membership> {
+        let user_id = self.user()?.id;
+        let team_id = self.admin_team_id()?;
+        self.block_on(mymcps_core::models::Team::membership(
+            &*self.state.core.db,
+            team_id,
+            user_id,
+        ))
+        .ok()
+        .flatten()
+        .filter(|membership| membership.role.is_admin())
+    }
+
+    /// The UTC offset of the browser (`+02:00`), from the cookie Prism's
+    /// client keeps: the zone times are shown in until a page names one.
+    pub fn browser_zone(&self) -> Option<String> {
+        crate::live::home::browser_offset(self.cookie_header.as_deref())
+    }
+
+    /// The zone of [`browser_zone`](Self::browser_zone), UTC when unknown.
+    pub fn zone(&self) -> crate::routes::analytics::Zone {
+        crate::routes::analytics::resolve_time_zone(self.browser_zone().as_deref()).1
+    }
+
     /// Runs the server's async code from a screen's thread. Never from a
     /// thread of the runtime itself: screens are not.
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {

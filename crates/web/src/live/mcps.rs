@@ -21,8 +21,9 @@ use crate::auth::{Auth, CurrentTeam};
 use crate::input::Input;
 use crate::live::bridge::{Answer, Viewer};
 use crate::live::chrome::{
-    Look, Tone, app_screen, badge, banner, card, chip, color, empty_state, icon, icon_button,
-    link_pill, mcp_status_badge, open, page_header, pill, plain_badge, show_flashes, switch, tile,
+    Look, Tone, app_screen, badge, banner, card, cell_text, chip, color, empty_state, icon,
+    icon_button, link_pill, mcp_status_badge, open, page_header, pill, plain_badge, show_flashes,
+    switch, table_heading as heading, tile,
 };
 use crate::live::viewer;
 use crate::redirect::redirect_to;
@@ -563,16 +564,6 @@ fn row_menu(
         )
 }
 
-/// What a cell holds when it has one line: cut to the width of its column.
-fn cell_text(value: impl Into<String>) -> prism::Text {
-    text(value)
-        .w_full()
-        .text_size(13.)
-        .line_height(20.)
-        .truncate()
-        .tooltip_when_truncated()
-}
-
 fn row(
     mcp: &McpView,
     viewer: &Viewer,
@@ -698,17 +689,6 @@ fn row(
         .child(cell(tools))
         .child(cell(div().flex_row().child(enabled)))
         .child(cell(actions))
-}
-
-/// The title of a column, as the pages write it (`.table th`).
-fn heading(title: &str) -> prism::Column {
-    column(
-        text(title)
-            .text_size(12.)
-            .line_height(16.)
-            .medium()
-            .text_color(color::text_secondary()),
-    )
 }
 
 fn npm_off(registry: &Registry) -> Option<Div> {

@@ -94,7 +94,7 @@ fn read(viewer: &Viewer, query: &HomeQuery) -> Result<Home, String> {
 /// The UTC offset of the browser, which Prism's client keeps in the
 /// `prism_tz` cookie (seconds east of UTC), as a zone: `+02:00`. The days of
 /// the activity chart are the viewer's even before they name their zone.
-fn browser_offset(cookie_header: Option<&str>) -> Option<String> {
+pub fn browser_offset(cookie_header: Option<&str>) -> Option<String> {
     let seconds: i32 = cookie_header?
         .split(';')
         .find_map(|pair| pair.trim().strip_prefix("prism_tz="))?

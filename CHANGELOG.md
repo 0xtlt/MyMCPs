@@ -4,6 +4,14 @@ Notable project changes are recorded here in English. Sections are organized by 
 
 ## 2026-12-05
 
+### Changed
+
+- **Dashboard**: Credentials, Approvals, Logs and Analytics are now drawn live, like Home and MCPs.
+  - The Approvals list refreshes every 10 seconds. Logs and Analytics refresh every 30 seconds while their **Live** switch is on.
+  - An OAuth client is added or edited in a panel beside the list. The details of a call open beside the logs.
+  - Wide tables scroll sideways instead of squeezing their columns.
+  - Addresses, filters and permissions are unchanged: only administrators see Credentials, Logs and Analytics.
+
 ### Fixed
 
 - **Dashboard**: Home, Sign in and MCPs, now drawn live, look like the other pages again. The sidebar shows its entries again: the list had collapsed to nothing, leaving only the logo and the footer. Each MCP's switch no longer prints "<name> enabled" next to it, and that name stays for screen readers. The MCP table keeps fixed column widths and cuts long names and endpoints with an ellipsis. Edit and the ⋯ menu button are no longer squeezed or cut off. The panel, header, toolbar, filters, menus, badges and cards use the same sizes and colours as the other pages, so moving between pages no longer shifts the layout.
