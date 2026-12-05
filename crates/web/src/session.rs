@@ -116,6 +116,11 @@ impl Session {
         self.state().flashed.get(key).cloned()
     }
 
+    /// Everything the previous request flashed.
+    pub fn flashed_values(&self) -> Map<String, Value> {
+        self.state().flashed.clone()
+    }
+
     pub fn flashed_text(&self, key: &str) -> Option<String> {
         match self.flashed(key) {
             Some(Value::String(text)) => Some(text),

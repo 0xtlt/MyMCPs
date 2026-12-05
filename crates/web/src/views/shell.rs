@@ -254,7 +254,7 @@ fn team_switcher(context: &PageContext, current: &Membership) -> Markup {
                 }
             }
             div class="menu__separator" {}
-            a class="menu__item" role="menuitem" href="/teams/new" data-dialog-open="#create-team" {
+            a class="menu__item" role="menuitem" href="/teams/new" {
                 (icon("plus")) "Create team"
             }
         }
@@ -385,11 +385,6 @@ pub fn app_page_with_head(
                     }
                 }
                 (page_overlays)
-                // The trigger of this dialog is in the sidebar, on every page.
-                // The page behind /teams/new draws it itself, open.
-                @if context.path != "/teams/new" {
-                    (crate::views::teams::create_team_dialog(context, &crate::forms::FormState::default(), false))
-                }
                 (overlays(context))
             }
         }

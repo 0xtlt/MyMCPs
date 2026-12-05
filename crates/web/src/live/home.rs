@@ -43,6 +43,9 @@ pub struct HomeScreen {
 
 /// Reads what the page shows, on the calling thread.
 fn read(viewer: &Viewer, query: &HomeQuery) -> Result<Home, String> {
+    // The account of now, never the handshake's: a socket may outlive a
+    // sign-out, a new password or a removal from the team.
+    let viewer = &viewer.current().ok_or("Sign in to see this page")?;
     let (Some(user), Some(team)) = (viewer.user(), viewer.team()) else {
         return Err("Sign in to see this page".into());
     };

@@ -8,11 +8,11 @@
 use axum::Router;
 use axum::extract::State;
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::post;
 use http::HeaderMap;
 use mymcps_core::Timestamp;
 use mymcps_core::crypto::totp;
-use mymcps_core::models::{Passkey, RecoveryCode, User};
+use mymcps_core::models::{RecoveryCode, User};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -22,10 +22,9 @@ use crate::error::AppError;
 use crate::forms::{FormState, refusal};
 use crate::input::Input;
 use crate::redirect::redirect_to;
-use crate::respond::{navigate, page};
+use crate::respond::navigate;
 use crate::routes::FeatureRoutes;
 use crate::routes::auth::{consume, signed_in_destination};
-use crate::routes::logs::uncached;
 use crate::routes::passkeys::CEREMONY_KEY;
 use crate::routes::settings::{
     AUTHENTICATOR_FORM, PasswordCheck, confirm_current_password, refuse, wrong_current_password,
@@ -34,11 +33,6 @@ use crate::session::Session;
 use crate::state::AppState;
 use crate::validators::two_factor::{
     CONFIRM_PASSWORD_VALIDATOR, ENABLE_AUTHENTICATOR_VALIDATOR, SECOND_STEP_VALIDATOR,
-};
-use crate::views::shell::PageContext;
-use crate::views::two_factor::{
-    SecondStep, authenticator_off_form, authenticator_setup_page, recovery_codes_page,
-    second_step_page,
 };
 
 /// Session key of the secret an authenticator app is being given.
@@ -54,19 +48,17 @@ const PENDING_MS: i64 = 10 * 60 * 1000;
 /// shows them once.
 const RECOVERY_CODES_KEY: &str = "recoveryCodes";
 
-const SETUP_PATH: &str = "/settings/two-factor";
-const RECOVERY_CODES_PATH: &str = "/settings/recovery-codes";
-const SECOND_STEP_PATH: &str = "/login/two-factor";
+pub(crate) const SETUP_PATH: &str = "/settings/two-factor";
+pub(crate) const RECOVERY_CODES_PATH: &str = "/settings/recovery-codes";
+pub(crate) const SECOND_STEP_PATH: &str = "/login/two-factor";
 
+/// The pages of these paths are live screens (`crate::live::two_factor`).
 pub fn routes() -> FeatureRoutes {
     FeatureRoutes {
-        guest: Router::new().route(SECOND_STEP_PATH, get(show_second_step).post(second_step)),
+        guest: Router::new().route(SECOND_STEP_PATH, post(second_step)),
         signed_in: Router::new()
-            .route(SETUP_PATH, get(setup).post(enable).delete(disable))
-            .route(
-                RECOVERY_CODES_PATH,
-                get(recovery_codes).post(renew_recovery_codes),
-            ),
+            .route(SETUP_PATH, post(enable).delete(disable))
+            .route(RECOVERY_CODES_PATH, post(renew_recovery_codes)),
         ..Default::default()
     }
 }
@@ -96,19 +88,13 @@ impl Setup {
     }
 }
 
-/// `GET /settings/two-factor`
-///
-/// The secret for the authenticator app. It stays in the session until a
-/// code proves the app has it: nothing is asked for at sign-in before that.
-pub async fn setup(
-    context: PageContext,
-    session: Session,
-    CurrentUser(user): CurrentUser,
-) -> Result<Response, AppError> {
-    if user.has_authenticator() {
-        return Ok(redirect_to("/settings"));
-    }
-    let secret = match Setup::current(&session) {
+/// The secret this browser gives the authenticator app it sets up: the
+/// one it was shown, while it may still be confirmed, else a new one. It
+/// stays in the session until a code proves the app has it: nothing is
+/// asked for at sign-in before that. (`GET /settings/two-factor` is the
+/// live screen, `crate::live::two_factor`.)
+pub(crate) fn setup_secret(session: &Session) -> String {
+    match Setup::current(session) {
         Some(setup) => setup.secret,
         None => {
             let secret = totp::generate_secret();
@@ -121,13 +107,12 @@ pub async fn setup(
             );
             secret
         }
-    };
-    Ok(uncached(page(authenticator_setup_page(
-        &context,
-        &user.email,
-        &secret,
-        &FormState::from_session(&session),
-    ))))
+    }
+}
+
+/// The secret this browser was shown, while it may still be confirmed.
+pub(crate) fn shown_secret(session: &Session) -> Option<String> {
+    Setup::current(session).map(|setup| setup.secret)
 }
 
 /// Where the browser goes once an account got an authenticator app or a
@@ -232,21 +217,12 @@ struct Confirmation {
 /// account has no passkey either: they would stand in for nothing.
 pub async fn disable(
     State(state): State<AppState>,
-    context: PageContext,
     session: Session,
     CurrentUser(mut user): CurrentUser,
     headers: HeaderMap,
     Input(input): Input,
 ) -> Result<Response, AppError> {
-    let refused = |form: FormState| {
-        refuse(
-            &headers,
-            &session,
-            AUTHENTICATOR_FORM,
-            &form,
-            authenticator_off_form(&context, &form),
-        )
-    };
+    let refused = |form: FormState| refuse(&headers, &session, AUTHENTICATOR_FORM, &form);
     let Confirmation { current_password } =
         match CONFIRM_PASSWORD_VALIDATOR.validate_as(&Value::Object(input.clone())) {
             Ok(confirmation) => confirmation,
@@ -267,30 +243,13 @@ pub async fn disable(
     Ok(navigate(&headers, "/settings"))
 }
 
-/// `GET /settings/recovery-codes`
-///
-/// The codes that were just made, this once, or the form that makes new
-/// ones.
-pub async fn recovery_codes(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    CurrentUser(user): CurrentUser,
-) -> Result<Response, AppError> {
-    let db = &*state.core.db;
-    let codes: Option<Vec<String>> = session
-        .flashed(RECOVERY_CODES_KEY)
-        .and_then(|codes| serde_json::from_value(codes).ok());
-    if codes.is_none() && !user.is_protected(db).await? {
-        return Ok(redirect_to("/settings"));
-    }
-    let left = RecoveryCode::remaining(db, user.id).await?;
-    Ok(uncached(page(recovery_codes_page(
-        &context,
-        codes.as_deref(),
-        left,
-        &FormState::from_session(&session),
-    ))))
+/// The recovery codes the previous request made, which the page shows
+/// once. (`GET /settings/recovery-codes` is the live screen.)
+pub(crate) fn flashed_recovery_codes(flashed: &Map<String, Value>) -> Option<Vec<String>> {
+    flashed
+        .get(RECOVERY_CODES_KEY)
+        .cloned()
+        .and_then(|codes| serde_json::from_value(codes).ok())
 }
 
 /// `POST /settings/recovery-codes`
@@ -395,27 +354,6 @@ pub(crate) async fn finish_sign_in(
     forget_pending_sign_in(session);
     sign_in(&state.core, session, cookies, user).await?;
     Ok(signed_in_destination(session, query))
-}
-
-/// `GET /login/two-factor`
-pub async fn show_second_step(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-) -> Result<Response, AppError> {
-    let Some((user, _)) = pending_sign_in(&state, &session).await? else {
-        return Ok(redirect_to("/login"));
-    };
-    let step = SecondStep {
-        email: &user.email,
-        authenticator: user.has_authenticator(),
-        passkeys: Passkey::count_of_user(&*state.core.db, user.id).await? > 0,
-    };
-    Ok(uncached(page(second_step_page(
-        &context,
-        step,
-        &FormState::from_session(&session),
-    ))))
 }
 
 #[derive(Deserialize)]

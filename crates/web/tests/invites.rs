@@ -14,6 +14,9 @@ use mymcps_web::testing::factories::{
     create_admin, create_admin_with, create_invite, create_mcp, create_member, create_member_with,
     create_team, join_team,
 };
+use mymcps_web::testing::screens::{
+    attribute, button, element, field_error, find, input, is_live, row, text, toasts,
+};
 use mymcps_web::testing::{TestApp, TestRequest, TestResponse};
 use serde_json::json;
 
@@ -24,6 +27,20 @@ fn from_script(request: TestRequest<'_>) -> TestRequest<'_> {
     request
         .header("x-requested-with", "fetch")
         .header("accept", "text/html")
+}
+
+/// The text of the title of the page.
+fn heading(page: &str) -> String {
+    text(element(page, "aria-level", "1"))
+}
+
+/// The dialog `name`, drawn open above the screen on the first paint.
+fn open_dialog<'a>(page: &'a str, name: &str) -> &'a str {
+    element(
+        element(page, "data-modal", "first-paint"),
+        "data-dialog",
+        name,
+    )
 }
 
 async fn invite_by_email(app: &TestApp, email: &str) -> Option<Invite> {
@@ -213,16 +230,18 @@ async fn shows_the_link_of_a_new_invite_once() {
         .send()
         .await
         .text();
-    assert!(page.contains("<dialog class=\"dialog dialog--sm\" id=\"invite-created\" aria-labelledby=\"invite-created-title\" data-open>"));
-    assert!(page.contains("Send this one-time join link to new-member@example.com"));
-    assert!(page.contains(&format!(
-        "<span class=\"copy-field__value\" id=\"invite-link\">{link}</span>"
-    )));
+    let dialog = open_dialog(&page, "invite-created");
+    assert!(text(dialog).contains("Send this one-time join link to new-member@example.com"));
+    assert_eq!(
+        text(element(dialog, "data-copy-field", "invite-link")),
+        link
+    );
+    assert!(button(dialog, "Copy link").is_some());
     // The dialog says it: no toast besides.
-    assert!(!page.contains("<p class=\"toast__message\">Invite created</p>"));
+    assert_eq!(toasts(&page), "");
 
     let later = app.get("/team").login_as(&admin).send().await.text();
-    assert!(!later.contains("id=\"invite-created\""));
+    assert!(find(&later, "data-dialog", "invite-created").is_none());
     assert!(
         later.contains(&format!("data-copy=\"{link}\"")),
         "the link stays in the list"
@@ -241,19 +260,15 @@ async fn answers_the_create_invite_dialog_of_the_page_script() {
         .send()
         .await;
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let form = refused.text();
-    assert!(form.starts_with("<form method=\"post\" action=\"/invites\" data-async>"));
-    assert!(form.contains("name=\"_csrf\""));
-    assert!(form.contains("value=\"not an email\""));
-    assert!(form.contains("aria-invalid=\"true\" aria-describedby=\"invite-email-error\""));
-    assert!(form.contains(
-        "<p class=\"field__error\" id=\"invite-email-error\">The email field must be a valid email address</p>"
-    ));
-    assert!(
-        !form.contains("autofocus"),
-        "the invalid field takes the focus"
+    assert_eq!(refused.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        refused.json(),
+        json!({
+            "message": "The email field must be a valid email address",
+            "errors": { "email": "The email field must be a valid email address" },
+        })
     );
-    // Nothing is left for the next page: the script put the form in place.
+    // Nothing is left for the next page: the script shows what was refused.
     assert!(refused.flashed("errors").is_none() && refused.flashed("error").is_none());
 
     let created = from_script(app.post("/invites"))
@@ -299,20 +314,20 @@ async fn reopens_the_create_invite_dialog_after_a_refused_plain_post() {
         .send()
         .await
         .text();
-    assert!(page.contains(
-        "id=\"create-invite\" aria-labelledby=\"create-invite-title\" data-dialog-reset data-open>"
-    ));
-    assert!(page.contains(
-        "<p class=\"field__error\" id=\"invite-email-error\">The email field must be defined</p>"
-    ));
+    let dialog = open_dialog(&page, "create-invite");
+    assert_eq!(
+        field_error(dialog, "Email").as_deref(),
+        Some("The email field must be defined")
+    );
+    assert!(input(dialog, "Email").contains("value=\"\""));
     // Said once, under the field.
-    assert!(!page.contains("<p class=\"toast__message\">The email field must be defined</p>"));
+    assert_eq!(toasts(&page), "");
+    assert_eq!(page.matches("The email field must be defined").count(), 1);
 
     let untouched = app.get("/team").login_as(&admin).send().await.text();
-    assert!(untouched.contains(
-        "id=\"create-invite\" aria-labelledby=\"create-invite-title\" data-dialog-reset>"
-    ));
-    assert!(!untouched.contains("field__error"));
+    assert!(find(&untouched, "data-dialog", "create-invite").is_none());
+    assert!(find(&untouched, "data-action", "create-invite").is_some());
+    assert!(find(&untouched, "data-field-error", "").is_none());
 }
 
 #[tokio::test]
@@ -343,58 +358,64 @@ async fn lists_members_and_invites() {
     let response = app.get("/team").login_as(&admin).send().await;
     assert_eq!(response.status, StatusCode::OK);
     let page = response.text();
+    assert!(is_live(&page));
     assert!(page.contains("<title>Team · MyMCPs</title>"));
-    assert!(page.contains("<h1 class=\"page-header__title\">Root Team</h1>"));
+    assert_eq!(heading(&page), "Root Team");
     assert!(page.contains("You are an admin of this team: you manage its MCPs and its members."));
-    assert!(page.contains("<a class=\"nav-item\" href=\"/team\" aria-current=\"page\">"));
+    assert_eq!(
+        attribute(element(&page, "data-nav", "team"), "aria-current"),
+        Some("page")
+    );
     assert!(page.contains("2 people work in this team"));
 
     // The administrator, with their name; they cannot remove themselves.
-    assert!(page.contains("<span class=\"cell-title\">Test User</span><span class=\"cell-sub cell-sub--secondary\">admin@example.com</span>"));
-    assert!(page.contains("<span class=\"badge badge--no-dot\">Admin</span>"));
-    assert!(page.contains("<td class=\"cell-end cell-tertiary\">You</td>"));
-    assert!(!page.contains(&format!("action=\"/members/{}?_method=DELETE\"", admin.id)));
-    // A member without a name goes by their email.
-    assert!(page.contains("<span class=\"cell-title\">member@example.com</span></div>"));
-    assert!(page.contains("<span class=\"badge badge--no-dot\">Member</span>"));
-    assert!(page.contains(&format!(
-        "action=\"/members/{}?_method=DELETE\" data-confirm=\"member@example.com loses access to Root Team.",
-        member.id
-    )));
-    assert!(page.contains("data-confirm-title=\"Remove member@example.com?\""));
-    // An administrator gives the roles up to their own, and not the one above.
-    for (role, offered) in [("member", true), ("admin", true), ("owner", false)] {
-        let field = format!("<input type=\"hidden\" name=\"role\" value=\"{role}\">");
-        assert_eq!(page.contains(&field), offered, "{role}");
-    }
-    assert!(page.contains(&format!("action=\"/members/{}?_method=PATCH\"", member.id)));
+    let members = element(&page, "data-section", "members");
+    let own = row(members, "data-member", "admin@example.com");
+    assert!(
+        text(own).starts_with("TU Test User admin@example.com Admin "),
+        "{}",
+        text(own)
+    );
+    assert!(text(own).ends_with(" You"));
+    assert!(find(own, "data-action", "member-menu").is_none());
+    // A member without a name goes by their email, said once.
+    let theirs = row(members, "data-member", "member@example.com");
+    assert_eq!(text(theirs).matches("member@example.com").count(), 1);
+    assert!(text(theirs).contains("member@example.com Member "));
+    // An administrator gives the roles up to their own, and not the one
+    // above, or takes the member out of the team: the menu of the row,
+    // which the client opens.
+    let menu = element(theirs, "data-action", "member-menu");
+    assert_eq!(attribute(menu, "data-roles"), Some("admin,member"));
+    assert_eq!(
+        attribute(menu, "aria-label"),
+        Some("Actions for member@example.com")
+    );
     // The form that renames the team, and no way to delete it: that is for an owner.
-    assert!(page.contains("action=\"/team?_method=PATCH\""));
-    assert!(page.contains(
-        "id=\"team-name\" name=\"name\" type=\"text\" autocomplete=\"off\" value=\"Root Team\""
-    ));
+    let general = element(&page, "data-section", "general");
+    assert!(input(general, "Name").contains("value=\"Root Team\""));
+    assert!(find(general, "data-action", "save-team").is_some());
     assert!(!page.contains("Danger zone"));
+    assert!(find(&page, "data-action", "delete-team").is_none());
 
     // Each invite with its status; only a pending one has a link to copy.
-    for (email, badge) in [
-        (
-            "pending@example.com",
-            "<span class=\"badge badge--info\">Pending</span>",
-        ),
-        (
-            "accepted@example.com",
-            "<span class=\"badge badge--success\">Accepted</span>",
-        ),
-        (
-            "expired@example.com",
-            "<span class=\"badge\">Expired</span>",
-        ),
+    let invites = element(&page, "data-section", "invites");
+    for (email, status) in [
+        ("pending@example.com", "Pending"),
+        ("accepted@example.com", "Accepted"),
+        ("expired@example.com", "Expired"),
     ] {
-        assert!(
-            page.contains(&format!("<td class=\"cell-strong\">{email}</td>")),
+        let row = row(invites, "data-invite", email);
+        assert!(text(row).contains(&format!(" {status}")), "{email}");
+        assert_eq!(
+            attribute(element(row, "data-action", "invite-menu"), "aria-label"),
+            Some(format!("More actions for {email}").as_str())
+        );
+        assert_eq!(
+            button(row, "Copy link").is_some(),
+            status == "Pending",
             "{email}"
         );
-        assert!(page.contains(badge), "{badge}");
     }
     assert!(page.contains(&format!(
         "data-copy=\"http://localhost:3333/invite/{}\"",
@@ -403,18 +424,10 @@ async fn lists_members_and_invites() {
     for other in [&accepted, &expired] {
         assert!(!page.contains(&other.token));
     }
-    for invite in [&pending, &accepted, &expired] {
-        assert!(page.contains(&format!("action=\"/invites/{}?_method=DELETE\"", invite.id)));
-    }
-    assert!(
-        page.contains("data-confirm=\"The join link sent to pending@example.com stops working.\"")
-    );
 
-    // Every form of the page carries the CSRF token.
-    assert_eq!(
-        page.matches("<form ").count(),
-        page.matches("name=\"_csrf\"").count()
-    );
+    // No form posts anywhere: every change goes over the socket.
+    assert!(!page.contains("<form "));
+    assert!(!page.contains("name=\"_csrf\""));
 }
 
 #[tokio::test]
@@ -444,13 +457,15 @@ async fn renders_dates_day_first() {
         .unwrap();
 
     let page = app.get("/team").login_as(&admin).send().await.text();
-    // To the minute in the tables, the day alone in the lists of a phone.
-    // The script rewrites both in the viewer's time zone.
-    let to_the_minute = "<td class=\"cell-secondary\"><time datetime=\"2035-09-06T11:13:52.000Z\" data-format=\"minute\">06/09/2035, 11:13</time></td>";
-    assert_eq!(page.matches(to_the_minute).count(), 2);
-    assert!(page.contains(
-        "As member · expires <time datetime=\"2035-09-06T11:13:52.000Z\" data-format=\"date\">06/09/2035</time>"
-    ));
+    // To the minute in the tables, in the viewer's time zone (UTC until
+    // their browser says which).
+    let members = element(&page, "data-section", "members");
+    assert!(text(row(members, "data-member", &member.email)).contains(" 06/09/2035, 11:13"));
+    let invites = element(&page, "data-section", "invites");
+    assert!(
+        text(row(invites, "data-invite", "day-first@example.com")).contains(" 06/09/2035, 11:13")
+    );
+    assert_eq!(text(&page).matches("06/09/2035, 11:13").count(), 2);
 }
 
 #[tokio::test]
@@ -460,9 +475,15 @@ async fn says_so_when_there_is_no_invite() {
     let page = app.get("/team").login_as(&admin).send().await.text();
 
     assert!(page.contains("1 person works in this team"));
-    assert!(page.contains("<p class=\"empty-state__title\">No invites yet</p>"));
-    assert!(page.contains("Create an invite link to add someone to this team."));
-    assert!(page.contains("data-dialog-open=\"#create-invite\""));
+    let invites = text(element(&page, "data-section", "invites"));
+    assert_eq!(
+        invites,
+        "Invites One-time join links to this team, valid for 7 days No invites yet Create an invite link to add someone to this team."
+    );
+    assert_eq!(
+        text(element(&page, "data-action", "create-invite")),
+        "Create invite"
+    );
 }
 
 #[tokio::test]
@@ -597,20 +618,23 @@ async fn shows_the_form_behind_an_invite_link() {
     let response = app.get(&path).send().await;
     assert_eq!(response.status, StatusCode::OK);
     let page = response.text();
+    assert!(is_live(&page));
     assert!(page.contains("<title>Join MyMCPs · MyMCPs</title>"));
-    assert!(
-        page.contains("<h1 class=\"auth-card__title\" id=\"invite-title\">Join Root Team</h1>")
-    );
-    assert!(page.contains("You were invited as invited@example.com"));
-    assert!(page.contains(&format!(
-        "<form class=\"form\" method=\"post\" action=\"{path}\">"
-    )));
-    assert!(page.contains("name=\"_csrf\""));
-    for field in ["fullName", "password", "passwordConfirmation"] {
-        assert!(page.contains(&format!("name=\"{field}\"")), "{field}");
+    let screen = element(&page, "data-screen", "invite");
+    assert_eq!(heading(screen), "Join Root Team");
+    assert!(text(screen).contains("You were invited as invited@example.com"));
+    let fields = element(screen, "data-form", "account");
+    for label in ["Full name", "Password", "Confirm password"] {
+        assert!(input(fields, label).contains("value=\"\""), "{label}");
     }
+    assert!(input(fields, "Password").contains("autocomplete=\"new-password\""));
+    assert_eq!(
+        text(element(screen, "data-action", "submit")),
+        "Create account"
+    );
     // The email comes from the invite.
-    assert!(!page.contains("name=\"email\""));
+    assert!(!page.contains("aria-label=\"Email\""));
+    assert!(!page.contains("<form "));
 
     // The invite is for one address: someone signed in with another is
     // told so, and does not join.
@@ -663,19 +687,20 @@ async fn sends_an_invite_form_back_with_what_is_wrong() {
         .send()
         .await
         .text();
-    assert!(page.contains(
-        "<p class=\"banner__title\">The password field must have at least 8 characters</p>"
-    ));
-    assert!(page.contains(
-        "<p class=\"field__error\" id=\"password-error\">The password field must have at least 8 characters</p>"
-    ));
-    assert!(page.contains("value=\"Invited Member\""));
+    let fields = element(&page, "data-form", "account");
+    assert!(
+        text(element(fields, "role", "alert"))
+            .contains("The password field must have at least 8 characters")
+    );
+    assert_eq!(
+        field_error(fields, "Password").as_deref(),
+        Some("The password field must have at least 8 characters")
+    );
+    assert!(input(fields, "Full name").contains("value=\"Invited Member\""));
+    for label in ["Password", "Confirm password"] {
+        assert!(input(fields, label).contains("value=\"\""), "{label}");
+    }
     assert!(!page.contains("short") && !page.contains("different"));
-    // The field to correct takes the focus.
-    assert!(page.contains(
-        "id=\"password\" name=\"password\" type=\"password\" autocomplete=\"new-password\" autofocus aria-invalid=\"true\""
-    ));
-    assert_eq!(page.matches(" autofocus").count(), 1);
     assert_eq!(count(&app, "select count(*) from `users`").await, 1);
     let untouched = Invite::find(&*app.core.db, invite.id)
         .await
@@ -740,10 +765,15 @@ async fn an_invite_for_an_address_that_has_an_account_is_accepted_by_signing_in(
     let page = app.get(&path).session(signed_in.session()).send().await;
     assert_eq!(page.status, StatusCode::OK);
     let page = page.text();
-    assert!(page.contains("<h1 class=\"auth-card__title\" id=\"invite-title\">Join Research</h1>"));
+    assert_eq!(heading(&page), "Join Research");
     assert!(page.contains("You were invited as taken@example.com, to join this team as admin."));
-    assert!(page.contains(">Join team</button>"));
-    assert!(!page.contains("name=\"password\""));
+    let join = element(&page, "data-form", "join");
+    assert_eq!(text(element(join, "data-action", "join")), "Join team");
+    assert_eq!(
+        attribute(element(join, "href", "/"), "aria-label"),
+        Some("Not now")
+    );
+    assert!(!page.contains("aria-label=\"Password\""));
 
     let joined = app
         .post(&path)
@@ -908,7 +938,7 @@ async fn removing_a_member_revokes_their_tokens_and_keeps_their_account() {
 
     // They are still signed in, and no longer see the team.
     let home = app.get("/team").login_as(&member).send().await.text();
-    assert!(home.contains("<h1 class=\"page-header__title\">Elsewhere</h1>"));
+    assert_eq!(heading(&home), "Elsewhere");
     assert!(!home.contains("Root Team"));
 }
 
@@ -960,10 +990,7 @@ async fn an_admin_can_remove_another_admin() {
     // The account they keep had no other team: it gets its personal one.
     let page = app.get("/team").login_as(&other).send().await;
     assert_eq!(page.status, StatusCode::OK);
-    assert!(
-        page.text()
-            .contains("<h1 class=\"page-header__title\">Test User's Team</h1>")
-    );
+    assert_eq!(heading(&page.text()), "Test User's Team");
 }
 
 // --- route params: lookups ---
@@ -1028,10 +1055,12 @@ async fn shows_the_warning_and_omits_invite_links_without_a_public_url() {
     let response = app.get("/team").login_as(&admin).send().await;
     assert_eq!(response.status, StatusCode::OK);
     let page = response.text();
-    assert!(page.contains("<p class=\"banner__title\">Set APP_URL to enable public links</p>"));
-    assert!(page.contains(
-        "<button type=\"button\" class=\"button\" disabled title=\"Set APP_URL to enable public links\">Copy link</button>"
+    assert!(text(&page).contains(
+        "Set APP_URL to enable public links Define APP_URL as this instance’s public HTTPS origin, then redeploy."
     ));
+    let copy = button(element(&page, "data-section", "invites"), "Copy link").unwrap();
+    assert!(copy.contains("aria-disabled=\"true\""));
+    assert!(copy.contains("Set APP_URL to enable public links"));
     assert!(!page.contains("data-copy="));
     assert!(!page.contains(&invite.token));
 
@@ -1044,8 +1073,8 @@ async fn shows_the_warning_and_omits_invite_links_without_a_public_url() {
         .send()
         .await
         .text();
-    assert!(!page.contains("id=\"invite-created\""));
-    assert!(page.contains("<p class=\"toast__message\">Invite created</p>"));
+    assert!(find(&page, "data-dialog", "invite-created").is_none());
+    assert!(toasts(&page).contains("Invite created"));
 }
 
 #[tokio::test]

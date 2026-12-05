@@ -87,6 +87,8 @@ impl Choice {
 /// Sends a decision through `POST /approvals/{id}`, as the page script
 /// did, and reads back what it flashed: its message, or its error.
 fn decide(viewer: &Viewer, id: &str, choice: Choice) -> Option<Result<String, String>> {
+    // The account of now decides, never the handshake's.
+    let viewer = &viewer.current()?;
     let user = viewer.user()?.clone();
     let browser = viewer.browser();
     let auth = Auth {
@@ -174,6 +176,9 @@ pub struct ApprovalsScreen {
 type Lists = (Vec<ApprovalView>, Vec<ApprovalView>);
 
 fn read_lists(viewer: &Viewer) -> Result<Lists, String> {
+    // The account of now, never the handshake's: a socket may outlive a
+    // sign-out, a new password or a removal from the team.
+    let viewer = &viewer.current().ok_or("Sign in to see this page")?;
     let (Some(user), Some(team)) = (viewer.user(), viewer.team()) else {
         return Err("Sign in to see this page".into());
     };
@@ -503,6 +508,9 @@ pub struct ApprovalScreen {
 }
 
 fn read_detail(viewer: &Viewer, link: &str) -> Result<Option<ApprovalDetail>, String> {
+    // The account of now, never the handshake's: a socket may outlive a
+    // sign-out, a new password or a removal from the team.
+    let viewer = &viewer.current().ok_or("Sign in to see this page")?;
     let (Some(user), Some(team)) = (viewer.user(), viewer.team()) else {
         return Err("Sign in to see this page".into());
     };

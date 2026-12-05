@@ -4,7 +4,7 @@
 use axum::Router;
 use axum::extract::{OriginalUri, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::post;
 use http::header::RETRY_AFTER;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use mymcps_core::client_ip::rate_limit_client_key;
@@ -20,7 +20,6 @@ use crate::error::AppError;
 use crate::forms::{FormState, refusal};
 use crate::input::Input;
 use crate::redirect::{redirect_back, redirect_to, with_query};
-use crate::respond::page;
 use crate::routes::FeatureRoutes;
 use crate::routes::two_factor::{begin_second_step, forget_pending_sign_in};
 use crate::session::Session;
@@ -29,16 +28,15 @@ use crate::validators::session::{
     APPROVAL_RETURN_TO_VALIDATOR, INVITE_RETURN_TO_VALIDATOR, OAUTH_RETURN_TO_VALIDATOR,
 };
 use crate::validators::user::{LOGIN_VALIDATOR, ONBOARDING_VALIDATOR, REGISTER_VALIDATOR};
-use crate::views::auth::{onboarding_page, register_page};
-use crate::views::shell::PageContext;
 
+/// `GET /signup` and `GET /onboarding` are live screens (`crate::live::auth`).
 pub fn routes() -> FeatureRoutes {
     FeatureRoutes {
         guest: Router::new()
             .route("/login", post(login))
-            .route("/signup", get(show_register).post(register)),
+            .route("/signup", post(register)),
         signed_in: Router::new().route("/logout", post(logout)),
-        first_run: Router::new().route("/onboarding", get(show_onboarding).post(onboarding)),
+        first_run: Router::new().route("/onboarding", post(onboarding)),
         ..Default::default()
     }
 }
@@ -163,24 +161,18 @@ pub(crate) const INVITE_RETURN_TO_KEY: &str = "inviteReturnTo";
 
 const REGISTRATION_DISABLED: &str = "Registration is disabled on this instance";
 
-/// `GET /signup`
-///
-/// The sign-up page, while those who run the instance let anyone register.
-/// Otherwise an invite is the only way in, and the page is the sign-in one.
-/// (`/register` is where MCP clients register with the OAuth server.)
-pub async fn show_register(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    OriginalUri(uri): OriginalUri,
-) -> Result<Response, AppError> {
-    if !InstanceSetting::registration_enabled(&*state.core.db).await? {
-        return Ok(redirect_to(&with_query("/login", uri.query())));
+/// While those who run the instance let nobody register, an invite is the
+/// only way in: `GET /signup` is then the sign-in page, with the query
+/// string of the request. (`/register` is where MCP clients register with
+/// the OAuth server.)
+pub(crate) async fn registration_closed(
+    state: &AppState,
+    uri: &http::Uri,
+) -> Result<Option<Response>, AppError> {
+    if InstanceSetting::registration_enabled(&*state.core.db).await? {
+        return Ok(None);
     }
-    Ok(page(register_page(
-        &context,
-        &FormState::from_session(&session),
-    )))
+    Ok(Some(redirect_to(&with_query("/login", uri.query()))))
 }
 
 #[derive(Deserialize)]
@@ -276,14 +268,6 @@ pub async fn logout(
     user.invalidate_sessions(&*state.core.db).await?;
     sign_out(&state.core, &session, &cookies).await?;
     Ok(redirect_to(&with_query("/login", uri.query())))
-}
-
-/// `GET /onboarding`
-pub async fn show_onboarding(context: PageContext, session: Session) -> Response {
-    page(onboarding_page(
-        &context,
-        &FormState::from_session(&session),
-    ))
 }
 
 #[derive(Deserialize)]

@@ -46,8 +46,7 @@ use crate::routes::settings::{
 use crate::session::Session;
 use crate::state::AppState;
 use crate::validators::backup::{EXPORT_BACKUP_VALIDATOR, IMPORT_BACKUP_VALIDATOR};
-use crate::views::auth::import_page;
-use crate::views::settings::backup_form;
+use crate::views::backup::import_page;
 use crate::views::shell::PageContext;
 
 const IMPORT_PATH: &str = "/onboarding/import";
@@ -171,21 +170,12 @@ fn download(export: Export) -> Result<Response, AppError> {
 /// administrator types the password of the account again.
 pub async fn export(
     State(state): State<AppState>,
-    context: PageContext,
     session: Session,
     CurrentUser(user): CurrentUser,
     headers: HeaderMap,
     Input(input): Input,
 ) -> Result<Response, AppError> {
-    let refused = |form: FormState| {
-        refuse(
-            &headers,
-            &session,
-            BACKUP_FORM,
-            &form,
-            backup_form(&context, &form),
-        )
-    };
+    let refused = |form: FormState| refuse(&headers, &session, BACKUP_FORM, &form);
 
     let request: ExportRequest =
         match EXPORT_BACKUP_VALIDATOR.validate_as(&Value::Object(input.clone())) {

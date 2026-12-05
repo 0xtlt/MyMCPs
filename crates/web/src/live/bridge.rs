@@ -33,6 +33,9 @@ pub struct Viewer {
     pub page: PageContext,
     /// The form the previous request sent back with its errors, flashed.
     pub form: FormState,
+    /// Everything the previous request flashed: which dialog a refused form
+    /// belongs to, the invite just created, recovery codes shown once.
+    pub flashed: Map<String, Value>,
     /// The browser's session as the request carried it.
     pub session: Map<String, Value>,
     pub cookie_header: Option<String>,
@@ -70,16 +73,48 @@ impl Viewer {
     /// [`admin_team`](Self::admin_team), read again from the database: the
     /// handshake may be older than a change of role. For what writes.
     pub fn admin_team_now(&self) -> Option<Membership> {
-        let user_id = self.user()?.id;
-        let team_id = self.admin_team_id()?;
-        self.block_on(mymcps_core::models::Team::membership(
-            &*self.state.core.db,
-            team_id,
-            user_id,
-        ))
-        .ok()
-        .flatten()
-        .filter(|membership| membership.role.is_admin())
+        self.current()?.admin_team().cloned()
+    }
+
+    /// The viewer as the database has them now. The socket handshake is
+    /// read once, and a socket may stay open for hours: a screen built or
+    /// an action run later reads the account again.
+    ///
+    /// `None` once the snapshot no longer holds: the account is gone, its
+    /// sessions were ended (a sign-out elsewhere, a new password: the
+    /// `session_version` moved on), or it left the team it works in. The
+    /// page of the path then answers through its guards. A visitor has
+    /// nothing to read again.
+    pub fn current(&self) -> Option<Viewer> {
+        let Some(snapshot) = self.user() else {
+            return Some(self.clone());
+        };
+        let db = &*self.state.core.db;
+        let (user, teams) = self.block_on(async {
+            let user = User::find(db, snapshot.id).await.ok().flatten()?;
+            let teams = mymcps_core::models::Team::memberships(db, user.id)
+                .await
+                .ok()?;
+            Some((user, teams))
+        })?;
+        if user.session_version != snapshot.session_version {
+            return None;
+        }
+        let team = match self.team() {
+            Some(working_in) => Some(
+                teams
+                    .iter()
+                    .find(|membership| membership.team.id == working_in.team.id)?
+                    .clone(),
+            ),
+            None => None,
+        };
+        let mut fresh = self.clone();
+        fresh.page.super_admin = user.is_super_admin;
+        fresh.page.user = Some(user);
+        fresh.page.teams = teams;
+        fresh.page.team = team;
+        Some(fresh)
     }
 
     /// The UTC offset of the browser (`+02:00`), from the cookie Prism's

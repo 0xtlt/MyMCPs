@@ -16,18 +16,26 @@
 //! no other site can drive a screen: that is the CSRF check of the socket.
 //!
 //! The other pages are still drawn by `crate::views` (maud): their links
-//! load them as pages. The screens are `/`, `/login`, `/mcps`,
+//! load them as pages. The screens are `/`, `/login`, `/mcps`, the settings,
+//! the team, the users, the screens before sign-in,
 //! `/credentials`, `/approvals`, `/logs` and `/analytics` (see [`is_screen`]).
 
 pub mod analytics;
 pub mod approvals;
+pub mod auth;
 pub mod bridge;
 pub mod chrome;
 pub mod credentials;
 pub mod home;
+pub mod invites;
+pub mod kit;
 pub mod login;
 pub mod logs;
 pub mod mcps;
+pub mod oauth;
+pub mod settings;
+pub mod teams;
+pub mod two_factor;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,6 +67,10 @@ pub const SCREENS: &[&str] = &[
     "/",
     "/login",
     "/mcps",
+    "/settings",
+    "/team",
+    "/teams/new",
+    "/users",
     "/credentials",
     "/credentials/new",
     "/approvals",
@@ -97,6 +109,21 @@ pub fn web_app(state: &AppState) -> WebApp {
             .route("/", home::build)
             .route("/login", login::build)
             .route("/mcps", mcps::build)
+            .route("/settings", settings::build)
+            .route("/settings/passkeys/:id/delete", settings::build)
+            .route("/settings/two-factor", two_factor::setup)
+            .route("/settings/recovery-codes", two_factor::recovery_codes)
+            .route("/login/two-factor", two_factor::second_step)
+            .route("/onboarding", auth::onboarding)
+            .route("/signup", auth::signup)
+            .route("/invite/:token", invites::build)
+            .route("/authorize", oauth::build)
+            .route("/team", teams::team)
+            .route("/teams/new", teams::new_team)
+            .route("/users", teams::users)
+            .route("/users/:id/super-admin", teams::users)
+            .route("/users/:id/protection", teams::users)
+            .route("/users/:id/delete", teams::users)
             .route("/credentials", credentials::build)
             .route("/credentials/new", credentials::build_new)
             .route("/credentials/:id/edit", credentials::build_edit)
@@ -157,6 +184,11 @@ fn prism_route(state: &AppState) -> MethodRouter<AppState> {
         .layer(from_fn_with_state(state.clone(), context_layer))
 }
 
+/// `/users/{id}/<dialog>`: the Users screen, once the account is found.
+fn users_dialog(state: &AppState) -> MethodRouter<AppState> {
+    prism_route(state).layer(from_fn_with_state(state.clone(), teams::find_user))
+}
+
 /// The screens, each in the group of the page it replaces, plus the socket
 /// and Prism's own files.
 pub fn routes(state: &AppState) -> FeatureRoutes {
@@ -166,23 +198,74 @@ pub fn routes(state: &AppState) -> FeatureRoutes {
         // session, no CSRF token (the cookie ticket checks its origin and
         // its browser itself).
         machine: axum::Router::new().route_service("/_prism/{*path}", prism),
-        // Anyone may open the socket once the instance is set up: each
-        // screen checks who is looking, as the guards of its page do.
-        open: axum::Router::new().route("/ws", prism_route(state)).route(
-            "/approvals/{id}",
-            prism_route(state).layer(from_fn_with_state(
-                state.clone(),
-                crate::routes::approvals::open_link,
-            )),
-        ),
-        guest: axum::Router::new().route("/login", prism_route(state)),
+        // Anyone may open the socket, before the setup too (for
+        // `/onboarding`): each screen checks who is looking, as the guards
+        // of its page do.
+        anytime: axum::Router::new().route("/ws", prism_route(state)),
+        open: axum::Router::new()
+            .route(
+                "/invite/{token}",
+                prism_route(state).layer(from_fn_with_state(state.clone(), invites::check_invite)),
+            )
+            .route(
+                "/authorize",
+                prism_route(state).layer(from_fn_with_state(
+                    state.clone(),
+                    oauth::check_authorization,
+                )),
+            )
+            .route(
+                "/approvals/{id}",
+                prism_route(state).layer(from_fn_with_state(
+                    state.clone(),
+                    crate::routes::approvals::open_link,
+                )),
+            ),
+        first_run: axum::Router::new().route("/onboarding", prism_route(state)),
+        guest: axum::Router::new()
+            .route("/login", prism_route(state))
+            .route(
+                "/login/two-factor",
+                prism_route(state).layer(from_fn_with_state(
+                    state.clone(),
+                    two_factor::check_second_step,
+                )),
+            )
+            .route(
+                "/signup",
+                prism_route(state)
+                    .layer(from_fn_with_state(state.clone(), auth::check_registration)),
+            ),
         signed_in: axum::Router::new()
             .route("/", prism_route(state))
             .route(
                 "/mcps",
                 prism_route(state).layer(from_fn_with_state(state.clone(), mcps::reopen_editing)),
             )
+            .route("/settings", prism_route(state))
+            .route(
+                "/settings/passkeys/{id}/delete",
+                prism_route(state).layer(from_fn_with_state(state.clone(), settings::find_passkey)),
+            )
+            .route(
+                "/settings/two-factor",
+                prism_route(state).layer(axum::middleware::from_fn(two_factor::prepare_setup)),
+            )
+            .route(
+                "/settings/recovery-codes",
+                prism_route(state).layer(from_fn_with_state(
+                    state.clone(),
+                    two_factor::check_recovery_codes,
+                )),
+            )
+            .route("/team", prism_route(state))
+            .route("/teams/new", prism_route(state))
             .route("/approvals", prism_route(state)),
+        super_admin: axum::Router::new()
+            .route("/users", prism_route(state))
+            .route("/users/{id}/super-admin", users_dialog(state))
+            .route("/users/{id}/protection", users_dialog(state))
+            .route("/users/{id}/delete", users_dialog(state)),
         admin: axum::Router::new()
             .route("/credentials", prism_route(state))
             .route("/credentials/new", prism_route(state))
@@ -247,6 +330,7 @@ pub async fn context_layer(
         runtime: tokio::runtime::Handle::current(),
         page,
         form: FormState::from_session(&session),
+        flashed: session.flashed_values(),
         session: session.snapshot(),
         cookie_header: parts
             .headers
@@ -317,7 +401,12 @@ mod tests {
         assert!(!is_screen("/credentials/x/edit"));
         assert!(!is_screen("/approvals/a/b"));
         assert!(!is_screen("/mcps/new"));
-        assert!(!is_screen("/settings"));
+        assert!(is_screen("/settings"));
+        assert!(is_screen("/team"));
+        assert!(is_screen("/users"));
+        // Screens behind a gate of their own load as pages.
+        assert!(!is_screen("/users/7/delete"));
+        assert!(!is_screen("/settings/two-factor"));
     }
 
     #[test]

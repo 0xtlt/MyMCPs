@@ -55,6 +55,25 @@ impl FormState {
         Self::new(&ValidationError::single(field, "invalid", message), input)
     }
 
+    /// Another field refused, after the others.
+    pub fn and(mut self, field: &str, message: &str) -> Self {
+        if !self.errors.iter().any(|(name, _)| name == field) {
+            self.errors.push((field.to_string(), message.to_string()));
+        }
+        self
+    }
+
+    /// What a script or a live screen gets back: the first message, and
+    /// the message of each field (`{"message": …, "errors": {…}}`).
+    pub fn to_json(&self) -> Value {
+        let errors: Map<String, Value> = self
+            .errors
+            .iter()
+            .map(|(field, message)| (field.clone(), Value::String(message.clone())))
+            .collect();
+        serde_json::json!({ "message": self.first_error(), "errors": errors })
+    }
+
     /// A refusal a handler wrote itself: its messages by field, and what
     /// may be shown again of what was sent (never a secret).
     pub fn from_errors(errors: Vec<(String, String)>, old: Map<String, Value>) -> Self {
