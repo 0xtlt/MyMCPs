@@ -11,13 +11,13 @@ use mymcps_core::models::{
 };
 use prism::prelude::*;
 use prism::ui;
-use prism::{Div, Params, RequestKind};
+use prism::{Div, Menu, MenuItem, Params, RequestKind};
 use serde_json::{Map, Value};
 
 use crate::live::bridge::Viewer;
 use crate::live::chrome::{
-    Tone, app_screen, badge, card, card_header, choice, color, link_button, link_to,
-    mcp_status_badge, page_header, show_flashes, token_state_badge,
+    Look, Tone, app_screen, badge, card, card_header, chip, color, empty_state, icon, link_pill,
+    link_to, mcp_status_badge, page_header, plain_badge, show_flashes, tile, token_state_badge,
 };
 use crate::live::viewer;
 use crate::routes::analytics::resolve_time_zone;
@@ -223,22 +223,41 @@ pub fn relative(at: Timestamp, now: Timestamp) -> String {
     }
 }
 
-fn kpi(label: &str, value: Option<String>, footer: String) -> Div {
+/// How a KPI card's sentence starts (`.kpi__footer`): a growth is a chip,
+/// a plain count a word of the sentence.
+enum Lead {
+    Growth(i64),
+    Count(i64),
+    None,
+}
+
+/// A KPI card (`.kpi`): what it counts, the figure, and a sentence.
+fn kpi(label: &str, value: Option<String>, lead: Lead, footer: &str) -> Div {
     let empty = value.is_none();
+    let sentence = text(footer.to_string())
+        .text_size(12.)
+        .line_height(16.)
+        .flex_1()
+        .min_w(0.)
+        .truncate()
+        .text_color(color::text_tertiary());
     card()
         .attr("data-kpi", label)
-        .gap(6.)
+        .gap(8.)
+        .p(20.)
         .child(
             text(label)
                 .text_size(13.)
-                .medium()
+                .line_height(20.)
                 .text_color(color::text_secondary()),
         )
         .child(
             text(value.unwrap_or_else(|| "—".into()))
                 .attr("data-kpi-value", if empty { "empty" } else { "known" })
-                .text_size(28.)
+                .text_size(24.)
+                .line_height(32.)
                 .semibold()
+                .tabular_nums()
                 .text_color(if empty {
                     color::text_tertiary()
                 } else {
@@ -246,89 +265,158 @@ fn kpi(label: &str, value: Option<String>, footer: String) -> Div {
                 }),
         )
         .child(
-            text(footer)
-                .text_size(13.)
-                .text_color(color::text_tertiary()),
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .min_w(0.)
+                .min_h(20.)
+                .map(|footer_row| match lead {
+                    Lead::Growth(count) if count > 0 => {
+                        footer_row.child(plain_badge(format!("+{}", number(count)), Tone::Success))
+                    }
+                    Lead::Growth(_) => footer_row.child(plain_badge("0", Tone::Neutral)),
+                    Lead::Count(count) => footer_row.child(
+                        text(number(count))
+                            .text_size(12.)
+                            .line_height(16.)
+                            .medium()
+                            .tabular_nums()
+                            .mr(-4.)
+                            .text_color(color::text_secondary()),
+                    ),
+                    Lead::None => footer_row,
+                })
+                .child(sentence),
         )
 }
 
 fn kpis(home: &Home) -> Div {
+    let columns = if home.team.is_some() { 4 } else { 3 };
     let mut row = div()
         .attr("data-section", "kpis")
         .grid()
-        .grid_cols([prism::auto_fill(prism::minmax(200., prism::fr(1.)))])
+        .grid_cols([prism::repeat(columns, prism::minmax(0., prism::fr(1.)))])
         .gap(16.)
         .child(kpi(
             "MCPs",
             Some(number(home.mcps.len() as i64)),
-            format!("+{} in the last 30 days", number(home.recent_mcps() as i64)),
+            Lead::Growth(home.recent_mcps() as i64),
+            "in the last 30 days",
         ))
         .child(match home.tools {
             Some(tools) => kpi(
                 "Tools exposed",
                 Some(number(tools.tools as i64)),
-                format!(
+                Lead::None,
+                &format!(
                     "across {}",
                     counted(tools.mcps as i64, "enabled MCP", "enabled MCPs")
                 ),
             ),
-            None => kpi("Tools exposed", None, "listed on first use".into()),
+            None => kpi("Tools exposed", None, Lead::None, "listed on first use"),
         })
         .child(kpi(
             "Active tokens",
             Some(number(home.active_tokens() as i64)),
-            format!(
-                "{} used this week",
-                number(home.tokens_used_recently() as i64)
-            ),
+            Lead::Count(home.tokens_used_recently() as i64),
+            "used this week",
         ));
     if let Some((members, invites)) = home.team {
         row = row.child(kpi(
             "Teammates",
             Some(number(members)),
-            format!(
-                "{} {}",
-                number(invites),
-                if invites == 1 {
-                    "pending invite"
-                } else {
-                    "pending invites"
-                }
-            ),
+            Lead::Count(invites),
+            if invites == 1 {
+                "pending invite"
+            } else {
+                "pending invites"
+            },
         ));
     }
     row
 }
 
+/// One thing that needs the person (`.attention__item`): a chip in the
+/// tone of the badge the same fact has elsewhere, linking to where it is
+/// dealt with.
+fn attention_item(path: &str, tone: Tone, icon_name: &str, words: String) -> Div {
+    let (wash, hover, fg, mark) = match tone {
+        Tone::Critical => (
+            prism::adaptive(prism::rgb(0xfff1ef), prism::rgb(0x2c191a)),
+            prism::adaptive(prism::rgb(0xffe8e6), prism::rgb(0x3a1512)),
+            color::text_critical(),
+            prism::adaptive(prism::rgb(0xd92d20), prism::rgb(0xf0554a)),
+        ),
+        _ => (
+            prism::adaptive(prism::rgb(0xfff6e0), prism::rgb(0x2a2414)),
+            prism::adaptive(prism::rgb(0xfff0cc), prism::rgb(0x332400)),
+            prism::adaptive(prism::rgb(0x4a3000), prism::rgb(0xffd98a)),
+            prism::rgb(0xf2a20c),
+        ),
+    };
+    link_to(
+        div()
+            .attr("data-badge", tone.name())
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .gap(8.)
+            .h(32.)
+            .pl(12.)
+            .pr(14.)
+            .rounded(999.)
+            .bg(wash)
+            .hover(move |s| s.bg(hover))
+            .child(icon(icon_name, 16.).text_color(mark))
+            .child(
+                text(words)
+                    .text_size(13.)
+                    .line_height(20.)
+                    .medium()
+                    .nowrap()
+                    .text_color(fg),
+            ),
+        path,
+    )
+}
+
 /// What needs the person, each a link to where it is dealt with.
 fn attention(home: &Home) -> Option<Div> {
-    let mut items: Vec<(String, Tone, String)> = Vec::new();
-    let mut mcps = |mcps: Vec<&Mcp>, tone: Tone, one: &str, several: &str| match mcps.as_slice() {
-        [] => {}
-        [mcp] => items.push((
-            if home.admin {
-                format!("/mcps/{}/edit", mcp.id)
-            } else {
-                "/mcps".into()
-            },
-            tone,
-            format!("{} {one}", mcp.name),
-        )),
-        many => items.push((
-            "/mcps".into(),
-            tone,
-            format!("{} MCPs {several}", number(many.len() as i64)),
-        )),
-    };
+    let mut items: Vec<(String, Tone, &str, String)> = Vec::new();
+    let mut mcps =
+        |mcps: Vec<&Mcp>, tone: Tone, icon_name: &'static str, one: &str, several: &str| match mcps
+            .as_slice()
+        {
+            [] => {}
+            [mcp] => items.push((
+                if home.admin {
+                    format!("/mcps/{}/edit", mcp.id)
+                } else {
+                    "/mcps".into()
+                },
+                tone,
+                icon_name,
+                format!("{} {one}", mcp.name),
+            )),
+            many => items.push((
+                "/mcps".into(),
+                tone,
+                icon_name,
+                format!("{} MCPs {several}", number(many.len() as i64)),
+            )),
+        };
     mcps(
         home.mcps_awaiting_authorization(),
         Tone::Warning,
+        "triangle-alert",
         "needs authorization",
         "need authorization",
     );
     mcps(
         home.mcps_in_error(),
         Tone::Critical,
+        "unplug",
         "is in error",
         "are in error",
     );
@@ -336,6 +424,7 @@ fn attention(home: &Home) -> Option<Div> {
         items.push((
             "/approvals".into(),
             Tone::Warning,
+            "shield-check",
             if home.pending_approvals == 1 {
                 "1 tool call waits for approval".into()
             } else {
@@ -351,6 +440,7 @@ fn attention(home: &Home) -> Option<Div> {
         items.push((
             "/tokens".into(),
             Tone::Warning,
+            "key-round",
             if expiring == 1 {
                 "1 token expires this week".into()
             } else {
@@ -362,6 +452,7 @@ fn attention(home: &Home) -> Option<Div> {
         items.push((
             format!("/logs?range={}&outcome=error", home.query.range.as_str()),
             Tone::Critical,
+            "circle-alert",
             format!(
                 "{} {}",
                 counted(stats.metrics.errors, "error", "errors"),
@@ -378,65 +469,77 @@ fn attention(home: &Home) -> Option<Div> {
             .attr("data-section", "attention")
             .flex_row()
             .flex_wrap()
+            .justify_center()
             .gap(8.)
-            .children(items.into_iter().map(|(path, tone, words)| {
-                link_to(badge(format!("{words} ›"), tone).py(6.).px(12.), &path)
+            .children(items.into_iter().map(|(path, tone, icon_name, words)| {
+                attention_item(&path, tone, icon_name, words)
             }))
     })
 }
 
+/// A figure of the context bar (`.stat`): its label, then its value.
 fn stat(label: &str, value: Option<String>) -> Div {
+    let empty = value.is_none();
     div()
         .attr("data-stat", label)
         .flex_col()
-        .gap(2.)
         .child(
             text(label)
                 .text_size(12.)
-                .text_color(color::text_tertiary()),
+                .line_height(16.)
+                .nowrap()
+                .text_color(color::text_secondary()),
         )
         .child(
             text(value.unwrap_or_else(|| "—".into()))
-                .text_size(16.)
+                .text_size(13.)
+                .line_height(20.)
                 .semibold()
-                .text_color(color::text()),
+                .tabular_nums()
+                .text_color(if empty {
+                    color::text_tertiary()
+                } else {
+                    color::text_secondary()
+                }),
         )
 }
 
-/// The period and its figures, for an administrator.
+/// The period and its figures, for an administrator (`.context-bar`).
 fn context_bar(screen: &HomeScreen, home: &Home, cx: &mut Context<HomeScreen>) -> Option<Div> {
     let stats = home.stats?;
     let rates = stats.has_rates();
-    let mut ranges = div().flex_row().gap(6.);
+    // The period: a chip that names it and opens the menu of the others.
+    let mut menu = Menu::titled("Period");
     for range in [LogRange::Hours24, LogRange::Days7, LogRange::Days30] {
         let query = HomeQuery {
             range,
             ..screen.query.clone()
         };
-        let chosen = range == screen.query.range;
-        ranges = ranges.child(
-            choice(
-                range.label(),
-                chosen,
-                cx.listener(move |this, _, cx| this.choose(query.clone(), cx)),
-            )
-            .attr("data-range", range.as_str()),
+        menu = menu.item(
+            MenuItem::new(range.label())
+                .checked(range == screen.query.range)
+                .on_select(cx.listener(move |this, _, cx| this.choose(query.clone(), cx))),
         );
     }
+    let ranges = chip(screen.query.range.label(), None)
+        .attr("data-range", screen.query.range.as_str())
+        .on_click_menu(menu);
     Some(
-        card()
+        div()
             .attr("data-section", "context")
             .flex_row()
             .flex_wrap()
             .items_center()
             .justify_between()
             .gap(16.)
+            .min_w(0.)
             .child(ranges)
             .child(
                 div()
                     .flex_row()
                     .flex_wrap()
-                    .gap(24.)
+                    .gap_x(32.)
+                    .gap_y(8.)
                     .child(stat("Tool calls", Some(number(stats.metrics.total))))
                     .child(stat(
                         "Success rate",
@@ -454,7 +557,8 @@ fn context_bar(screen: &HomeScreen, home: &Home, cx: &mut Context<HomeScreen>) -
     )
 }
 
-/// The gateway endpoint, the tool mode, and the way to install it in a client.
+/// The gateway endpoint, the tool mode, and the way to install it in a
+/// client (`.hero-card`).
 fn endpoint_card(
     screen: &HomeScreen,
     viewer: &Viewer,
@@ -465,50 +569,101 @@ fn endpoint_card(
         .page
         .gateway_url()
         .filter(|_| viewer.page.app_url_configured);
-    let mut clients = div().flex_row().flex_wrap().gap(6.).child(
-        text(format!(
-            "Tool mode: {}",
-            crate::views::label(home.tool_mode.as_str())
-        ))
-        .text_size(13.)
-        .text_color(color::text_tertiary()),
-    );
+    // The client to install in: a chip and the menu of the clients.
+    let mut menu = Menu::titled("Client");
     for client in Client::ALL {
         let query = HomeQuery {
             client,
             ..screen.query.clone()
         };
-        let chosen = client == screen.query.client;
-        clients = clients.child(
-            choice(
-                client.label(),
-                chosen,
-                cx.listener(move |this, _, cx| this.choose(query.clone(), cx)),
-            )
-            .attr("data-client", client.id()),
+        menu = menu.item(
+            MenuItem::new(client.label())
+                .checked(client == screen.query.client)
+                .on_select(cx.listener(move |this, _, cx| this.choose(query.clone(), cx))),
         );
     }
+    let clients = chip(&format!("Client: {}", screen.query.client.label()), None)
+        .attr("data-client", screen.query.client.id())
+        .on_click_menu(menu);
+    let tool_mode = text(format!(
+        "Tool mode: {}",
+        crate::views::label(home.tool_mode.as_str())
+    ))
+    .text_size(12.)
+    .line_height(16.)
+    .nowrap()
+    .text_color(color::text_secondary());
     card()
         .attr("data-section", "endpoint")
-        .child(card_header("Gateway endpoint").child(match &gateway_url {
-            Some(_) => badge("Online", Tone::Success),
-            None => badge("APP_URL not set", Tone::Warning),
-        }))
+        .gap(16.)
+        .p(20.)
+        .w_full()
+        .max_w(680.)
         .child(
             div()
-                .p(12.)
-                .rounded(8.)
-                .bg(color::surface_secondary())
-                .border(1.)
-                .border_color(color::border())
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(8.)
+                .child(
+                    text("Gateway endpoint")
+                        .text_size(13.)
+                        .line_height(20.)
+                        .text_color(color::text_secondary()),
+                )
+                .child(match &gateway_url {
+                    Some(_) => badge("Online", Tone::Success),
+                    None => badge("APP_URL not set", Tone::Warning),
+                }),
+        )
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(12.)
+                .h(48.)
+                .pl(16.)
+                .pr(8.)
+                .rounded(12.)
+                .bg(color::surface_tertiary())
                 .child(match &gateway_url {
                     Some(url) => text(url.clone())
                         .attr("data-gateway-url", url.clone())
+                        .text_size(13.)
+                        .line_height(20.)
                         .font_mono()
+                        .flex_1()
+                        .min_w(0.)
+                        .truncate()
                         .text_color(color::text())
                         .copy_on_click(url.clone()),
                     None => text("Configure APP_URL to reveal the gateway URL.")
+                        .text_size(13.)
+                        .line_height(20.)
+                        .flex_1()
+                        .min_w(0.)
                         .text_color(color::text_tertiary()),
+                })
+                .when_some(gateway_url.clone(), |field, url| {
+                    field.child(
+                        div()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .size(32.)
+                            .rounded(999.)
+                            .group()
+                            .hover(|s| s.bg(color::fill_secondary()))
+                            .accessibility_role(prism::Role::Button)
+                            .accessibility_label("Copy gateway URL")
+                            .tooltip("Copy gateway URL")
+                            .child(
+                                icon("copy", 16.)
+                                    .text_color(color::icon_secondary())
+                                    .group_hover(|s| s.text_color(color::text())),
+                            )
+                            .copy_on_click(url),
+                    )
                 }),
         )
         .child(
@@ -517,36 +672,49 @@ fn endpoint_card(
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(12.)
-                .child(clients)
-                .child(link_button(
+                .gap(8.)
+                .child(
+                    div()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(12.)
+                        .child(if home.admin {
+                            link_to(div().child(tool_mode), "/settings")
+                        } else {
+                            div().child(tool_mode)
+                        })
+                        .child(clients),
+                )
+                .child(link_pill(
                     "Install in a client",
                     &format!("/tokens?install=1&client={}", screen.query.client.id()),
+                    Look::Primary,
+                    Some("download"),
                 )),
         )
 }
 
 fn no_mcps(admin: bool) -> Div {
-    card()
-        .attr("data-section", "empty")
-        .items_center()
-        .child(
-            text("No MCPs yet")
-                .text_size(16.)
-                .semibold()
-                .text_color(color::text()),
-        )
-        .child(
-            text(if admin {
+    card().attr("data-section", "empty").w_full().child(
+        empty_state(
+            "plug",
+            "No MCPs yet",
+            if admin {
                 "Create an MCP to start routing agent traffic."
             } else {
                 "An admin of this team adds the MCPs its agents can reach."
-            })
-            .text_color(color::text_secondary()),
+            },
         )
         .when(admin, |empty| {
-            empty.child(link_button("Add MCP", "/mcps/new"))
-        })
+            empty.child(link_pill(
+                "Add MCP",
+                "/mcps/new",
+                Look::Primary,
+                Some("plus"),
+            ))
+        }),
+    )
 }
 
 fn mcp_subtitle(mcp: &Mcp) -> String {
@@ -565,25 +733,38 @@ fn mcp_subtitle(mcp: &Mcp) -> String {
     }
 }
 
-fn list_row(title: String, subtitle: String, end: Div) -> Div {
+/// A row of a card (`.list-row`): its icon, a title and a line under it,
+/// and what goes at its end.
+fn list_row(icon_name: &str, title: String, subtitle: String, end: Div) -> Div {
     div()
         .flex_row()
         .items_center()
-        .justify_between()
         .gap(12.)
-        .py(8.)
-        .border_top(1., color::border())
+        .min_w(0.)
+        .px(20.)
+        .py(12.)
+        .border_bottom(1., color::border_secondary())
+        .hover(|s| s.bg(color::surface_secondary()))
+        .child(tile(icon_name))
         .child(
             div()
                 .flex_col()
                 .flex_1()
                 .min_w(0.)
-                .child(text(title).medium().text_color(color::text()).truncate())
+                .child(
+                    text(title)
+                        .text_size(13.)
+                        .line_height(20.)
+                        .medium()
+                        .truncate()
+                        .text_color(color::text()),
+                )
                 .child(
                     text(subtitle)
-                        .text_size(13.)
-                        .text_color(color::text_tertiary())
-                        .line_clamp(2),
+                        .text_size(12.)
+                        .line_height(16.)
+                        .line_clamp(2)
+                        .text_color(color::text_secondary()),
                 ),
         )
         .child(end)
@@ -605,6 +786,7 @@ fn mcps_card(home: &Home) -> Div {
         };
         link_to(
             list_row(
+                crate::mcp_templates::icon_of(mcp),
                 mcp.name.clone(),
                 mcp_subtitle(mcp),
                 if mcp.enabled {
@@ -621,17 +803,19 @@ fn mcps_card(home: &Home) -> Div {
     let disabled = ready.iter().filter(|mcp| !mcp.enabled).count();
     let mut card = card()
         .attr("data-section", "mcps")
-        .gap(4.)
-        .child(card_header("MCPs").child(link_button("View all", "/mcps").secondary()))
         .child(
-            text("Connection status")
-                .text_size(13.)
-                .text_color(color::text_tertiary()),
+            card_header("MCPs", Some("Connection status".into())).child(link_pill(
+                "View all",
+                "/mcps",
+                Look::Tertiary,
+                None,
+            )),
         )
         .children(waiting.iter().take(SIDE_ROWS).map(|mcp| row(mcp)));
     if hidden > 0 {
         card = card.child(link_to(
             list_row(
+                "plug",
                 format!("{} more", number(hidden as i64)),
                 "Not connected yet".into(),
                 div(),
@@ -646,6 +830,7 @@ fn mcps_card(home: &Home) -> Div {
         }
         card.child(link_to(
             list_row(
+                "plug",
                 format!(
                     "{}{}",
                     number(ready.len() as i64),
@@ -697,32 +882,33 @@ fn token_subtitle(token: &AccessToken, state: TokenState, now: Timestamp) -> Str
 }
 
 fn tokens_card(home: &Home) -> Div {
-    let card = card()
-        .attr("data-section", "tokens")
-        .gap(4.)
-        .child(card_header("Access tokens").child(link_button("View all", "/tokens").secondary()))
-        .child(
-            text("Clients connected to the gateway")
-                .text_size(13.)
-                .text_color(color::text_tertiary()),
-        );
+    let card = card().attr("data-section", "tokens").child(
+        card_header(
+            "Access tokens",
+            Some("Clients connected to the gateway".into()),
+        )
+        .child(link_pill("View all", "/tokens", Look::Tertiary, None)),
+    );
     if home.tokens.is_empty() {
-        return card
-            .child(
-                text("No access tokens yet")
-                    .semibold()
-                    .text_color(color::text()),
+        return card.child(
+            empty_state(
+                "key-round",
+                "No access tokens yet",
+                "Create a token, or connect a client with OAuth.",
             )
-            .child(
-                text("Create a token, or connect a client with OAuth.")
-                    .text_color(color::text_secondary()),
-            )
-            .child(link_button("Create token", "/tokens/new").secondary());
+            .child(link_pill(
+                "Create token",
+                "/tokens/new",
+                Look::Secondary,
+                Some("plus"),
+            )),
+        );
     }
     card.children(home.tokens.iter().take(SIDE_ROWS).map(|token| {
         let state = token_state(token, home.now);
         link_to(
             list_row(
+                "key-round",
                 token.name.clone(),
                 token_subtitle(token, state, home.now),
                 token_state_badge(state),
@@ -742,77 +928,95 @@ fn called_tool(log: &McpCallLog) -> String {
 
 fn activity_card(home: &Home) -> Option<Div> {
     let activity = home.activity.as_ref()?;
-    let mut card = card()
-        .attr("data-section", "activity")
-        .flex_1()
-        .min_w(320.)
-        .child(card_header("Gateway activity").child(link_button("Open logs", "/logs").secondary()))
-        .child(
-            text(format!(
+    let mut card = card().attr("data-section", "activity").child(
+        card_header(
+            "Gateway activity",
+            Some(format!(
                 "Tool calls · last {ACTIVITY_DAYS} days · {}",
                 activity.time_zone
-            ))
-            .text_size(13.)
-            .text_color(color::text_tertiary()),
-        );
+            )),
+        )
+        .child(link_pill("Open logs", "/logs", Look::Tertiary, None)),
+    );
     if activity.total == 0 {
-        card = card
-            .child(
-                text(format!("No tool calls in the last {ACTIVITY_DAYS} days"))
-                    .semibold()
-                    .text_color(color::text()),
-            )
-            .child(
-                text(if activity.logging_off {
+        card = card.child(
+            empty_state(
+                "activity",
+                format!("No tool calls in the last {ACTIVITY_DAYS} days"),
+                if activity.logging_off {
                     "Call logging is off. Enable logging in Settings to capture new calls."
                 } else {
                     "Make a tool call through the MCP gateway to see it here."
-                })
-                .text_color(color::text_secondary()),
+                },
             )
-            .when(activity.logging_off, |card| {
-                card.child(link_button("Open settings", "/settings").secondary())
-            });
+            .when(activity.logging_off, |empty| {
+                empty.child(link_pill(
+                    "Open settings",
+                    "/settings",
+                    Look::Secondary,
+                    None,
+                ))
+            }),
+        );
     } else {
         let change = activity
             .change()
             .map(|change| format!("{change:+}% vs previous {ACTIVITY_DAYS} days"));
-        let mut chart = ui::bar_chart().height(160.);
+        let mut chart = ui::bar_chart().height(132.);
         for day in &activity.days {
             chart = chart.bar(day.label.clone(), day.value as f64);
         }
-        card = card
-            .child(
-                div()
-                    .flex_row()
-                    .items_end()
-                    .gap(12.)
-                    .child(
-                        text(number(activity.total))
-                            .attr("data-activity-total", activity.total.to_string())
-                            .text_size(28.)
-                            .semibold()
-                            .text_color(color::text()),
-                    )
-                    .child(
-                        text(format!(
-                            "{} · {}{}",
-                            if activity.total == 1 { "call" } else { "calls" },
-                            counted(activity.errors, "error", "errors"),
-                            change
-                                .map(|change| format!(" · {change}"))
-                                .unwrap_or_default()
-                        ))
-                        .text_size(13.)
-                        .text_color(color::text_secondary()),
-                    ),
-            )
-            .child(chart);
+        card = card.child(
+            div()
+                .flex_col()
+                .gap(20.)
+                .px(20.)
+                .pt(20.)
+                .pb(16.)
+                .border_bottom(1., color::border_secondary())
+                .child(
+                    div()
+                        .flex_row()
+                        .items_end()
+                        .gap(12.)
+                        .child(
+                            text(number(activity.total))
+                                .attr("data-activity-total", activity.total.to_string())
+                                .text_size(24.)
+                                .line_height(32.)
+                                .semibold()
+                                .tabular_nums()
+                                .text_color(color::text()),
+                        )
+                        .child(
+                            text(format!(
+                                "{} · {}{}",
+                                if activity.total == 1 { "call" } else { "calls" },
+                                counted(activity.errors, "error", "errors"),
+                                change
+                                    .map(|change| format!(" · {change}"))
+                                    .unwrap_or_default()
+                            ))
+                            .text_size(13.)
+                            .line_height(24.)
+                            .text_color(color::text_secondary()),
+                        ),
+                )
+                .child(chart),
+        );
     }
     let now = home.now;
+    let call_icon = |log: &McpCallLog| {
+        home.mcps
+            .iter()
+            .find(|mcp| Some(mcp.id) == log.mcp_id)
+            .map(crate::mcp_templates::icon_of)
+            .unwrap_or("square-terminal")
+    };
     Some(card.children(activity.recent.iter().map(|log| {
         link_to(
             list_row(
+                call_icon(log),
                 called_tool(log),
                 format!(
                     "{} · {} · {}",
@@ -834,6 +1038,8 @@ fn activity_card(home: &Home) -> Option<Div> {
     })))
 }
 
+/// The greeting of an administrator (`.hero__greeting`): centred, its
+/// second line what is behind the endpoint.
 fn greeting(home: &Home) -> Div {
     let sentence = match (home.mcps.len(), home.enabled_mcps()) {
         (0, _) => "Add your first MCP to get started.".to_string(),
@@ -846,7 +1052,27 @@ fn greeting(home: &Home) -> Div {
         .as_ref()
         .map(|name| format!(", {name}"))
         .unwrap_or_default();
-    page_header(format!("Welcome back{name}."), sentence)
+    div()
+        .attr("data-page-header", "")
+        .flex_col()
+        .items_center()
+        .child(
+            text(format!("Welcome back{name}."))
+                .heading(1)
+                .text_size(24.)
+                .line_height(32.)
+                .semibold()
+                .text_center()
+                .text_color(color::text()),
+        )
+        .child(
+            text(sentence)
+                .text_size(20.)
+                .line_height(28.)
+                .semibold()
+                .text_center()
+                .text_color(color::text_tertiary()),
+        )
 }
 
 impl Render for HomeScreen {
@@ -859,47 +1085,66 @@ impl Render for HomeScreen {
             return app_screen(&viewer, "/", "Home", div().child(text(error)));
         };
         let empty = home.mcps.is_empty();
-        let mut content = div().flex_col().gap(20.);
+        let mut content = div().flex_col().gap(24.);
         if let Some(bar) = context_bar(self, &home, cx) {
             content = content.child(bar);
         }
-        content = content.child(if home.admin {
-            greeting(&home)
+        // The greeting, the endpoint and what needs someone, centred
+        // (`.hero`); a member gets the plain page header.
+        let mut hero = div()
+            .attr("data-hero", "")
+            .flex_col()
+            .items_center()
+            .gap(20.)
+            .py(12.);
+        if home.admin {
+            hero = hero.child(greeting(&home));
         } else {
-            page_header(
+            content = content.child(page_header(
                 "Home",
                 format!(
                     "Signed in as {}. Use the MCPs of this team with access tokens of your own.",
                     home.display_name
                 ),
-            )
-        });
-        content = content.child(if empty {
+            ));
+        }
+        hero = hero.child(if empty {
             no_mcps(home.admin)
         } else {
             endpoint_card(self, &viewer, &home, cx)
         });
         if let Some(attention) = attention(&home) {
-            content = content.child(attention);
+            hero = hero.child(attention);
         }
+        content = content.child(hero);
         if !empty {
             content = content.child(kpis(&home));
-            let side = div()
-                .flex_col()
-                .gap(16.)
-                .flex_1()
-                .min_w(300.)
-                .child(mcps_card(&home))
-                .child(tokens_card(&home));
             content = content.child(match activity_card(&home) {
+                // The main card and a 360px column of side cards (`.overview`).
                 Some(activity) => div()
-                    .flex_row()
-                    .flex_wrap()
+                    .grid()
+                    .grid_cols([
+                        prism::minmax(0., prism::fr(1.)),
+                        prism::GridTrack::from(360.),
+                    ])
                     .items_start()
                     .gap(16.)
                     .child(activity)
-                    .child(side),
-                None => side,
+                    .child(
+                        div()
+                            .flex_col()
+                            .gap(16.)
+                            .min_w(0.)
+                            .child(mcps_card(&home))
+                            .child(tokens_card(&home)),
+                    ),
+                None => div()
+                    .grid()
+                    .grid_cols([prism::repeat(2, prism::minmax(0., prism::fr(1.)))])
+                    .items_start()
+                    .gap(16.)
+                    .child(mcps_card(&home))
+                    .child(tokens_card(&home)),
             });
         }
         app_screen(&viewer, "/", "Home", content)

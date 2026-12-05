@@ -155,30 +155,37 @@ async fn lists_the_mcps_by_name_with_what_each_one_is() {
     // server started), the switch, and what opens the edit dialog.
     assert_eq!(
         rows[1].1,
-        "Ready Notion notion https://mcp.notion.com/mcp Auto — Notion enabled Edit ⋯"
+        "Ready Notion notion https://mcp.notion.com/mcp Auto — Edit"
     );
     let notion_row = page.split("data-mcp=\"notion\"").nth(1).unwrap();
     let notion_row = &notion_row[..notion_row.find("</tr>").unwrap()];
-    assert!(
-        notion_row.contains("role=\"switch\" aria-label=\"Notion enabled\" aria-checked=\"true\"")
-    );
+    // The switch is named for assistive technology only: no text of its
+    // own in the row (the text above ends at the tools, then Edit).
+    let switch = element(notion_row, "role", "switch");
+    assert!(switch.contains("aria-label=\"Notion enabled\" aria-checked=\"true\""));
+    assert!(switch.contains("data-switch=\"on\""));
+    assert_eq!(text(switch), "");
     assert!(notion_row.contains(&format!("href=\"/mcps/{}/edit\"", notion.id)));
     // The other actions are in a menu the client opens (Test connection,
     // Update MCP, Tool approvals, Connect, Disable, Delete): the handlers
     // they call are tested with the actions of a row.
-    assert!(notion_row.contains("aria-label=\"More actions for Notion\""));
+    // An icon button, not a "⋯" glyph that a narrow cell would clip.
+    let more = element(notion_row, "data-action", "more");
+    assert!(more.contains("role=\"button\" aria-label=\"More actions for Notion\""));
+    assert!(more.contains("<svg"));
+    assert_eq!(text(more), "");
 
     // An npm MCP names its package.
     assert_eq!(
         rows[2].1,
-        "Ready Shopify Dev shopify-dev @shopify/dev-mcp Auto — Shopify Dev enabled Edit ⋯"
+        "Ready Shopify Dev shopify-dev @shopify/dev-mcp Auto — Edit"
     );
 
     // An MCP in error says why, and a disabled one reads "Disabled" and can be
     // enabled.
     assert_eq!(
         rows[0].1,
-        "Disabled Broken broken https://broken.example/mcp connect ECONNREFUSED <b> Bearer — Broken enabled Edit ⋯"
+        "Disabled Broken broken https://broken.example/mcp connect ECONNREFUSED <b> Bearer — Edit"
     );
     assert!(page.contains(">connect ECONNREFUSED &lt;b&gt;<"));
     assert!(page.contains("role=\"switch\" aria-label=\"Broken enabled\" aria-checked=\"false\""));
@@ -363,15 +370,12 @@ async fn searches_and_filters_the_registry() {
         text(element(&all, "data-testid", "mcp-count")),
         "5 MCPs · 4 enabled"
     );
-    // Every filter is a row of choices, the one in effect pressed.
+    // Every filter says the choice in effect.
     assert_eq!(pressed(&all, "data-status"), "all");
     assert_eq!(pressed(&all, "data-transport"), "all");
     assert_eq!(pressed(&all, "data-auth"), "all");
-    assert!(all.contains(
-        "aria-label=\"Error\" aria-pressed=\"false\" tabindex=\"0\" data-status=\"error\""
-    ));
-    assert!(all.contains("data-transport=\"builtin\""));
-    assert!(all.contains("data-auth=\"password\""));
+    // Each filter is a chip that opens a menu of its choices.
+    assert!(element(&all, "data-status", "all").contains("role=\"button\" aria-label=\"Status\""));
 
     // The search looks at the name, the slug, the description and the endpoint.
     assert_eq!(names(&listed("/mcps?q=NOTION").await), ["Notion"]);
@@ -443,7 +447,9 @@ async fn shows_25_mcps_a_page() {
 
     let range = |page: &str| text(element(page, "data-testid", "mcp-range"));
     let disabled = |page: &str, button: &str| {
-        page.contains(&format!("aria-label=\"{button}\" aria-disabled=\"true\""))
+        page.contains(&format!(
+            "role=\"button\" aria-label=\"{button}\" aria-disabled=\"true\""
+        ))
     };
 
     let first = listed("/mcps").await;

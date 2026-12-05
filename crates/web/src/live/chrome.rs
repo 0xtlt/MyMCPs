@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use mymcps_core::models::{McpStatus, User};
 use prism::prelude::*;
 use prism::ui::{self, Theme};
-use prism::{ClickEvent, Color, Div, Handler, Params, adaptive, rgb};
+use prism::{ClickEvent, Color, Div, Handler, Menu, MenuItem, Params, adaptive, rgb, rgba, svg};
 use serde_json::{Map, json};
 
 use crate::auth::{Auth, CurrentUser};
@@ -25,17 +25,54 @@ font-display:swap;src:url(\"{inter}\") format(\"woff2\")}\
 @font-face{font-family:\"JetBrains Mono\";font-style:normal;font-weight:100 800;\
 font-display:swap;src:url(\"{mono}\") format(\"woff2\")}";
 
+/// The few rules the screens need that a node style cannot say: the fixed
+/// layout of a table (`.table`: its fixed columns keep their width, the
+/// others share the rest and cut their text), and the header row of one.
+pub const APP_CSS: &str = ":is(#prism-root,body) [data-table] .prism-table{table-layout:fixed;border-collapse:separate;border-spacing:0}\
+:is(#prism-root,body) [data-table] .prism-table th{height:40px;padding-top:0;padding-bottom:0;background:#fafbfb;border-bottom:1px solid #eceff1;white-space:nowrap;overflow:hidden}\
+:is(#prism-root,body) [data-table] .prism-table td{height:56px;overflow:hidden}\
+:is(#prism-root,body) [data-table] .prism-table :is(th,td):first-child{padding-left:20px}\
+:is(#prism-root,body) [data-table] .prism-table :is(th,td):last-child{padding-right:20px}\
+:is(#prism-root,body) [data-table] .prism-table td>*{max-width:100%}\
+body .prism-menu{min-width:180px;max-width:320px;padding:4px;gap:1px;border:0;border-radius:12px;background:#fff;color:#141a1e;\
+box-shadow:0 0 2px rgb(11 15 18/20%),0 2px 4px rgb(11 15 18/5%),0 6px 12px rgb(11 15 18/6%);font-size:13px;line-height:20px}\
+body .prism-menu [role^=menuitem]{min-height:32px;padding:6px 8px;gap:8px;border-radius:8px;font-size:13px;line-height:20px}\
+body .prism-menu [role^=menuitem]>span:first-child:empty,body .prism-menu [role=menuitemcheckbox]>span:first-child{display:none}\
+body .prism-menu [role^=menuitem]:is(:hover,:focus){background:#e4e8eb}\
+body .prism-menu [role=menuitemcheckbox][aria-checked=true]{font-weight:500;color:#395667;background:#eef3f6}\
+body .prism-menu [role^=menuitem]:disabled{color:#9aa4ab;background:none;cursor:not-allowed}\
+body .prism-menu [data-role=destructive]{color:#b42318}\
+body .prism-menu [data-role=destructive]:is(:hover,:focus){background:#ffe8e6}\
+body .prism-menu [role=separator]{margin:4px -4px;background:#eceff1}\
+body .prism-menu .prism-menu-group{padding:6px 8px 2px;font-size:11px;line-height:16px;font-weight:500;color:#66727a;opacity:1}\
+@media (prefers-color-scheme:dark){:is(#prism-root,body) [data-panel]{box-shadow:inset 0 0 0 1px #252d33}\
+:is(#prism-root,body) [data-table] .prism-table th{background:#171d22;border-bottom-color:#252d33}\
+body .prism-menu{background:#20272d;color:#f4f6f7;box-shadow:0 0 0 1px #2f3940,0 6px 12px rgb(0 0 0/30%)}\
+body .prism-menu [role^=menuitem]:is(:hover,:focus){background:#2f3940}\
+body .prism-menu [role=menuitemcheckbox][aria-checked=true]{color:#fafbfb;background:#263a46}\
+body .prism-menu [data-role=destructive]{color:#ffb4ad}\
+body .prism-menu [data-role=destructive]:is(:hover,:focus){background:#3a1512}\
+body .prism-menu [role=separator]{background:#252d33}body .prism-menu .prism-menu-group{color:#9aa4ab}}";
+
 pub const FONT_SANS: &str = "\"Inter\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif";
 
-/// The tokens of `app.css` the screens use, light and dark.
+/// The tokens of `app.css` the screens use, light and dark: the same
+/// values as its `--mm-color-*` variables, so a screen and a page the
+/// server draws look the same side by side.
 pub mod color {
     use prism::{Color, adaptive, rgb};
 
     pub fn frame() -> Color {
         adaptive(rgb(0x0b0f12), rgb(0x050708))
     }
+    pub fn frame_hover() -> Color {
+        adaptive(rgb(0x141a1e), rgb(0x0b0f12))
+    }
     pub fn frame_selected() -> Color {
         adaptive(rgb(0x1b2228), rgb(0x141a1e))
+    }
+    pub fn border_frame() -> Color {
+        adaptive(rgb(0x252d33), rgb(0x1b2228))
     }
     pub fn on_frame() -> Color {
         rgb(0xc5ccd1)
@@ -46,6 +83,9 @@ pub mod color {
     pub fn on_frame_secondary() -> Color {
         rgb(0x808b93)
     }
+    pub fn icon_on_frame() -> Color {
+        rgb(0x9aa4ab)
+    }
     pub fn canvas() -> Color {
         adaptive(rgb(0xf7f9fa), rgb(0x101519))
     }
@@ -55,8 +95,29 @@ pub mod color {
     pub fn surface_secondary() -> Color {
         adaptive(rgb(0xfafbfb), rgb(0x171d22))
     }
+    pub fn surface_tertiary() -> Color {
+        adaptive(rgb(0xf4f6f7), rgb(0x252d33))
+    }
+    pub fn fill_secondary() -> Color {
+        adaptive(rgb(0xeceff1), rgb(0x252d33))
+    }
+    pub fn fill_secondary_hover() -> Color {
+        adaptive(rgb(0xe4e8eb), rgb(0x2f3940))
+    }
     pub fn border() -> Color {
         adaptive(rgb(0xdde2e5), rgb(0x2f3940))
+    }
+    pub fn border_control() -> Color {
+        adaptive(rgb(0x808b93), rgb(0x66727a))
+    }
+    pub fn border_focus() -> Color {
+        adaptive(rgb(0x395667), rgb(0x8faab8))
+    }
+    pub fn input() -> Color {
+        adaptive(rgb(0xffffff), rgb(0x141a1e))
+    }
+    pub fn border_secondary() -> Color {
+        adaptive(rgb(0xeceff1), rgb(0x252d33))
     }
     pub fn text() -> Color {
         adaptive(rgb(0x141a1e), rgb(0xf4f6f7))
@@ -67,8 +128,14 @@ pub mod color {
     pub fn text_tertiary() -> Color {
         adaptive(rgb(0x66727a), rgb(0x9aa4ab))
     }
+    pub fn icon_secondary() -> Color {
+        adaptive(rgb(0x66727a), rgb(0x9aa4ab))
+    }
     pub fn brand() -> Color {
         adaptive(rgb(0x395667), rgb(0xdce6eb))
+    }
+    pub fn brand_hover() -> Color {
+        adaptive(rgb(0x2f4857), rgb(0xeef3f6))
     }
     pub fn on_brand() -> Color {
         adaptive(rgb(0xffffff), rgb(0x0b0f12))
@@ -76,26 +143,68 @@ pub mod color {
     pub fn text_brand() -> Color {
         adaptive(rgb(0x395667), rgb(0xb9ccd6))
     }
+    pub fn icon_brand() -> Color {
+        adaptive(rgb(0x395667), rgb(0x8faab8))
+    }
+    pub fn chip_active() -> Color {
+        adaptive(rgb(0xdce6eb), rgb(0x263a46))
+    }
+    pub fn text_chip_active() -> Color {
+        adaptive(rgb(0x263a46), rgb(0xfafbfb))
+    }
+    pub fn switch_off() -> Color {
+        adaptive(rgb(0x9aa4ab), rgb(0x55616a))
+    }
     pub fn critical() -> Color {
         rgb(0xd92d20)
     }
+    pub fn text_critical() -> Color {
+        adaptive(rgb(0x6b0f0a), rgb(0xffb4ad))
+    }
+    pub fn success_dot() -> Color {
+        adaptive(rgb(0x2e9a4b), rgb(0x4cc26d))
+    }
 }
 
-/// The theme of Prism's own components (buttons, fields, toasts).
+/// The theme of Prism's own components (fields, menus, toasts, alerts).
 pub fn theme() -> Theme {
     let mut theme = Theme::system().accent(color::brand());
     theme.on_accent = color::on_brand();
     theme.background = color::canvas();
     theme.surface = color::surface();
-    theme.surface_alt = adaptive(rgb(0xeceff1), rgb(0x252d33));
+    theme.surface_alt = color::fill_secondary();
     theme.text = color::text();
     theme.muted = color::text_tertiary();
     theme.border = color::border();
     theme.danger = color::critical();
-    theme.success = adaptive(rgb(0x2e9a4b), rgb(0x4cc26d));
+    theme.success = color::success_dot();
     theme.radius = 8.;
-    theme.font_size = 14.;
+    theme.font_size = 13.;
     theme
+}
+
+/// An icon of `assets/icons` (`plug`, `brands/github`) at `size` points, in
+/// the color of its text: `.text_color(…)` paints it.
+pub fn icon(name: &str, size: f32) -> prism::Picture {
+    let document = crate::views::icon::icon_document(name).unwrap_or_else(|| {
+        tracing::warn!(icon = name, "Unknown icon");
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\"></svg>"
+            .into()
+    });
+    svg(document).w(size).h(size).flex_shrink_0()
+}
+
+/// The square behind an icon in rows and cards (`.tile`).
+pub fn tile(name: &str) -> Div {
+    div()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(32.)
+        .rounded(8.)
+        .bg(color::surface_tertiary())
+        .child(icon(name, 16.).text_color(color::icon_secondary()))
 }
 
 /// The tone of a badge or a banner.
@@ -109,27 +218,33 @@ pub enum Tone {
 }
 
 impl Tone {
-    fn colors(self) -> (Color, Color) {
+    /// Background, text, and the dot or icon.
+    fn colors(self) -> (Color, Color, Color) {
         match self {
             Tone::Neutral => (
                 adaptive(rgb(0xeceff1), rgb(0x252d33)),
                 adaptive(rgb(0x3d4850), rgb(0xc5ccd1)),
+                adaptive(rgb(0x66727a), rgb(0x9aa4ab)),
             ),
             Tone::Success => (
                 adaptive(rgb(0xe4f8e9), rgb(0x10291a)),
                 adaptive(rgb(0x0f3d1d), rgb(0xa6e9b8)),
+                adaptive(rgb(0x2e9a4b), rgb(0x4cc26d)),
             ),
             Tone::Warning => (
                 adaptive(rgb(0xfff0cc), rgb(0x332400)),
                 adaptive(rgb(0x4a3000), rgb(0xffd98a)),
+                rgb(0xf2a20c),
             ),
             Tone::Critical => (
                 adaptive(rgb(0xffe8e6), rgb(0x3a1512)),
                 adaptive(rgb(0x6b0f0a), rgb(0xffb4ad)),
+                adaptive(rgb(0xd92d20), rgb(0xf0554a)),
             ),
             Tone::Info => (
                 adaptive(rgb(0xdaf3fc), rgb(0x082c3a)),
                 adaptive(rgb(0x063f54), rgb(0x9fddf4)),
+                adaptive(rgb(0x0e8fbc), rgb(0x2ca9d6)),
             ),
         }
     }
@@ -142,19 +257,50 @@ impl Tone {
             Tone::Info => "info",
         }
     }
+    /// The icon of a banner of this tone.
+    fn icon(self) -> &'static str {
+        match self {
+            Tone::Neutral | Tone::Info => "info",
+            Tone::Success => "circle-check",
+            Tone::Warning => "triangle-alert",
+            Tone::Critical => "circle-alert",
+        }
+    }
 }
 
-/// A small label with a tone, such as an MCP's status.
+/// A small label with a tone and its dot, such as an MCP's status (`.badge`).
 pub fn badge(text_: impl Into<String>, tone: Tone) -> Div {
-    let (bg, fg) = tone.colors();
+    badge_with(text_, tone, true)
+}
+
+/// A badge without a dot (`.badge--no-dot`), such as how an MCP signs in.
+pub fn plain_badge(text_: impl Into<String>, tone: Tone) -> Div {
+    badge_with(text_, tone, false)
+}
+
+fn badge_with(text_: impl Into<String>, tone: Tone, dot: bool) -> Div {
+    let (bg, fg, mark) = tone.colors();
     div()
         .attr("data-badge", tone.name())
         .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(6.)
+        .h(20.)
         .px(8.)
-        .py(2.)
-        .rounded(999.)
+        .rounded(6.)
         .bg(bg)
-        .child(text(text_).text_size(12.).medium().text_color(fg).nowrap())
+        .when(dot, |badge| {
+            badge.child(div().size(6.).rounded(999.).bg(mark).flex_shrink_0())
+        })
+        .child(
+            text(text_)
+                .text_size(12.)
+                .line_height(16.)
+                .medium()
+                .text_color(fg)
+                .nowrap(),
+        )
 }
 
 pub fn mcp_status_badge(status: McpStatus) -> Div {
@@ -175,71 +321,336 @@ pub fn token_state_badge(state: TokenState) -> Div {
     }
 }
 
-/// A banner across the page: a title and what to do.
+/// A banner across the page: its icon, a title and what to do (`.banner`).
 pub fn banner(tone: Tone, title: impl Into<String>, body: Option<String>) -> Div {
-    let (bg, fg) = tone.colors();
+    let (bg, fg, mark) = tone.colors();
     div()
         .attr("data-banner", tone.name())
-        .flex_col()
-        .gap(4.)
-        .p(12.)
-        .rounded(8.)
-        .bg(bg)
-        .child(text(title).semibold().text_color(fg))
-        .when_some(body, |banner, body| banner.child(text(body).text_color(fg)))
-}
-
-/// A raised surface for a section of a page.
-pub fn card() -> Div {
-    div()
-        .flex_col()
-        .gap(12.)
-        .p(16.)
-        .rounded(12.)
-        .bg(color::surface())
-        .border(1.)
-        .border_color(color::border())
-}
-
-/// The title of a card, with what goes on its right.
-pub fn card_header(title: impl Into<String>) -> Div {
-    div()
         .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(8.)
+        .items_start()
+        .gap(10.)
+        .px(16.)
+        .py(12.)
+        .rounded(12.)
+        .bg(bg)
+        .child(icon(tone.icon(), 16.).text_color(mark).mt(2.))
         .child(
-            text(title)
-                .heading(2)
-                .text_size(16.)
-                .semibold()
-                .text_color(color::text()),
+            div()
+                .flex_col()
+                .gap(2.)
+                .flex_1()
+                .min_w(0.)
+                .child(
+                    text(title)
+                        .text_size(13.)
+                        .line_height(20.)
+                        .semibold()
+                        .text_color(fg),
+                )
+                .when_some(body, |banner, body| {
+                    banner.child(text(body).text_size(13.).line_height(20.).text_color(fg))
+                }),
         )
 }
 
-/// The title of a page and the sentence under it.
-pub fn page_header(title: impl Into<String>, subtitle: impl Into<String>) -> Div {
+/// A raised surface for a section of a page (`.card`). Its parts carry
+/// their own padding: a [`card_header`], a [`card_body`], rows.
+pub fn card() -> Div {
+    div()
+        .flex_col()
+        .min_w(0.)
+        .clip()
+        .rounded(16.)
+        .bg(color::surface())
+        .border(1.)
+        .border_color(color::border())
+        .shadow(prism::Shadow::new(0., 1., 2., rgba(0x0b0f12, 0.04)))
+}
+
+/// The padded content of a [`card`] (`.card__body`).
+pub fn card_body() -> Div {
+    div().flex_col().gap(16.).min_w(0.).p(20.)
+}
+
+/// The title of a card, with its subtitle and what goes on its right
+/// (`.card__header`).
+pub fn card_header(title: impl Into<String>, subtitle: Option<String>) -> Div {
     div()
         .flex_row()
-        .flex_wrap()
-        .items_start()
-        .justify_between()
+        .items_center()
+        .gap(12.)
+        .min_w(0.)
+        .pl(20.)
+        .pr(12.)
+        .py(14.)
+        .border_bottom(1., color::border_secondary())
+        .child(
+            div()
+                .flex_col()
+                .flex_1()
+                .min_w(0.)
+                .child(
+                    text(title)
+                        .heading(2)
+                        .text_size(16.)
+                        .line_height(24.)
+                        .semibold()
+                        .text_color(color::text()),
+                )
+                .when_some(subtitle, |heading, subtitle| {
+                    heading.child(
+                        text(subtitle)
+                            .text_size(12.)
+                            .line_height(16.)
+                            .text_color(color::text_secondary())
+                            .truncate(),
+                    )
+                }),
+        )
+}
+
+/// What a card says when it has nothing to list: an icon in a circle, a
+/// title, a sentence (`.empty-state`).
+pub fn empty_state(
+    icon_name: &str,
+    title: impl Into<String>,
+    description: impl Into<String>,
+) -> Div {
+    div()
+        .attr("data-empty-state", "")
+        .flex_col()
+        .items_center()
+        .justify_center()
         .gap(16.)
+        .px(24.)
+        .py(40.)
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .size(48.)
+                .rounded(999.)
+                .bg(color::surface_tertiary())
+                .child(icon(icon_name, 20.).text_color(color::icon_secondary())),
+        )
+        .child(
+            div()
+                .flex_col()
+                .items_center()
+                .gap(4.)
+                .max_w(392.)
+                .child(
+                    text(title)
+                        .text_size(16.)
+                        .line_height(24.)
+                        .semibold()
+                        .text_center()
+                        .text_color(color::text()),
+                )
+                .child(
+                    text(description)
+                        .text_size(13.)
+                        .line_height(20.)
+                        .text_center()
+                        .text_color(color::text_secondary()),
+                ),
+        )
+}
+
+/// The title of a page, the sentence under it, and its actions on the
+/// right (`.page-header`).
+pub fn page_header(title: impl Into<String>, subtitle: impl Into<String>) -> Div {
+    div()
+        .attr("data-page-header", "")
+        .flex_row()
+        .items_start()
+        .gap(24.)
+        .min_w(0.)
         .child(
             div()
                 .flex_col()
                 .gap(4.)
                 .flex_1()
-                .min_w(240.)
+                .min_w(0.)
                 .child(
                     text(title)
                         .heading(1)
-                        .text_size(22.)
+                        .text_size(24.)
+                        .line_height(32.)
                         .semibold()
                         .text_color(color::text()),
                 )
-                .child(text(subtitle).text_color(color::text_secondary())),
+                .child(
+                    text(subtitle)
+                        .text_size(14.)
+                        .line_height(20.)
+                        .max_w(720.)
+                        .text_color(color::text_secondary()),
+                ),
         )
+}
+
+/// How a [`button`](fn@pill) looks (`.button--*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    Primary,
+    Secondary,
+    Tertiary,
+}
+
+/// A button of the design (`.button`): a 32px pill, its label 13px medium,
+/// an optional icon before it. A link with [`link_to`], an action with
+/// `.on_click`.
+pub fn pill(label_: impl Into<String>, look: Look, icon_name: Option<&str>) -> Div {
+    let label_ = label_.into();
+    let (bg, hover, fg) = match look {
+        Look::Primary => (color::brand(), color::brand_hover(), color::on_brand()),
+        Look::Secondary => (
+            color::fill_secondary(),
+            color::fill_secondary_hover(),
+            color::text(),
+        ),
+        Look::Tertiary => (
+            prism::Color::TRANSPARENT,
+            color::fill_secondary(),
+            color::text(),
+        ),
+    };
+    div()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .gap(6.)
+        .h(32.)
+        .px(12.)
+        .rounded(999.)
+        .bg(bg)
+        .hover(move |s| s.bg(hover))
+        .cursor(prism::Cursor::Pointer)
+        .accessibility_role(prism::Role::Button)
+        .accessibility_label(label_.clone())
+        .when_some(icon_name, |button, name| {
+            button.child(icon(name, 16.).text_color(fg))
+        })
+        .child(
+            text(label_)
+                .text_size(13.)
+                .line_height(20.)
+                .medium()
+                .nowrap()
+                .text_color(fg)
+                .accessibility_hidden(),
+        )
+}
+
+/// A round button that holds an icon alone (`.icon-button`), named for
+/// screen readers by `label_`.
+pub fn icon_button(icon_name: &str, label_: impl Into<String>) -> Div {
+    div()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(32.)
+        .rounded(999.)
+        .group()
+        .hover(|s| s.bg(color::fill_secondary()))
+        .cursor(prism::Cursor::Pointer)
+        .accessibility_role(prism::Role::Button)
+        .accessibility_label(label_.into())
+        .child(
+            icon(icon_name, 16.)
+                .text_color(color::icon_secondary())
+                .group_hover(|s| s.text_color(color::text())),
+        )
+}
+
+/// A switch of the design (`.switch`): 32 by 18, a 14px knob, the brand
+/// fill when on. Its name is for screen readers only: the row says what it
+/// turns on.
+pub fn switch(label_: impl Into<String>, on: bool, on_click: Handler<ClickEvent>) -> Div {
+    div()
+        .attr("data-switch", if on { "on" } else { "off" })
+        .flex_row()
+        .items_center()
+        .when(on, |track| track.justify_end())
+        .flex_shrink_0()
+        .w(32.)
+        .h(18.)
+        .p(2.)
+        .rounded(999.)
+        .bg(if on {
+            color::brand()
+        } else {
+            color::switch_off()
+        })
+        .cursor(prism::Cursor::Pointer)
+        .accessibility_role(prism::Role::Switch)
+        .accessibility_label(label_.into())
+        .accessibility_checked(on)
+        .child(
+            div()
+                .size(14.)
+                .rounded(999.)
+                .bg(if on {
+                    color::on_brand()
+                } else {
+                    color::on_frame_active()
+                })
+                .shadow(prism::Shadow::new(0., 1., 2., rgba(0x0b0f12, 0.2)))
+                .accessibility_hidden(),
+        )
+        .on_click(on_click)
+}
+
+/// A filter chip (`.chip`): its name and a chevron while it lets every
+/// value through, `name: value` on the brand tint once it filters.
+pub fn chip(name: &str, chosen: Option<&str>) -> Div {
+    let active = chosen.is_some();
+    let label_ = match chosen {
+        Some(value) => format!("{name}: {value}"),
+        None => name.to_string(),
+    };
+    div()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(4.)
+        .h(28.)
+        .pl(12.)
+        .pr(8.)
+        .rounded(999.)
+        .bg(if active {
+            color::chip_active()
+        } else {
+            color::fill_secondary()
+        })
+        .when(!active, |chip| {
+            chip.hover(|s| s.bg(color::fill_secondary_hover()))
+        })
+        .cursor(prism::Cursor::Pointer)
+        .accessibility_role(prism::Role::Button)
+        .accessibility_label(label_.clone())
+        .child(
+            text(label_)
+                .text_size(12.)
+                .line_height(16.)
+                .medium()
+                .nowrap()
+                .text_color(if active {
+                    color::text_chip_active()
+                } else {
+                    color::text()
+                })
+                .accessibility_hidden(),
+        )
+        .child(icon("chevron-down", 14.).text_color(if active {
+            color::icon_brand()
+        } else {
+            color::icon_secondary()
+        }))
 }
 
 /// What a click on a link does: in the app for a screen, a page load for
@@ -269,54 +680,9 @@ pub fn nav_link_to(element: Div, path: &str) -> Div {
     }
 }
 
-/// A themed button that leads to `path`.
-pub fn link_button(label_: &str, path: &str) -> ui::Button {
-    let button = ui::button(label_).link(path);
-    if is_screen(path) {
-        button
-    } else {
-        button.on_click(open(path))
-    }
-}
-
-/// One of a few choices that filter or scope a screen (a period, a
-/// client, a status): pressed while it is the one in effect, which screen
-/// readers hear (`aria-pressed`) and the page shows.
-pub fn choice(label_: impl Into<String>, chosen: bool, on_click: Handler<ClickEvent>) -> Div {
-    let label_ = label_.into();
-    div()
-        .flex_row()
-        .items_center()
-        .px(10.)
-        .py(5.)
-        .rounded(8.)
-        .border(1.)
-        .border_color(if chosen {
-            color::brand()
-        } else {
-            color::border()
-        })
-        .bg(if chosen {
-            color::brand()
-        } else {
-            color::surface()
-        })
-        .accessibility_role(prism::Role::Button)
-        .accessibility_label(label_.clone())
-        .accessibility_checked(chosen)
-        .child(
-            text(label_)
-                .text_size(13.)
-                .medium()
-                .text_color(if chosen {
-                    color::on_brand()
-                } else {
-                    color::text_secondary()
-                })
-                .nowrap()
-                .accessibility_hidden(),
-        )
-        .on_click(on_click)
+/// A [`pill`] that leads to `path`.
+pub fn link_pill(label_: &str, path: &str, look: Look, icon_name: Option<&str>) -> Div {
+    link_to(pill(label_, look, icon_name), path)
 }
 
 /// The screen shown for a path no screen draws (an app link the client
@@ -330,7 +696,7 @@ impl Render for Elsewhere {
                 .p(24.)
                 .gap(12.)
                 .child(text("Page not found").text_size(20.).semibold())
-                .child(link_button("Go home", "/")),
+                .child(link_pill("Go home", "/", Look::Primary, None)),
         )
     }
 }
@@ -429,242 +795,431 @@ fn switch_team(viewer: &Viewer, team_id: i64) -> Handler<ClickEvent> {
     })
 }
 
-fn nav_item(current: &str, path: &str, label_: &str, count: Option<i64>) -> Div {
+fn nav_item(current: &str, path: &str, icon_name: &str, label_: &str, count: Option<i64>) -> Div {
     let selected = if path == "/" {
         current == "/"
     } else {
         current.starts_with(path)
     };
+    let count = count.filter(|count| *count > 0);
     let item = div()
         .attr("data-nav", path.trim_start_matches('/'))
         .flex_row()
         .items_center()
-        .justify_between()
+        .flex_shrink_0()
         .gap(8.)
-        .px(10.)
-        .py(7.)
-        .rounded(6.)
+        .w_full()
+        .h(32.)
+        .px(8.)
+        .rounded(8.)
+        .group()
         .when(selected, |item| {
             item.bg(color::frame_selected())
+                .border(1.)
+                .border_color(color::border_frame())
                 .attr("data-current", "page")
+                .accessibility_current(true)
         })
-        .hover(|s| s.bg(color::frame_selected()))
+        .when(!selected, |item| item.hover(|s| s.bg(color::frame_hover())))
+        .when_some(count, |item, count| {
+            item.accessibility_label(format!("{label_}, {count} waiting"))
+        })
+        .child(
+            icon(icon_name, 16.)
+                .text_color(if selected {
+                    color::on_frame_active()
+                } else {
+                    color::icon_on_frame()
+                })
+                .group_hover(|s| s.text_color(color::on_frame_active())),
+        )
         .child(
             text(label_)
-                .text_size(14.)
+                .text_size(13.)
+                .line_height(20.)
                 .medium()
+                .flex_1()
+                .min_w(0.)
+                .truncate()
                 .text_color(if selected {
                     color::on_frame_active()
                 } else {
                     color::on_frame()
-                }),
+                })
+                .group_hover(|s| s.text_color(color::on_frame_active())),
         )
-        .when_some(count.filter(|count| *count > 0), |item, count| {
+        .when_some(count, |item, count| {
             item.child(
-                div().px(6.).rounded(999.).bg(color::brand()).child(
-                    text(count.to_string())
-                        .text_size(12.)
-                        .text_color(color::on_brand()),
-                ),
+                div()
+                    .flex_row()
+                    .items_center()
+                    .h(18.)
+                    .px(6.)
+                    .rounded(6.)
+                    .bg(if selected {
+                        color::frame_hover()
+                    } else {
+                        color::frame_selected()
+                    })
+                    .accessibility_hidden()
+                    .child(
+                        text(count.to_string())
+                            .text_size(11.)
+                            .line_height(16.)
+                            .medium()
+                            .text_color(color::on_frame()),
+                    ),
             )
         });
     nav_link_to(item, path)
 }
 
 fn nav_section(title: &str) -> Div {
-    div().px(10.).pt(12.).pb(4.).child(
-        text(title)
-            .text_size(11.)
-            .semibold()
-            .uppercase()
-            .text_color(color::on_frame_secondary()),
+    div()
+        .flex_row()
+        .items_start()
+        .flex_shrink_0()
+        .h(32.)
+        .px(8.)
+        .pt(12.)
+        .pb(4.)
+        .child(
+            text(title)
+                .text_size(12.)
+                .line_height(16.)
+                .nowrap()
+                .text_color(color::on_frame_secondary()),
+        )
+}
+
+/// The team the person works in, and the menu that takes them to another
+/// of theirs or to the form that makes a new one.
+fn team_switcher(viewer: &Viewer) -> Option<Div> {
+    let team = viewer.team()?;
+    let mut menu = Menu::titled("Teams");
+    for membership in &viewer.page.teams {
+        let is_current = membership.team.id == team.team.id;
+        let item = MenuItem::new(membership.team.name.clone()).checked(is_current);
+        menu = menu.item(if is_current {
+            item
+        } else {
+            item.on_select(switch_team(viewer, membership.team.id))
+        });
+    }
+    let menu = menu
+        .separator()
+        .item(MenuItem::new("Create team").on_select(open("/teams/new")));
+    Some(
+        div()
+            .attr("data-team-switcher", team.team.id.to_string())
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .gap(8.)
+            .w_full()
+            .h(32.)
+            .px(8.)
+            .rounded(8.)
+            .group()
+            .hover(|s| s.bg(color::frame_hover()))
+            .accessibility_role(prism::Role::Button)
+            .accessibility_label(format!("Team: {}. Switch team", team.team.name))
+            .child(
+                icon("chevrons-up-down", 16.)
+                    .text_color(color::icon_on_frame())
+                    .group_hover(|s| s.text_color(color::on_frame_active())),
+            )
+            .child(
+                text(team.team.name.clone())
+                    .text_size(13.)
+                    .line_height(20.)
+                    .medium()
+                    .flex_1()
+                    .min_w(0.)
+                    .truncate()
+                    .text_color(color::on_frame())
+                    .group_hover(|s| s.text_color(color::on_frame_active()))
+                    .accessibility_hidden(),
+            )
+            .on_click_menu(menu),
     )
 }
 
+/// The logo and the wordmark on the dark frame, linking home.
+fn logo_on_frame() -> Div {
+    link_to(
+        div()
+            .attr("data-logo", "")
+            .flex_row()
+            .items_center()
+            .gap(10.)
+            .accessibility_label("MyMCPs home")
+            .child(
+                svg(crate::views::icon::logo_document("#fafbfb", "#395667"))
+                    .w(28.)
+                    .h(28.),
+            )
+            .child(
+                text("MyMCPs")
+                    .text_size(16.)
+                    .line_height(24.)
+                    .semibold()
+                    .nowrap()
+                    .text_color(color::on_frame_active())
+                    .accessibility_hidden(),
+            ),
+        "/",
+    )
+}
+
+fn gateway_card(viewer: &Viewer) -> Option<Div> {
+    let page = &viewer.page;
+    let url = page.gateway_url().filter(|_| page.app_url_configured)?;
+    let shown = url
+        .split_once("://")
+        .map_or(url.clone(), |(_, rest)| rest.to_string());
+    Some(
+        div()
+            .attr("data-gateway", url.clone())
+            .flex_col()
+            .flex_shrink_0()
+            .gap(8.)
+            .w_full()
+            .p(12.)
+            .mb(8.)
+            .rounded(12.)
+            .border(1.)
+            .border_color(color::border_frame())
+            .bg(color::frame_hover())
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .child(div().size(8.).rounded(999.).bg(color::success_dot()))
+                    .child(
+                        text("Gateway online")
+                            .text_size(12.)
+                            .line_height(16.)
+                            .medium()
+                            .text_color(color::on_frame_active()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .min_w(0.)
+                    .child(
+                        text(shown)
+                            .text_size(12.)
+                            .line_height(16.)
+                            .font_mono()
+                            .flex_1()
+                            .min_w(0.)
+                            .truncate()
+                            .text_color(color::on_frame_secondary()),
+                    )
+                    .child(
+                        div()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .rounded(4.)
+                            .group()
+                            .accessibility_role(prism::Role::Button)
+                            .accessibility_label("Copy gateway URL")
+                            .tooltip("Copy gateway URL")
+                            .child(
+                                icon("copy", 14.)
+                                    .text_color(color::icon_on_frame())
+                                    .group_hover(|s| s.text_color(color::on_frame_active())),
+                            )
+                            .copy_on_click(url),
+                    ),
+            ),
+    )
+}
+
+fn nav_user(viewer: &Viewer, user: &User) -> Div {
+    div()
+        .attr("data-nav-user", "")
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(8.)
+        .w_full()
+        .p(8.)
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .size(28.)
+                .rounded(8.)
+                .bg(color::frame_selected())
+                .accessibility_hidden()
+                .child(
+                    text(user.initials())
+                        .text_size(11.)
+                        .line_height(16.)
+                        .medium()
+                        .text_color(color::on_frame_active()),
+                ),
+        )
+        .child(
+            div()
+                .flex_col()
+                .flex_1()
+                .min_w(0.)
+                .child(
+                    text(user.display_name().to_string())
+                        .text_size(13.)
+                        .line_height(20.)
+                        .medium()
+                        .truncate()
+                        .text_color(color::on_frame_active()),
+                )
+                .when_some(viewer.team(), |who, team| {
+                    who.child(
+                        text(label(team.role.as_str()))
+                            .text_size(11.)
+                            .line_height(16.)
+                            .medium()
+                            .truncate()
+                            .text_color(color::on_frame_secondary()),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .attr("data-action", "logout")
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .size(32.)
+                .rounded(999.)
+                .group()
+                .hover(|s| s.bg(color::frame_selected()))
+                .accessibility_role(prism::Role::Button)
+                .accessibility_label("Log out")
+                .tooltip("Log out")
+                .child(
+                    icon("log-out", 16.)
+                        .text_color(color::icon_on_frame())
+                        .group_hover(|s| s.text_color(color::on_frame_active())),
+                )
+                .on_click(log_out(viewer)),
+        )
+}
+
+/// The navigation (`.sidebar`): the logo, the entries in a column that
+/// scrolls on its own when the window is short, then the gateway and who
+/// is signed in, always in view.
 fn sidebar(viewer: &Viewer, user: &User, current: &str) -> Div {
     let page = &viewer.page;
     let admin = viewer.is_admin();
-    let mut nav = div().flex_col().gap(2.);
-    if let Some(team) = viewer.team() {
-        let mut teams = div().flex_col().gap(2.).child(nav_section("Team"));
-        for membership in &page.teams {
-            let is_current = membership.team.id == team.team.id;
-            let entry = div()
-                .attr("data-team", membership.team.id.to_string())
-                .px(10.)
-                .py(6.)
-                .rounded(6.)
-                .when(is_current, |entry| entry.bg(color::frame_selected()))
-                .hover(|s| s.bg(color::frame_selected()))
-                .child(
-                    text(membership.team.name.clone())
-                        .text_size(14.)
-                        .text_color(if is_current {
-                            color::on_frame_active()
-                        } else {
-                            color::on_frame()
-                        }),
-                );
-            // The team worked in is the current one; another is a button
-            // that switches to it.
-            teams = teams.child(if is_current {
-                entry.accessibility_current(true)
-            } else {
-                entry
-                    .accessibility_role(prism::Role::Button)
-                    .accessibility_label(format!("Switch to {}", membership.team.name))
-                    .on_click(switch_team(viewer, membership.team.id))
-            });
-        }
-        teams = teams.child(link_to(
-            div().px(10.).py(6.).child(
-                text("+ Create team")
-                    .text_size(14.)
-                    .text_color(color::on_frame_secondary()),
-            ),
-            "/teams/new",
-        ));
-        nav = nav.child(teams);
-    }
-    nav = nav
-        .child(nav_section("Overview"))
-        .child(nav_item(current, "/", "Home", None))
+    let nav = div()
+        .attr("data-nav-list", "")
+        .flex_col()
+        .gap(2.)
+        .pb(16.)
+        .accessibility_role(prism::Role::Navigation)
+        .accessibility_label("Main navigation")
+        .when_some(team_switcher(viewer), |nav, switcher| nav.child(switcher))
+        .child(nav_item(current, "/", "house", "Home", None))
         .child(nav_section("Gateway"))
-        .child(nav_item(current, "/mcps", "MCPs", None))
-        .child(nav_item(current, "/tokens", "Access tokens", None))
+        .child(nav_item(current, "/mcps", "plug", "MCPs", None))
+        .child(nav_item(
+            current,
+            "/tokens",
+            "key-round",
+            "Access tokens",
+            None,
+        ))
         .when(admin, |nav| {
-            nav.child(nav_item(current, "/credentials", "Credentials", None))
-                .child(nav_item(current, "/tailnets", "Tailnets", None))
+            nav.child(nav_item(
+                current,
+                "/credentials",
+                "lock",
+                "Credentials",
+                None,
+            ))
+            .child(nav_item(current, "/tailnets", "network", "Tailnets", None))
         })
         .child(nav_item(
             current,
             "/approvals",
+            "shield-check",
             "Approvals",
             Some(page.pending_approvals),
         ))
         .when(admin, |nav| {
             nav.child(nav_section("Observability"))
-                .child(nav_item(current, "/logs", "Logs", None))
-                .child(nav_item(current, "/analytics", "Analytics", None))
+                .child(nav_item(current, "/logs", "scroll-text", "Logs", None))
+                .child(nav_item(
+                    current,
+                    "/analytics",
+                    "chart-column",
+                    "Analytics",
+                    None,
+                ))
         })
         .child(nav_section("Instance"))
-        .child(nav_item(current, "/team", "Team", None))
+        .child(nav_item(current, "/team", "users", "Team", None))
         .when(page.super_admin, |nav| {
-            nav.child(nav_item(current, "/users", "Users", None))
+            nav.child(nav_item(current, "/users", "user", "Users", None))
         })
-        .child(nav_item(current, "/settings", "Settings", None));
-
-    let gateway = match (page.gateway_url(), page.app_url_configured) {
-        (Some(url), true) => Some(
-            div()
-                .attr("data-gateway", url.clone())
-                .flex_col()
-                .gap(4.)
-                .p(10.)
-                .rounded(8.)
-                .border(1.)
-                .border_color(rgb(0x252d33))
-                .child(
-                    text("● Gateway online")
-                        .text_size(12.)
-                        .text_color(rgb(0x4cc26d)),
-                )
-                .child(
-                    text(
-                        url.split_once("://")
-                            .map_or(url.clone(), |(_, rest)| rest.to_string()),
-                    )
-                    .text_size(12.)
-                    .font_mono()
-                    .text_color(color::on_frame())
-                    .copy_on_click(url),
-                ),
-        ),
-        _ => None,
-    };
+        .child(nav_item(current, "/settings", "settings", "Settings", None));
 
     div()
         .attr("data-sidebar", "")
         .flex_col()
-        .justify_between()
-        .gap(16.)
-        .w(240.)
+        .w(248.)
         .flex_shrink_0()
         .h_full()
-        .p(12.)
+        .min_h(0.)
+        .pt(16.)
+        .px(8.)
+        .pb(8.)
         .bg(color::frame())
         .child(
             div()
-                .flex_col()
-                .gap(12.)
-                .child(
-                    text("MyMCPs")
-                        .text_size(18.)
-                        .semibold()
-                        .text_color(color::on_frame_active())
-                        .px(10.)
-                        .py(6.),
-                )
-                .child(scroll().flex_1().child(nav)),
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .pl(8.)
+                .pb(12.)
+                .h(44.)
+                .child(logo_on_frame()),
         )
-        .child(
-            div()
-                .flex_col()
-                .gap(10.)
-                .when_some(gateway, |footer, gateway| footer.child(gateway))
-                .child(
-                    div()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(8.)
-                        .child(
-                            div()
-                                .flex_col()
-                                .child(
-                                    text(user.display_name().to_string())
-                                        .text_size(14.)
-                                        .medium()
-                                        .text_color(color::on_frame_active())
-                                        .truncate(),
-                                )
-                                .when_some(viewer.team(), |who, team| {
-                                    who.child(
-                                        text(label(team.role.as_str()))
-                                            .text_size(12.)
-                                            .text_color(color::on_frame_secondary()),
-                                    )
-                                }),
-                        )
-                        .child(
-                            button("Log out")
-                                .attr("data-action", "logout")
-                                .px(10.)
-                                .py(6.)
-                                .rounded(6.)
-                                .bg(color::frame_selected())
-                                .text_color(color::on_frame())
-                                .on_click(log_out(viewer)),
-                        ),
-                ),
-        )
+        // The entries take the height left and scroll inside it: without
+        // `min_h(0)` a column keeps the height of its content and the
+        // footer pushes the list out of sight.
+        .child(scroll().flex_1().min_h(0.).child(nav))
+        .when_some(gateway_card(viewer), |sidebar, card| sidebar.child(card))
+        .child(nav_user(viewer, user))
 }
 
-/// A screen of a signed-in person: the navigation, then `content` in the
-/// scrolling panel.
+/// A screen of a signed-in person: the navigation on the dark frame, and
+/// `content` in the rounded panel that scrolls, as `app_page` lays out the
+/// pages the server draws (`.app`, `.panel`, `.page`).
 pub fn app_screen(viewer: &Viewer, current: &str, title: &str, content: Div) -> prism::Screen {
     let Some(user) = viewer.user() else {
         return screen(title.to_string()).child(div());
     };
-    let panel = div()
+    let page = div()
+        .attr("data-page-body", "")
         .flex_col()
-        .gap(20.)
+        .gap(24.)
         .w_full()
-        .max_w(1200.)
+        .max_w(1280.)
         .mx_auto()
-        .p(24.)
-        .when(!viewer.page.app_url_configured, |panel| {
-            panel.child(banner(
+        .when(!viewer.page.app_url_configured, |page| {
+            page.child(banner(
                 Tone::Warning,
                 "Set APP_URL to enable public links",
                 Some(
@@ -673,6 +1228,15 @@ pub fn app_screen(viewer: &Viewer, current: &str, title: &str, content: Div) -> 
             ))
         })
         .child(content);
+    let panel = div()
+        .attr("data-panel", "")
+        .flex_1()
+        .min_w(0.)
+        .h_full()
+        .clip()
+        .rounded(20.)
+        .bg(color::canvas())
+        .child(scroll().size_full().child(div().p(32.).child(page)));
     screen(title.to_string()).child(
         div()
             .attr(
@@ -685,8 +1249,11 @@ pub fn app_screen(viewer: &Viewer, current: &str, title: &str, content: Div) -> 
             )
             .flex_row()
             .size_full()
-            .bg(color::canvas())
+            .pt(8.)
+            .pr(8.)
+            .pb(8.)
+            .bg(color::frame())
             .child(sidebar(viewer, user, current))
-            .child(scroll().flex_1().h_full().child(panel)),
+            .child(panel),
     )
 }

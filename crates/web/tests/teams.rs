@@ -345,10 +345,11 @@ async fn anyone_creates_a_team_and_goes_from_one_of_theirs_to_another() {
     // The switcher of every page: the team they work in, their teams, and
     // the way to a new one.
     let home = app.get("/").login_as(&member).send().await.text();
-    let root_team = element(&home, "data-team", "1");
+    // The switcher names the current team; its menu, which the client
+    // opens, lists their teams and the way to a new one.
+    let root_team = element(&home, "data-team-switcher", "1");
     assert_eq!(text(root_team), "Root Team");
-    assert!(root_team.contains("aria-current=\"true\""));
-    assert_eq!(text(element(&home, "href", "/teams/new")), "+ Create team");
+    assert!(root_team.contains("aria-label=\"Team: Root Team. Switch team\""));
     assert!(!home.contains("Foreign"));
 
     let created = app
@@ -382,6 +383,7 @@ async fn anyone_creates_a_team_and_goes_from_one_of_theirs_to_another() {
     assert!(elsewhere.contains("<h1 class=\"page-header__title\">Research</h1>"));
     assert!(elsewhere.contains("You own this team"));
     assert!(elsewhere.contains("<span class=\"nav-user__role\">Owner</span>"));
+    assert!(elsewhere.contains("href=\"/teams/new\""));
     // Both teams are in the switcher, the current one marked.
     assert!(elsewhere.contains(&format!(
         "<input type=\"hidden\" name=\"teamId\" value=\"{}\"><button type=\"submit\" class=\"menu__item\" role=\"menuitemradio\" aria-checked=\"true\">",

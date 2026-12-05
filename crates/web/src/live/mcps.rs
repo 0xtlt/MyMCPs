@@ -14,15 +14,15 @@ use http::{HeaderMap, Method};
 use mymcps_core::models::{McpStatus, McpTransport};
 use prism::prelude::*;
 use prism::ui;
-use prism::{ChangeEvent, Div, InputEvent, Params, RequestKind};
+use prism::{Div, InputEvent, Params, RequestKind};
 use serde_json::{Map, Value, json};
 
 use crate::auth::{Auth, CurrentTeam};
 use crate::input::Input;
 use crate::live::bridge::{Answer, Viewer};
 use crate::live::chrome::{
-    Tone, app_screen, badge, banner, card, choice, color, link_button, mcp_status_badge, open,
-    page_header, show_flashes,
+    Look, Tone, app_screen, badge, banner, card, chip, color, empty_state, icon, icon_button,
+    link_pill, mcp_status_badge, open, page_header, pill, plain_badge, show_flashes, switch, tile,
 };
 use crate::live::viewer;
 use crate::redirect::redirect_to;
@@ -322,7 +322,9 @@ fn transport_label(transport: McpTransport) -> &'static str {
     }
 }
 
-/// The choices of one filter, each with the value it sets in the address.
+/// One filter of the toolbar: a chip that names it, or the value it keeps,
+/// and opens the menu of its values (`.chip` and its `.menu`). The chip
+/// carries the value in effect (`data-status="error"`, `all` for none).
 fn filter<T: Copy + PartialEq + 'static>(
     name: &'static str,
     all: &'static str,
@@ -333,35 +335,35 @@ fn filter<T: Copy + PartialEq + 'static>(
     cx: &mut Context<McpsScreen>,
 ) -> Div {
     let attribute = format!("data-{}", name.to_lowercase());
-    let mut row = div().flex_row().flex_wrap().items_center().gap(6.).child(
-        text(name)
-            .text_size(12.)
-            .medium()
-            .text_color(color::text_tertiary()),
-    );
-    let options = std::iter::once((None, "all", all)).chain(
+    let chosen = choices
+        .iter()
+        .find(|(value, ..)| Some(*value) == current)
+        .map(|(_, id, label)| (*id, *label));
+    let mut menu = Menu::titled(name);
+    let options = std::iter::once((None, all)).chain(
         choices
             .into_iter()
-            .map(|(value, id, label)| (Some(value), id, label)),
+            .map(|(value, _, label)| (Some(value), label)),
     );
-    for (value, id, label) in options {
+    for (value, label) in options {
         let next = McpListQuery {
             page: None,
             ..with(&screen.query, value)
         };
-        row = row.child(
-            choice(
-                label,
-                current == value,
-                cx.listener(move |this, _, cx| this.set_query(next.clone(), cx)),
-            )
-            .attr(attribute.clone(), id),
+        menu = menu.item(
+            MenuItem::new(label)
+                .checked(current == value)
+                .on_select(cx.listener(move |this, _, cx| this.set_query(next.clone(), cx))),
         );
     }
-    row
+    chip(name, chosen.map(|(_, label)| label))
+        .attr(attribute, chosen.map_or("all", |(id, _)| id))
+        .on_click_menu(menu)
 }
 
-fn filters(screen: &McpsScreen, cx: &mut Context<McpsScreen>) -> Div {
+/// The row above the table (`.toolbar`): the search, the filters, and how
+/// many MCPs they let through.
+fn toolbar(screen: &McpsScreen, summary: String, cx: &mut Context<McpsScreen>) -> Div {
     let query = &screen.query;
     let statuses = filter(
         "Status",
@@ -416,33 +418,80 @@ fn filters(screen: &McpsScreen, cx: &mut Context<McpsScreen>) -> Div {
         screen,
         cx,
     );
+    let filtered = query.status.is_some() || query.transport.is_some() || query.auth.is_some();
     div()
         .attr("data-section", "filters")
-        .flex_col()
-        .gap(10.)
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(12.)
+        .min_w(0.)
+        .min_h(32.)
         .child(
-            text_input()
-                .attr("data-testid", "mcp-search")
-                .placeholder("Search MCPs")
-                .value(query.q.clone().unwrap_or_default())
-                .px(12.)
-                .py(8.)
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .w(320.)
+                .h(32.)
+                .px(10.)
                 .rounded(8.)
                 .border(1.)
-                .border_color(color::border())
-                .bg(color::surface())
-                .on_input(cx.listener(|this, e: &InputEvent, cx| {
-                    let next = McpListQuery {
-                        q: Some(e.value.trim().to_string()).filter(|q| !q.is_empty()),
-                        page: None,
-                        ..this.query.clone()
-                    };
-                    this.set_query(next, cx);
-                })),
+                .border_color(color::border_control())
+                .bg(color::input())
+                .shadow(prism::Shadow::new(0., 1., 2., prism::rgba(0x0b0f12, 0.05)))
+                .focus_within(|s| s.border_color(color::border_focus()))
+                .child(icon("search", 16.).text_color(color::icon_secondary()))
+                .child(
+                    text_input()
+                        .attr("data-testid", "mcp-search")
+                        .placeholder("Search MCPs")
+                        .accessibility_label("Search MCPs")
+                        .value(query.q.clone().unwrap_or_default())
+                        .flex_1()
+                        .min_w(0.)
+                        .text_size(13.)
+                        .h(30.)
+                        .p(0.)
+                        .border(0.)
+                        .rounded(0.)
+                        .bg(prism::Color::TRANSPARENT)
+                        .focus(|s| s.shadow_none())
+                        .on_input(cx.listener(|this, e: &InputEvent, cx| {
+                            let next = McpListQuery {
+                                q: Some(e.value.trim().to_string()).filter(|q| !q.is_empty()),
+                                page: None,
+                                ..this.query.clone()
+                            };
+                            this.set_query(next, cx);
+                        })),
+                ),
         )
         .child(statuses)
         .child(transports)
         .child(auth)
+        .when(filtered, |bar| {
+            bar.child(
+                pill("Clear", Look::Tertiary, Some("x"))
+                    .attr("data-action", "clear-filters")
+                    .on_click(cx.listener(|this, _, cx| {
+                        let next = McpListQuery {
+                            q: this.query.q.clone(),
+                            ..McpListQuery::default()
+                        };
+                        this.set_query(next, cx)
+                    })),
+            )
+        })
+        .child(
+            text(summary)
+                .attr("data-testid", "mcp-count")
+                .ml_auto()
+                .text_size(13.)
+                .line_height(20.)
+                .nowrap()
+                .text_color(color::text_secondary()),
+        )
 }
 
 /// The second line of the endpoint: why the last connection failed, else
@@ -514,6 +563,16 @@ fn row_menu(
         )
 }
 
+/// What a cell holds when it has one line: cut to the width of its column.
+fn cell_text(value: impl Into<String>) -> prism::Text {
+    text(value)
+        .w_full()
+        .text_size(13.)
+        .line_height(20.)
+        .truncate()
+        .tooltip_when_truncated()
+}
+
 fn row(
     mcp: &McpView,
     viewer: &Viewer,
@@ -529,45 +588,78 @@ fn row(
     };
     let name = div()
         .attr("data-mcp", mcp.slug.clone())
-        .flex_col()
-        .gap(2.)
-        .child(text(mcp.name.clone()).medium().text_color(color::text()))
+        .flex_row()
+        .items_center()
+        .gap(12.)
+        .w_full()
+        .min_w(0.)
+        .child(tile(mcp.icon))
         .child(
-            text(mcp.slug.clone())
-                .text_size(12.)
-                .font_mono()
-                .text_color(color::text_tertiary()),
+            div()
+                .flex_col()
+                .flex_1()
+                .min_w(0.)
+                .child(
+                    cell_text(mcp.name.clone())
+                        .medium()
+                        .text_color(color::text()),
+                )
+                .child(
+                    text(mcp.slug.clone())
+                        .w_full()
+                        .text_size(12.)
+                        .line_height(16.)
+                        .font_mono()
+                        .truncate()
+                        .text_color(color::text_tertiary()),
+                ),
         );
     let endpoint = div()
         .flex_col()
-        .gap(2.)
-        .max_w(320.)
-        .child(
-            text(mcp.endpoint_label())
-                .text_size(13.)
-                .when(mcp.transport != McpTransport::Builtin, |label| {
-                    label.font_mono()
-                })
-                .text_color(color::text_secondary())
-                .truncate(),
-        )
+        .w_full()
+        .min_w(0.)
+        .child(if mcp.transport == McpTransport::Builtin {
+            cell_text(mcp.endpoint_label()).text_color(color::text_secondary())
+        } else {
+            cell_text(mcp.endpoint_label())
+                .text_size(12.)
+                .line_height(16.)
+                .font_mono()
+                .text_color(color::text())
+        })
         .when_some(endpoint_note(mcp), |endpoint, (note, error)| {
             endpoint.child(
-                text(note)
+                text(note.clone())
+                    .w_full()
                     .text_size(12.)
+                    .line_height(16.)
+                    .truncate()
+                    .tooltip(note)
                     .text_color(if error {
-                        color::critical()
+                        color::text_critical()
                     } else {
                         color::text_tertiary()
-                    })
-                    .line_clamp(2),
+                    }),
             )
         });
+    let tools = match mcp.tool_count {
+        Some(count) => cell_text(number(count as i64))
+            .tabular_nums()
+            .text_color(color::text_secondary()),
+        None => cell_text("—").text_color(color::text_tertiary()),
+    };
     let enabled = if admin {
-        div().child(
-            ui::switch(format!("{} enabled", mcp.name), mcp.enabled).on_change(cx.listener(
-                move |this, e: &ChangeEvent, cx| this.act(id, Action::Toggle(e.checked()), cx),
-            )),
+        switch(
+            format!("{} enabled", mcp.name),
+            mcp.enabled,
+            cx.listener(move |this, _, cx| {
+                let on = this
+                    .registry
+                    .as_ref()
+                    .and_then(|registry| registry.mcps.iter().find(|mcp| mcp.id == id))
+                    .is_some_and(|mcp| mcp.enabled);
+                this.act(id, Action::Toggle(!on), cx)
+            }),
         )
     } else if mcp.enabled {
         badge("On", Tone::Success)
@@ -578,24 +670,17 @@ fn row(
         div()
             .flex_row()
             .items_center()
-            .gap(6.)
+            .justify_end()
+            .gap(2.)
+            .child(link_pill(
+                "Edit",
+                &href(&format!("/mcps/{id}/edit"), query, &[]),
+                Look::Tertiary,
+                None,
+            ))
             .child(
-                link_button("Edit", &href(&format!("/mcps/{id}/edit"), query, &[]))
-                    .secondary()
-                    .small(),
-            )
-            .child(
-                div()
-                    .px(8.)
-                    .py(4.)
-                    .rounded(8.)
-                    .accessibility_role(prism::Role::Button)
-                    .accessibility_label(format!("More actions for {}", mcp.name))
-                    .child(
-                        text("⋯")
-                            .text_color(color::text_secondary())
-                            .accessibility_hidden(),
-                    )
+                icon_button("ellipsis", format!("More actions for {}", mcp.name))
+                    .attr("data-action", "more")
                     .on_click_menu(row_menu(mcp, viewer, query, cx)),
             )
     } else {
@@ -606,13 +691,24 @@ fn row(
         .child(cell(status))
         .child(cell(name))
         .child(cell(endpoint))
-        .child(cell(badge(auth_display(mcp.auth_label()), Tone::Neutral)))
-        .child(
-            mcp.tool_count
-                .map_or("—".to_string(), |count| number(count as i64)),
-        )
-        .child(cell(enabled))
+        .child(cell(plain_badge(
+            auth_display(mcp.auth_label()),
+            Tone::Neutral,
+        )))
+        .child(cell(tools))
+        .child(cell(div().flex_row().child(enabled)))
         .child(cell(actions))
+}
+
+/// The title of a column, as the pages write it (`.table th`).
+fn heading(title: &str) -> prism::Column {
+    column(
+        text(title)
+            .text_size(12.)
+            .line_height(16.)
+            .medium()
+            .text_color(color::text_secondary()),
+    )
 }
 
 fn npm_off(registry: &Registry) -> Option<Div> {
@@ -639,7 +735,12 @@ impl Render for McpsScreen {
         };
         let Some(registry) = self.registry.clone() else {
             let error = self.error.clone().unwrap_or_default();
-            return app_screen(&viewer, "/mcps", "MCPs", div().child(text(error)));
+            return app_screen(
+                &viewer,
+                "/mcps",
+                "MCPs",
+                div().child(banner(Tone::Critical, error, None)),
+            );
         };
         let admin = viewer.is_admin();
         let mut header = page_header(
@@ -651,31 +752,37 @@ impl Render for McpsScreen {
             },
         );
         if admin {
-            header = header.child(link_button("Add MCP", "/mcps/new"));
+            header = header.child(
+                link_pill("Add MCP", "/mcps/new", Look::Primary, Some("plus"))
+                    .attr("data-action", "add-mcp"),
+            );
         }
-        let mut content = div().flex_col().gap(20.).child(header);
+        let mut content = div().flex_col().gap(24.).child(header);
         if let Some(banner) = npm_off(&registry) {
             content = content.child(banner.attr("data-section", "npm-off"));
         }
 
-        let mut list = card().attr("data-section", "registry");
         if registry.mcps.is_empty() {
-            list = list
-                .items_center()
-                .child(text("No MCPs yet").semibold().text_color(color::text()))
-                .child(
-                    text(if admin {
+            let empty = card().attr("data-section", "registry").child(
+                empty_state(
+                    "plug",
+                    "No MCPs yet",
+                    if admin {
                         "Create an MCP to start routing agent traffic."
                     } else {
                         "An admin of this team adds the MCPs its agents can reach."
-                    })
-                    .text_color(color::text_secondary()),
+                    },
                 )
-                .when(admin, |list| {
-                    list.child(link_button("Add MCP", "/mcps/new"))
-                });
-            content = content.child(list);
-            return app_screen(&viewer, "/mcps", "MCPs", content);
+                .when(admin, |empty| {
+                    empty.child(link_pill(
+                        "Add MCP",
+                        "/mcps/new",
+                        Look::Primary,
+                        Some("plus"),
+                    ))
+                }),
+            );
+            return app_screen(&viewer, "/mcps", "MCPs", content.child(empty));
         }
 
         let matching = registry.matching(&self.query);
@@ -688,93 +795,140 @@ impl Render for McpsScreen {
             .take(ROWS_PER_PAGE)
             .map(|mcp| (*mcp).clone())
             .collect();
-        list = list.child(filters(self, cx)).child(
-            text(format!(
-                "{} {} · {} enabled",
-                number(matching.len() as i64),
-                if matching.len() == 1 { "MCP" } else { "MCPs" },
-                number(enabled as i64)
-            ))
-            .attr("data-testid", "mcp-count")
-            .text_size(13.)
-            .text_color(color::text_tertiary()),
+        let summary = format!(
+            "{} {} · {} enabled",
+            number(matching.len() as i64),
+            if matching.len() == 1 { "MCP" } else { "MCPs" },
+            number(enabled as i64)
         );
+        content = content.child(toolbar(self, summary, cx));
         if rows.is_empty() {
-            list = list
-                .child(text("No MCPs match").semibold().text_color(color::text()))
-                .child(
-                    text("Try another search or clear the filters.")
-                        .text_color(color::text_secondary()),
-                )
-                .child(ui::button("Clear filters").secondary().on_click(
-                    cx.listener(|this, _, cx| this.set_query(McpListQuery::default(), cx)),
-                ));
-        } else {
-            let mut table = table()
-                .w_full()
-                .separators()
-                .separator_color(color::border())
-                .column("Status")
-                .column("Name")
-                .column("Endpoint")
-                .column("Auth")
-                .column(column("Tools").align_end())
-                .column("Enabled")
-                .column("");
-            for mcp in &rows {
-                table = table.row(row(mcp, &viewer, &self.query, cx));
-            }
-            let first = (current - 1) * ROWS_PER_PAGE + 1;
-            let last = first + rows.len() - 1;
-            let page_button = |label: &str, page: usize, possible: bool, cx: &mut Context<Self>| {
+            return app_screen(
+                &viewer,
+                "/mcps",
+                "MCPs",
+                content.child(
+                    card().attr("data-section", "registry").child(
+                        empty_state(
+                            "search",
+                            "No MCPs match",
+                            "Try another search or clear the filters.",
+                        )
+                        .child(
+                            pill("Clear filters", Look::Secondary, None).on_click(cx.listener(
+                                |this, _, cx| this.set_query(McpListQuery::default(), cx),
+                            )),
+                        ),
+                    ),
+                ),
+            );
+        }
+
+        let mut table = table()
+            .w_full()
+            .min_w(680.)
+            .cell_padding(10., 8.)
+            .separators()
+            .separator_color(color::border_secondary())
+            // The widths of the page's `.col-*` columns, with their padding.
+            .column(heading("Status").width(116.))
+            .column(heading("Name"))
+            .column(heading("Endpoint"))
+            .column(heading("Auth").width(112.))
+            .column(heading("Tools").width(88.))
+            .column(heading("Enabled").width(88.))
+            .column(heading("Actions").width(124.).align_end());
+        for mcp in &rows {
+            table = table.row(row(mcp, &viewer, &self.query, cx));
+        }
+        let first = (current - 1) * ROWS_PER_PAGE + 1;
+        let last = first + rows.len() - 1;
+        let page_button =
+            |label: &str, icon_name: &str, page: usize, possible: bool, cx: &mut Context<Self>| {
                 let next = McpListQuery {
                     page: u32::try_from(page).ok(),
                     ..self.query.clone()
                 };
-                ui::button(label)
-                    .small()
-                    .secondary()
-                    .disabled(!possible)
-                    .on_click(cx.listener(move |this, _, cx| this.set_query(next.clone(), cx)))
-            };
-            list = list.child(scroll_x().child(table)).child(
                 div()
-                    .attr("data-section", "pagination")
                     .flex_row()
-                    .flex_wrap()
                     .items_center()
-                    .justify_between()
-                    .gap(8.)
-                    .child(
-                        text(format!("{ROWS_PER_PAGE} per page"))
-                            .text_size(13.)
-                            .text_color(color::text_tertiary()),
-                    )
-                    .child(
-                        div()
-                            .flex_row()
-                            .items_center()
-                            .gap(8.)
-                            .child(
-                                text(format!(
-                                    "{first}–{last} of {}",
-                                    number(matching.len() as i64)
-                                ))
-                                .attr("data-testid", "mcp-range")
-                                .text_size(13.)
-                                .text_color(color::text_secondary()),
+                    .justify_center()
+                    .size(32.)
+                    .rounded(999.)
+                    .bg(color::fill_secondary())
+                    .accessibility_role(prism::Role::Button)
+                    .accessibility_label(label.to_string())
+                    .accessibility_disabled(!possible)
+                    .child(icon(icon_name, 16.).text_color(if possible {
+                        color::text()
+                    } else {
+                        color::text_tertiary()
+                    }))
+                    .when(possible, |button| {
+                        button
+                            .hover(|s| s.bg(color::fill_secondary_hover()))
+                            .on_click(
+                                cx.listener(move |this, _, cx| this.set_query(next.clone(), cx)),
                             )
-                            .child(page_button(
-                                "Previous",
-                                current.saturating_sub(1),
-                                current > 1,
-                                cx,
-                            ))
-                            .child(page_button("Next", current + 1, current < pages, cx)),
-                    ),
+                    })
+            };
+        let footer = div()
+            .attr("data-section", "pagination")
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(12.)
+            .pl(20.)
+            .pr(12.)
+            .py(10.)
+            .border_top(1., color::border_secondary())
+            .child(
+                text(format!("{ROWS_PER_PAGE} per page"))
+                    .text_size(12.)
+                    .line_height(16.)
+                    .text_color(color::text_secondary()),
+            )
+            .child(
+                text(format!(
+                    "{}–{} of {}",
+                    number(first as i64),
+                    number(last as i64),
+                    number(matching.len() as i64)
+                ))
+                .attr("data-testid", "mcp-range")
+                .text_size(12.)
+                .line_height(16.)
+                .nowrap()
+                .text_color(color::text_secondary()),
+            )
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(4.)
+                    .child(page_button(
+                        "Previous",
+                        "chevron-left",
+                        current.saturating_sub(1),
+                        current > 1,
+                        cx,
+                    ))
+                    .child(page_button(
+                        "Next",
+                        "chevron-right",
+                        current + 1,
+                        current < pages,
+                        cx,
+                    )),
             );
-        }
-        content = content.child(list);
+        content = content.child(
+            card()
+                .attr("data-section", "registry")
+                // Fixed columns, as `.table` lays them out: the name and the
+                // endpoint share the rest and cut what does not fit.
+                .child(div().attr("data-table", "mcps").w_full().child(table))
+                .child(footer),
+        );
         app_screen(&viewer, "/mcps", "MCPs", content)
     }
 }
