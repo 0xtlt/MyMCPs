@@ -111,10 +111,10 @@ async fn gmail_shares_the_google_client_of_the_team() {
         .send()
         .await
         .text();
-    assert!(page.contains(&format!(
-        "<option value=\"{}\" selected>Agency · 1234567890-abc.app…</option>",
-        credential.id
-    )));
+    // The saved client is chosen: no client is asked for.
+    assert!(page.contains("aria-label=\"OAuth client: Agency · 1234567890-abc.app…\""));
+    assert!(!has_field(&page, "oauthClientId"));
+    assert!(!has_field(&page, "oauthClientSecret"));
 
     let id = credential.id.to_string();
     let mut form = google_mcp("Gmail", &[("oauthCredentialId", &id)]);
@@ -170,11 +170,11 @@ async fn the_client_of_the_first_google_mcp_is_saved_and_the_next_one_chooses_it
         .send()
         .await
         .text();
-    assert!(page.contains(&format!(
-        "<option value=\"{}\" selected>Google Cloud · 1234567890-abc.app…</option>",
-        credential.id
-    )));
-    assert!(page.contains("<option value=\"new\">Add another OAuth client</option>"));
+    assert!(page.contains("aria-label=\"OAuth client: Google Cloud · 1234567890-abc.app…\""));
+    assert!(!has_field(&page, "oauthClientId"));
+    let step = screens::element(&page, "data-step", "1");
+    assert!(step.contains("data-state=\"done\""));
+    assert!(screens::element(&page, "data-step", "2").contains("data-state=\"current\""));
 
     let id = credential.id.to_string();
     let mut console = google_mcp("Search Console", &[("oauthCredentialId", &id)]);
@@ -231,9 +231,16 @@ async fn the_client_of_the_first_google_mcp_is_saved_and_the_next_one_chooses_it
         .send()
         .await;
     assert_eq!(other_secret.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(other_secret.text().contains(
-        "This Client ID is already saved as &quot;Google Cloud&quot; with another Client Secret"
-    ));
+    assert!(
+        other_secret.json()["errors"]["oauthClientSecret"]
+            .as_str()
+            .unwrap()
+            .starts_with(
+                "This Client ID is already saved as \"Google Cloud\" with another Client Secret"
+            ),
+        "{}",
+        other_secret.text()
+    );
     assert_eq!(credentials(&app).await.len(), 1);
 }
 

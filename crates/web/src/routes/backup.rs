@@ -16,7 +16,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::post;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
@@ -37,7 +37,6 @@ use crate::error::{AppError, wants_html};
 use crate::forms::{FormState, refusal};
 use crate::input::{BodyRefusal, Input, normalize_body};
 use crate::redirect::{redirect_back, redirect_to, with_query};
-use crate::respond::page;
 use crate::routes::FeatureRoutes;
 use crate::routes::auth::consume;
 use crate::routes::settings::{
@@ -46,8 +45,6 @@ use crate::routes::settings::{
 use crate::session::Session;
 use crate::state::AppState;
 use crate::validators::backup::{EXPORT_BACKUP_VALIDATOR, IMPORT_BACKUP_VALIDATOR};
-use crate::views::backup::import_page;
-use crate::views::shell::PageContext;
 
 const IMPORT_PATH: &str = "/onboarding/import";
 const FILE_FIELD: &str = "backup";
@@ -60,7 +57,7 @@ const IMPORT_UNDER_WAY: &str = "Another import is in progress. Try again in a mo
 const FILE_TOO_LARGE: &str = "The backup file is larger than 4 GB";
 
 /// The largest backup file an import takes: 4 GiB.
-const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// What a form holds around its file: boundaries, field headers, the token
 /// and the password.
 const FORM_OVERHEAD_BYTES: u64 = 1024 * 1024;
@@ -73,7 +70,10 @@ const WHOLE_UPLOAD: Duration = Duration::from_secs(30 * 60);
 pub fn routes() -> FeatureRoutes {
     FeatureRoutes {
         super_admin: Router::new().route("/settings/backup", post(export)),
-        first_run_raw: Router::new().route(IMPORT_PATH, get(show_import).post(import)),
+        // The page is a live screen (`crate::live::backup`), which imports
+        // the file it uploaded over its socket with [`import_file`]. A plain
+        // form post of the file is read here, field by field.
+        first_run_raw: Router::new().route(IMPORT_PATH, post(import)),
         ..Default::default()
     }
 }
@@ -207,11 +207,6 @@ pub async fn export(
 }
 
 // ------------------------------------------------------------------ import
-
-/// `GET /onboarding/import`
-pub async fn show_import(context: PageContext, session: Session) -> Response {
-    page(import_page(&context, &FormState::from_session(&session)))
-}
 
 /// Why the body of an upload stopped before its end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -725,6 +720,120 @@ pub async fn import(
     .unwrap_or_else(IntoResponse::into_response);
     body.drain().await;
     answer
+}
+
+/// Imports a backup the live screen uploaded over its socket: `picked` is
+/// where it landed, `bytes` how large it is. The same checks as a form
+/// post, in the same order: the rate limit, the one import that may run,
+/// the size, the validation of the fields, then the import. Its answer is
+/// a form post's: back to the form with what was wrong, or to the sign-in
+/// page. The picked file is deleted whatever happens.
+pub async fn import_file(
+    state: &AppState,
+    session: &Session,
+    client: &str,
+    picked: Option<&std::path::Path>,
+    password: Option<String>,
+) -> Result<Response, AppError> {
+    let headers = HeaderMap::new();
+    let answer = import_picked(state, session, client, picked, password, &headers).await;
+    if let Some(picked) = picked {
+        let _ = tokio::fs::remove_file(picked).await;
+    }
+    answer
+}
+
+async fn import_picked(
+    state: &AppState,
+    session: &Session,
+    client: &str,
+    picked: Option<&std::path::Path>,
+    password: Option<String>,
+    headers: &HeaderMap,
+) -> Result<Response, AppError> {
+    let key = format!("backup-import:{}", rate_limit_client_key(client));
+    if let Err(refused) = consume(&state.limiters.backup_import, &key).await? {
+        tracing::warn!(%client, outcome = "Too many requests", "Refused the import of a backup");
+        return Ok(refused);
+    }
+
+    // The file, moved into a directory of its own while it is imported,
+    // with the place of the one import that may run.
+    let mut upload = None;
+    if let Some(picked) = picked {
+        let bytes = tokio::fs::metadata(picked)
+            .await
+            .map_err(AppError::internal)?
+            .len();
+        if bytes > state.backups.max_upload_bytes {
+            tracing::warn!(%client, outcome = FILE_TOO_LARGE, "Refused the import of a backup");
+            return Ok(back_to_form(session, headers, FILE_FIELD, FILE_TOO_LARGE));
+        }
+        if bytes > 0 {
+            let Some(turn) = state.backups.begin_import() else {
+                tracing::warn!(%client, outcome = IMPORT_UNDER_WAY, "Refused the import of a backup");
+                return Ok(back_to_form(session, headers, "import", IMPORT_UNDER_WAY));
+            };
+            let dir = BackupDir::create(&state.core.config).map_err(AppError::internal)?;
+            let path = dir.path().join(UPLOAD_FILE);
+            let source = picked.to_path_buf();
+            let target = path.clone();
+            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                let mut from = std::fs::File::open(&source)?;
+                let mut to = backup::private_file().open(&target)?;
+                std::io::copy(&mut from, &mut to)?;
+                to.sync_all()
+            })
+            .await
+            .map_err(AppError::internal)?
+            .map_err(AppError::internal)?;
+            upload = Some(Upload {
+                path,
+                bytes,
+                dir,
+                _turn: turn,
+            });
+        }
+    }
+
+    let mut input = Map::new();
+    if let Some(upload) = &upload {
+        input.insert(FILE_FIELD.into(), Value::from(upload.bytes));
+    }
+    if let Some(password) = password.and_then(normalized) {
+        input.insert(PASSWORD_FIELD.into(), Value::String(password));
+    }
+    let request = IMPORT_BACKUP_VALIDATOR.validate_as::<ImportRequest>(&Value::Object(input));
+    let (request, upload) = match (request, upload) {
+        (Ok(request), Some(upload)) => (request, upload),
+        (Err(error), _) => {
+            let form = FormState::new(&refusal(error)?, &Map::new());
+            tracing::warn!(
+                %client,
+                outcome = form.first_error().unwrap_or_default(),
+                "Refused the import of a backup"
+            );
+            form.flash(session);
+            return Ok(redirect_back(headers, IMPORT_PATH));
+        }
+        (Ok(_), None) => {
+            return Err(AppError::internal(
+                "An import without a file passed validation",
+            ));
+        }
+    };
+
+    match run_import(state, client, upload, request.password).await? {
+        Ok(_) => {
+            session.flash("success", IMPORTED);
+            Ok(redirect_to("/login"))
+        }
+        Err(BackupError::AlreadySetUp) => Ok(redirect_to("/login")),
+        Err(error) => match error.message() {
+            Some(message) => Ok(back_to_form(session, headers, field_of(&error), &message)),
+            None => Err(AppError::internal(error)),
+        },
+    }
 }
 
 #[cfg(test)]

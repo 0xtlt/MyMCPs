@@ -1,16 +1,14 @@
-//! The MCPs page: the registry of upstream MCP servers, the gallery of
-//! templates, and the dialogs that create and edit an MCP.
-//! (`inertia/pages/mcps/index.tsx` and its components)
+//! What the pages know of the MCPs of a team, without a line of markup:
+//! the view of an MCP (never a secret, only whether one is saved), the
+//! values of its form, and how each built-in MCP is set up. The live
+//! screens of `crate::live` draw them; the handlers of `crate::routes`
+//! read and fill them.
 
-mod builtin;
 mod form;
-mod gallery;
-mod list;
-pub(crate) use list::{NO_APP_URL, auth_display};
+mod guide;
 
 use std::collections::BTreeMap;
 
-use maud::{Markup, html};
 use mymcps_core::Config;
 use mymcps_core::models::{Mcp, McpAuthType, McpStatus, McpTransport};
 use mymcps_upstream::Upstream;
@@ -18,23 +16,35 @@ use url::Url;
 
 use crate::mcp_templates::icon_of;
 use crate::validators::mcp::McpListQuery;
-use crate::views::icon::icon;
-use crate::views::shell::{PageContext, app_page};
 
-pub use builtin::{SetupGuide, SignIn, builtin_provider_name, builtin_setup_guide};
 pub use form::{
-    CreateDialog, CredentialChoice, EditDialog, EnvRow, FormValues, McpForm, TailnetChoice,
-    create_fragment, edit_fragment, keeps_saved_credentials,
+    CredentialChoice, EnvRow, FormValues, MAX_ENVIRONMENT_VARIABLES, TailnetChoice,
+    keeps_saved_credentials, url_origin,
+};
+pub use guide::{
+    GuideBlock, Inline, OauthGuide, PasswordGuide, PermissionGuide, SettingGuide, SetupGuide,
+    SignIn, builtin_provider_name, builtin_setup_guide,
 };
 
 /// How many MCPs a page of the list holds.
 pub const ROWS_PER_PAGE: usize = 25;
 
-/// The id of the edit dialog, which the page script names when it asks for
-/// the dialog's content alone.
-pub const EDIT_DIALOG_ID: &str = "edit-mcp";
-/// The id of the create dialog.
-pub const CREATE_DIALOG_ID: &str = "new-mcp";
+/// What a control that starts an OAuth flow says while there is no public address.
+pub const NO_APP_URL: &str = "Set APP_URL to connect with OAuth";
+
+/// How an auth type reads in the table and its filter: an attribute badge,
+/// sentence case like every other label.
+pub fn auth_display(value: &'static str) -> &'static str {
+    match value {
+        "auto" => "Auto",
+        "bearer" => "Bearer",
+        "header" => "Header",
+        "oauth" => "OAuth",
+        "password" => "Password",
+        "none" => "None",
+        other => other,
+    }
+}
 
 /// The instance's public origin, which providers ask for when the admin
 /// registers an app.
@@ -267,7 +277,7 @@ fn non_empty(column: &Option<String>) -> Option<&str> {
     column.as_deref().filter(|value| !value.is_empty())
 }
 
-pub(crate) fn transport_label(transport: McpTransport) -> &'static str {
+pub fn transport_label(transport: McpTransport) -> &'static str {
     match transport {
         McpTransport::Http => "HTTP",
         McpTransport::Npm => "npm",
@@ -277,7 +287,7 @@ pub(crate) fn transport_label(transport: McpTransport) -> &'static str {
 
 /// The address of a page of the MCPs, with the search and the filters of
 /// the list behind it, and whatever `extra` adds.
-pub(crate) fn href(path: &str, query: &McpListQuery, extra: &[(&str, &str)]) -> String {
+pub fn href(path: &str, query: &McpListQuery, extra: &[(&str, &str)]) -> String {
     let mut pairs = url::form_urlencoded::Serializer::new(String::new());
     for (name, value) in extra {
         pairs.append_pair(name, value);
@@ -303,123 +313,6 @@ pub(crate) fn href(path: &str, query: &McpListQuery, extra: &[(&str, &str)]) -> 
     } else {
         format!("{path}?{pairs}")
     }
-}
-
-/// The dialog a page of the MCPs is opened on.
-pub enum Dialog<'a> {
-    None,
-    /// `/mcps/new`: the gallery of templates.
-    Gallery,
-    /// `/mcps/new?template=…`: the form that adds an MCP.
-    Create(&'a CreateDialog<'a>),
-    /// `/mcps/{id}/edit`, and `/mcps` after a save that left something to do.
-    Edit(&'a EditDialog<'a>),
-}
-
-/// What the MCPs page shows.
-pub struct McpsPage<'a> {
-    /// The search and the filters, with the page actually shown.
-    pub query: &'a McpListQuery,
-    /// The MCPs of this page of the list, by name.
-    pub rows: &'a [McpView],
-    /// How many MCPs the search and the filters keep, and how many of those are enabled.
-    pub matching: usize,
-    pub matching_enabled: usize,
-    /// How many MCPs are registered at all.
-    pub registered: usize,
-    /// Whether npm MCPs are turned on for the instance, and how many of the
-    /// team's MCPs run one: they do not run while npm MCPs are off.
-    pub npm_enabled: bool,
-    pub npm_registered: usize,
-    pub dialog: Dialog<'a>,
-}
-
-/// The dialog that edits an MCP. It is always in the page: the list opens it
-/// with content the page script fetches from `/mcps/{id}/edit`.
-fn edit_dialog(context: &PageContext, page: &McpsPage) -> Markup {
-    let list = href("/mcps", page.query, &[]);
-    let editing = match page.dialog {
-        Dialog::Edit(dialog) => Some(dialog),
-        _ => None,
-    };
-    html! {
-        dialog class="dialog" id=(EDIT_DIALOG_ID) aria-labelledby="edit-mcp-title" data-dialog-static data-dialog-return=(list)
-            data-open[editing.is_some()] data-dialog-trigger=[editing.map(|dialog| format!("#mcp-{}-edit", dialog.mcp.id))] {
-            div data-fragment {
-                @if let Some(dialog) = editing { (edit_fragment(context, dialog)) }
-            }
-        }
-    }
-}
-
-fn create_dialog(context: &PageContext, page: &McpsPage, dialog: &CreateDialog) -> Markup {
-    html! {
-        dialog class="dialog" id=(CREATE_DIALOG_ID) aria-labelledby="new-mcp-title" data-open data-dialog-static
-            data-dialog-return=(href("/mcps", page.query, &[])) {
-            div data-fragment { (create_fragment(context, dialog)) }
-        }
-    }
-}
-
-/// `GET /mcps`, and the pages whose address means that one of its dialogs is open.
-pub fn mcps_page(context: &PageContext, page: &McpsPage) -> Markup {
-    // What the open dialog already says is not said again in a toast.
-    let mut context = context.clone();
-    if let Dialog::Edit(dialog) = page.dialog
-        && dialog.shows_last_error()
-        && context.flash_error.is_some()
-        && context.flash_error == dialog.mcp.last_error
-    {
-        context.flash_error = None;
-    }
-    let context = &context;
-
-    let content = html! {
-        header class="page-header" {
-            div class="page-header__text" {
-                h1 class="page-header__title" { "MCPs" }
-                p class="page-header__subtitle" {
-                    @if context.is_team_admin() {
-                        "Register upstream MCP servers. Agents reach them through MyMCPs with an access token."
-                    } @else {
-                        "The upstream MCP servers of this team. Agents reach them through MyMCPs with an access token."
-                    }
-                }
-            }
-            @if context.is_team_admin() {
-                div class="page-header__actions" {
-                    a class="button button--primary" href=(href("/mcps/new", page.query, &[])) data-dialog-open="#add-mcp" {
-                        (icon("plus")) "Add MCP"
-                    }
-                }
-            }
-        }
-        @if !page.npm_enabled && page.npm_registered > 0 {
-            div class="banner banner--warning" role="status" {
-                (icon("triangle-alert"))
-                div class="banner__content" {
-                    p class="banner__title" { "npm MCPs are turned off on this instance" }
-                    p {
-                        @if page.npm_registered == 1 {
-                            "The npm MCP of this team does not run, and agents do not see it, until a super admin turns npm MCPs back on."
-                        } @else {
-                            "The " (page.npm_registered) " npm MCPs of this team do not run, and agents do not see them, until a super admin turns npm MCPs back on."
-                        }
-                    }
-                }
-            }
-        }
-        (list::registry(context, page))
-    };
-    // The dialogs that add and change an MCP are for those who may.
-    let overlays = html! {
-        @if context.is_team_admin() {
-            (gallery::gallery_dialog(page.query, matches!(page.dialog, Dialog::Gallery), page.npm_enabled))
-            @if let Dialog::Create(dialog) = page.dialog { (create_dialog(context, page, dialog)) }
-            (edit_dialog(context, page))
-        }
-    };
-    app_page(context, "MCPs", content, overlays)
 }
 
 #[cfg(test)]

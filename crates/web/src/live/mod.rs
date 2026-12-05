@@ -16,13 +16,16 @@
 //! no other site can drive a screen: that is the CSRF check of the socket.
 //!
 //! The other pages are still drawn by `crate::views` (maud): their links
-//! load them as pages. The screens are `/`, `/login`, `/mcps`, the settings,
-//! the team, the users, the screens before sign-in,
-//! `/credentials`, `/approvals`, `/logs` and `/analytics` (see [`is_screen`]).
+//! load them as pages. The screens are `/`, `/login`, `/mcps` with the
+//! gallery, the form and the tool approvals of an MCP, the settings, the
+//! team, the users, the screens before sign-in (the backup import among
+//! them), `/credentials`, `/approvals`, `/logs` and `/analytics` (see
+//! [`is_screen`]).
 
 pub mod analytics;
 pub mod approvals;
 pub mod auth;
+pub mod backup;
 pub mod bridge;
 pub mod chrome;
 pub mod credentials;
@@ -31,7 +34,10 @@ pub mod invites;
 pub mod kit;
 pub mod login;
 pub mod logs;
+pub mod mcp_tools;
 pub mod mcps;
+pub mod mcps_builtin;
+pub mod mcps_form;
 pub mod oauth;
 pub mod settings;
 pub mod teams;
@@ -67,6 +73,7 @@ pub const SCREENS: &[&str] = &[
     "/",
     "/login",
     "/mcps",
+    "/mcps/new",
     "/settings",
     "/team",
     "/teams/new",
@@ -79,8 +86,9 @@ pub const SCREENS: &[&str] = &[
 ];
 
 /// Whether `path` (without its query string) is one of [`SCREENS`], the
-/// form of a credential (`/credentials/{id}/edit`) or the page of an
-/// approval request (`/approvals/{id}`).
+/// form of a credential (`/credentials/{id}/edit`), the form or the tool
+/// approvals of an MCP (`/mcps/{id}/edit`, `/mcps/{id}/tools`) or the page
+/// of an approval request (`/approvals/{id}`).
 pub fn is_screen(path: &str) -> bool {
     let path = path.split(['?', '#']).next().unwrap_or(path);
     if SCREENS.contains(&path) {
@@ -88,7 +96,9 @@ pub fn is_screen(path: &str) -> bool {
     }
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match segments.as_slice() {
-        ["credentials", id, "edit"] => !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
+        ["credentials", id, "edit"] | ["mcps", id, "edit" | "tools"] => {
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+        }
         ["approvals", id] => !id.is_empty(),
         _ => false,
     }
@@ -109,6 +119,10 @@ pub fn web_app(state: &AppState) -> WebApp {
             .route("/", home::build)
             .route("/login", login::build)
             .route("/mcps", mcps::build)
+            .route("/mcps/new", mcps_form::build_new)
+            .route("/mcps/:id/edit", mcps_form::build_edit)
+            .route("/mcps/:id/tools", mcp_tools::build)
+            .route("/onboarding/import", backup::build)
             .route("/settings", settings::build)
             .route("/settings/passkeys/:id/delete", settings::build)
             .route("/settings/two-factor", two_factor::setup)
@@ -153,7 +167,11 @@ pub fn web_app(state: &AppState) -> WebApp {
         .style(chrome::APP_CSS)
         .font_family(chrome::FONT_SANS)
         .body_background("#0b0f12")
-        .idle_timeout(IDLE_TIMEOUT);
+        .idle_timeout(IDLE_TIMEOUT)
+        // The one file a screen takes: the backup an instance is set up
+        // from, which goes up over the socket (`live::backup`).
+        .max_upload_files(1)
+        .max_upload_bytes(crate::routes::backup::MAX_UPLOAD_BYTES);
     // Behind a proxy the address people use is `APP_URL`, once it is one the
     // OAuth endpoints may use: it decides whether the browser id cookie is
     // `Secure`, and which origin may open the socket.
@@ -221,7 +239,10 @@ pub fn routes(state: &AppState) -> FeatureRoutes {
                     crate::routes::approvals::open_link,
                 )),
             ),
-        first_run: axum::Router::new().route("/onboarding", prism_route(state)),
+        first_run: axum::Router::new()
+            .route("/onboarding", prism_route(state))
+            // Its form post reads the file itself (`first_run_raw`).
+            .route("/onboarding/import", prism_route(state)),
         guest: axum::Router::new()
             .route("/login", prism_route(state))
             .route(
@@ -267,6 +288,15 @@ pub fn routes(state: &AppState) -> FeatureRoutes {
             .route("/users/{id}/protection", users_dialog(state))
             .route("/users/{id}/delete", users_dialog(state)),
         admin: axum::Router::new()
+            .route("/mcps/new", prism_route(state))
+            .route(
+                "/mcps/{id}/edit",
+                prism_route(state).layer(from_fn_with_state(state.clone(), mcps::find_guard)),
+            )
+            .route(
+                "/mcps/{id}/tools",
+                prism_route(state).layer(from_fn_with_state(state.clone(), mcps::find_guard)),
+            )
             .route("/credentials", prism_route(state))
             .route("/credentials/new", prism_route(state))
             .route(
@@ -400,7 +430,11 @@ mod tests {
         assert!(is_screen("/analytics"));
         assert!(!is_screen("/credentials/x/edit"));
         assert!(!is_screen("/approvals/a/b"));
-        assert!(!is_screen("/mcps/new"));
+        assert!(is_screen("/mcps/new?template=notion"));
+        assert!(is_screen("/mcps/12/edit"));
+        assert!(is_screen("/mcps/12/tools"));
+        assert!(!is_screen("/mcps/x/edit"));
+        assert!(!is_screen("/mcps/12/oauth/start"));
         assert!(is_screen("/settings"));
         assert!(is_screen("/team"));
         assert!(is_screen("/users"));

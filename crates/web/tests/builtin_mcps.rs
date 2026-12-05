@@ -26,6 +26,7 @@ use mymcps_upstream::Upstream;
 use mymcps_web::AppState;
 use mymcps_web::state::builtins;
 use mymcps_web::testing::factories::{create_admin, create_mcp};
+use mymcps_web::testing::screens::{element, text, toasts};
 use mymcps_web::testing::{TestApp, TestResponse};
 use serde_json::{Value, json};
 use url::Url;
@@ -58,8 +59,14 @@ async fn put(app: &TestApp, user: &User, id: i64, form: &[(&str, &str)]) -> Test
         .await
 }
 
-/// A refused form as the page script gets it back: the dialog, with its errors.
-async fn refused(app: &TestApp, user: &User, path: &str, form: &[(&str, &str)]) -> String {
+/// A refused form as the screen gets it back: the message of each field
+/// that is wrong, in the order of the form. Nothing that was typed.
+async fn refused(
+    app: &TestApp,
+    user: &User,
+    path: &str,
+    form: &[(&str, &str)],
+) -> Vec<(String, String)> {
     let request = if path == "/mcps" {
         app.post(path)
     } else {
@@ -77,31 +84,87 @@ async fn refused(app: &TestApp, user: &User, path: &str, form: &[(&str, &str)]) 
         "{}",
         response.text()
     );
-    response.text()
-}
-
-/// The messages of the fields a refused dialog marks, in the order of the dialog.
-fn field_errors(dialog: &str) -> Vec<String> {
-    dialog
-        .split("<p class=\"field__error\"")
-        .skip(1)
-        .map(|rest| {
-            let text = &rest[rest.find('>').unwrap() + 1..];
-            text[..text.find("</p>").unwrap()]
-                .replace("&quot;", "\"")
-                .replace("&amp;", "&")
-        })
+    // A secret that was typed is never sent back.
+    for (name, value) in form {
+        if name.contains("Secret") || name.contains("Password") {
+            assert!(
+                value.is_empty() || !response.text().contains(value),
+                "{name}"
+            );
+        }
+    }
+    response.json()["errors"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(field, message)| (field.clone(), message.as_str().unwrap().to_string()))
         .collect()
 }
 
+/// The messages of a refusal, in the order of the form.
+fn field_errors(errors: &[(String, String)]) -> Vec<&str> {
+    errors.iter().map(|(_, message)| message.as_str()).collect()
+}
+
+/// The edit screen of an MCP, as the server draws it.
 async fn edit_dialog(app: &TestApp, user: &User, id: i64) -> String {
-    let response = from_script(app.get(&format!("/mcps/{id}/edit")))
-        .header("x-fragment", "edit-mcp")
+    let response = app
+        .get(&format!("/mcps/{id}/edit"))
         .login_as(user)
         .send()
         .await;
     assert_eq!(response.status, StatusCode::OK);
     response.text()
+}
+
+/// The steps of a setup: whether each is done, the one to do or one to
+/// come, and its title.
+fn steps(page: &str) -> Vec<(String, String)> {
+    use mymcps_web::testing::screens::{all, attribute, element, text};
+    all(page, "data-step")
+        .into_iter()
+        .map(|(_, step)| {
+            let state = attribute(step, "data-state")
+                .unwrap_or_default()
+                .to_string();
+            (state, text(element(step, "role", "heading")))
+        })
+        .collect()
+}
+
+/// The states of the steps of a setup, in order.
+fn step_states(page: &str) -> Vec<String> {
+    steps(page).into_iter().map(|(state, _)| state).collect()
+}
+
+/// The text of a step of a setup, by its title.
+fn step_text(page: &str, title: &str) -> String {
+    use mymcps_web::testing::screens::element;
+    use mymcps_web::testing::screens::{all, text};
+    all(page, "data-step")
+        .into_iter()
+        .find(|(_, step)| text(element(step, "role", "heading")) == title)
+        .map(|(_, step)| {
+            // From its title: the mark before it is only its number.
+            let said = text(step);
+            said[said.find(title).unwrap()..].to_string()
+        })
+        .unwrap_or_else(|| panic!("no step {title}"))
+}
+
+/// The values to copy to the provider's site, by their label.
+fn copy_fields(page: &str) -> Vec<String> {
+    use mymcps_web::testing::screens::{all, text};
+    all(page, "data-copy-field")
+        .into_iter()
+        .map(|(_, field)| text(field))
+        .collect()
+}
+
+/// Whether the permission `key` of a setup by password is allowed.
+fn allowed(page: &str, key: &str) -> bool {
+    let permission = mymcps_web::testing::screens::element(page, "data-permission", key);
+    permission.contains("aria-checked=\"true\"")
 }
 
 // ----------------------------------------------------------------- Strava
@@ -259,26 +322,51 @@ async fn strava_creates_the_mcp_with_encrypted_credentials_and_waits_for_authori
     )
     .await
     .text();
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
-    assert!(dialog.contains("<p class=\"banner__title\">Authorization required</p><p>Connect opens Strava so you can approve access with your account.</p>"));
-    assert!(dialog.contains(&format!(
-        "<a class=\"button button--secondary\" href=\"/mcps/{}/oauth/start\">Connect</a>",
-        mcp.id
-    )));
-    assert!(dialog.contains("name=\"oauthClientId\" type=\"text\" value=\"123456\""));
-    assert!(dialog.contains(">Client Secret (leave blank to keep) <span class=\"field__optional\">Optional</span></label><input class=\"input\" id=\"edit-mcp-client-secret\" name=\"oauthClientSecret\" type=\"password\" autocomplete=\"off\" aria-describedby=\"edit-mcp-client-secret-help\">"));
+    assert_eq!(
+        banners(&page),
+        [(
+            "warning".to_string(),
+            "Authorization required Connect opens Strava so you can approve access with your account. Connect"
+                .to_string()
+        )]
+    );
+    assert!(
+        element(&page, "data-section", "authorization")
+            .contains(&format!("href=\"/mcps/{}/oauth/start\"", mcp.id))
+    );
+    assert_eq!(value_of(&page, "Client ID"), "123456");
+    assert_eq!(
+        field_text(&page, "oauthClientSecret"),
+        "Client Secret (leave blank to keep) Optional Encrypted at rest and only sent to the provider."
+    );
+    assert_eq!(input_type(&page, "Client secret"), "password");
+    assert_eq!(value_of(&page, "Client secret"), "");
     // Credentials are saved: connecting is the step to do.
     assert_eq!(
-        dialog.matches("<li class=\"step\" data-complete>").count(),
-        2
+        steps(&page),
+        [
+            (
+                "done".to_string(),
+                "Create a Strava API application".to_string()
+            ),
+            (
+                "done".to_string(),
+                "Paste its Client ID and Client Secret".to_string()
+            ),
+            (
+                "current".to_string(),
+                "Connect your Strava account".to_string()
+            ),
+        ]
     );
-    assert!(dialog.contains("<li class=\"step\" aria-current=\"step\"><div class=\"step__body\"><h3 class=\"step__title\">Connect your Strava account</h3>"));
+    assert!(page.contains("aria-label=\"Done: Create a Strava API application\""));
     assert!(!page.contains("strava-client-secret"));
     // The registry lists it as a built-in endpoint.
-    let row = between(&page, "<tbody>", "</tbody>");
-    assert!(row.contains("<td class=\"cell-secondary\">Built-in · Strava API</td>"));
-    assert!(row.contains("<span class=\"badge badge--no-dot\">OAuth</span>"));
-    assert!(row.contains("<span class=\"badge badge--warning\">Draft</span>"));
+    let registry = app.get("/mcps").login_as(&admin).send().await.text();
+    let row = &registry_rows(&registry)[0].1;
+    assert!(row.contains("Built-in · Strava API"), "{row}");
+    assert!(row.contains("OAuth"), "{row}");
+    assert!(row.contains("Draft"), "{row}");
 }
 
 #[tokio::test]
@@ -297,13 +385,18 @@ async fn strava_asks_for_both_application_credentials_and_a_numeric_client_id() 
     )
     .await;
     assert_eq!(
-        field_errors(&missing),
+        missing,
         [
-            "Enter the Client ID of your Strava API application",
-            "Enter the Client Secret of your Strava API application",
+            (
+                "oauthClientId".to_string(),
+                "Enter the Client ID of your Strava API application".to_string()
+            ),
+            (
+                "oauthClientSecret".to_string(),
+                "Enter the Client Secret of your Strava API application".to_string()
+            ),
         ]
     );
-    assert!(missing.contains("id=\"new-mcp-client-id\" name=\"oauthClientId\" type=\"text\" placeholder=\"123456\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" aria-invalid=\"true\" aria-describedby=\"new-mcp-client-id-error\">"));
     // A plain post is told the first of them.
     let plain = post(
         &app,
@@ -332,7 +425,6 @@ async fn strava_asks_for_both_application_credentials_and_a_numeric_client_id() 
         field_errors(&swapped),
         ["The Strava Client ID is a number, such as 123456"]
     );
-    assert!(swapped.contains(">Set up Strava</h2>"));
 
     let unknown = refused(
         &app,
@@ -341,8 +433,13 @@ async fn strava_asks_for_both_application_credentials_and_a_numeric_client_id() 
         &with(&STRAVA_FORM, &[("builtinKey", "garmin")]),
     )
     .await;
-    assert!(unknown.contains("The selected builtinKey is invalid"));
-    assert!(unknown.contains("<p class=\"banner__title\">Unknown built-in MCP</p><p>This version of MyMCPs does not include this built-in MCP.</p>"));
+    assert_eq!(
+        unknown,
+        [(
+            "builtinKey".to_string(),
+            "The selected builtinKey is invalid".to_string()
+        )]
+    );
 
     assert_eq!(count_mcps(&app).await, 0);
     assert!(calls.is_empty());
@@ -360,28 +457,46 @@ async fn strava_shares_the_callback_domain_and_never_the_client_secret_with_the_
         .send()
         .await
         .text();
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
 
     // What Strava asks for when the application is registered.
-    assert!(dialog.contains("<span class=\"copy-field__value\">http://localhost:3333</span><button type=\"button\" class=\"icon-button\" data-copy=\"http://localhost:3333\" aria-label=\"Copy website\">"));
-    assert!(dialog.contains("<span class=\"copy-field__value\">localhost</span><button type=\"button\" class=\"icon-button\" data-copy=\"localhost\" aria-label=\"Copy authorization callback domain\">"));
-    assert!(dialog.contains("<input type=\"hidden\" name=\"transport\" value=\"builtin\"><input type=\"hidden\" name=\"builtinKey\" value=\"strava\"><input type=\"hidden\" name=\"authType\" value=\"auto\">"));
-    assert!(dialog.contains("name=\"oauthClientId\" type=\"text\" value=\"123456\""));
-    assert!(dialog.contains("Client Secret (leave blank to keep)"));
-    // Connected: the three steps are done, and the account can be authorized again.
     assert_eq!(
-        dialog.matches("<li class=\"step\" data-complete>").count(),
-        3
+        copy_fields(&page),
+        [
+            "Website http://localhost:3333",
+            "Authorization Callback Domain localhost"
+        ]
     );
-    assert!(dialog.contains("<span class=\"visually-hidden\">Done: </span>Connect your Strava account</h3><p class=\"text-body-sm\">Connected. MyMCPs reads your profile"));
-    assert!(dialog.contains(&format!(
-        "href=\"/mcps/{}/oauth/start\">Re-authorize</a>",
-        mcp.id
-    )));
-    assert!(!dialog.contains("Authorization required"));
-    assert!(!dialog.contains("Write access not granted yet"));
-    assert!(dialog.contains("name=\"builtinWriteEnabled\"><span class=\"choice__text\"><span class=\"choice__label\">Allow write access</span>"));
-    assert!(dialog.contains("Turning it on applies the next time you connect or re-authorize."));
+    assert!(page.contains("aria-label=\"Copy website\""));
+    assert!(page.contains("aria-label=\"Copy authorization callback domain\""));
+    // A built-in MCP has no transport or authentication to choose.
+    assert!(!page.contains("data-fieldset=\"transport\""));
+    assert!(!page.contains("data-fieldset=\"authType\""));
+    assert_eq!(value_of(&page, "Client ID"), "123456");
+    assert!(
+        field_text(&page, "oauthClientSecret").starts_with("Client Secret (leave blank to keep)")
+    );
+    // Connected: the three steps are done, and the account can be authorized again.
+    assert_eq!(step_states(&page), ["done", "done", "done"]);
+    assert!(
+        step_text(&page, "Connect your Strava account")
+            .contains("Connected. MyMCPs reads your profile")
+    );
+    let actions = element(&page, "data-section", "mcp-actions");
+    assert_eq!(
+        text(element(actions, "data-action", "connect")),
+        "Re-authorize"
+    );
+    assert!(actions.contains(&format!("href=\"/mcps/{}/oauth/start\"", mcp.id)));
+    assert!(!text(&page).contains("Authorization required"));
+    assert!(!text(&page).contains("Write access not granted yet"));
+    assert!(!switched_on(&page, "builtinWriteEnabled"));
+    assert!(
+        text(element(&page, "data-switch-row", "builtinWriteEnabled"))
+            .starts_with("Allow write access")
+    );
+    assert!(
+        text(&page).contains("Turning it on applies the next time you connect or re-authorize.")
+    );
 
     for secret in [
         "strava-client-secret",
@@ -637,11 +752,10 @@ async fn strava_sends_the_admin_to_strava_and_stores_the_tokens_and_granted_scop
     let page = reopened(&app, app.get("/mcps").session(callback.session()))
         .await
         .text();
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
-    assert!(page.contains("<p class=\"toast__message\">OAuth connected</p>"));
-    assert!(dialog.contains("Connected. MyMCPs reads your profile"));
-    assert!(dialog.contains(">Re-authorize</a>"));
-    assert!(!dialog.contains("Authorization required"));
+    assert!(toasts(&page).contains("OAuth connected"));
+    assert!(text(&page).contains("Connected. MyMCPs reads your profile"));
+    assert_eq!(text(action(&page, "connect").unwrap()), "Re-authorize");
+    assert!(!text(&page).contains("Authorization required"));
 }
 
 #[tokio::test]
@@ -835,8 +949,8 @@ async fn strava_requests_the_write_scopes_at_connect_once_write_access_is_allowe
     );
     assert!(saved.builtin_write_enabled);
     let dialog = edit_dialog(&app, &admin, mcp.id).await;
-    assert!(!dialog.contains("Write access not granted yet"));
-    assert!(dialog.contains("name=\"builtinWriteEnabled\" checked>"));
+    assert!(!text(&dialog).contains("Write access not granted yet"));
+    assert!(switched_on(&dialog, "builtinWriteEnabled"));
 }
 
 #[tokio::test]
@@ -847,8 +961,8 @@ async fn strava_keeps_the_account_connected_when_write_access_is_allowed_later_a
     let mcp = create_strava_mcp(&app, admin.id, true, false).await;
 
     let before = edit_dialog(&app, &admin, mcp.id).await;
-    assert!(before.contains("name=\"builtinWriteEnabled\"><span"));
-    assert!(!before.contains("Write access not granted yet"));
+    assert!(!switched_on(&before, "builtinWriteEnabled"));
+    assert!(!text(&before).contains("Write access not granted yet"));
 
     let saved = put(
         &app,
@@ -874,13 +988,22 @@ async fn strava_keeps_the_account_connected_when_write_access_is_allowed_later_a
 
     // The saved authorization is still read-only: the dialog says how to change that.
     let after = edit_dialog(&app, &admin, mcp.id).await;
-    assert!(after.contains("name=\"builtinWriteEnabled\" checked>"));
-    assert!(after.contains("<div class=\"banner banner--warning\" role=\"status\">"));
-    assert!(after.contains("<p class=\"banner__title\">Write access not granted yet</p><p>Select Re-authorize and keep the write permissions checked on Strava. Until then, only the read tools are available.</p>"));
-    assert!(after.contains(&format!(
-        "<a class=\"button button--secondary\" href=\"/mcps/{}/oauth/start\">Re-authorize</a>",
-        mcp.id
-    )));
+    assert!(switched_on(&after, "builtinWriteEnabled"));
+    assert_eq!(
+        banners(&after),
+        [(
+            "warning".to_string(),
+            "Write access not granted yet Select Re-authorize and keep the write permissions checked on Strava. Until then, only the read tools are available. Re-authorize"
+                .to_string()
+        )]
+    );
+    // The banner offers it: the actions do not again.
+    assert_eq!(
+        after
+            .matches(&format!("href=\"/mcps/{}/oauth/start\"", mcp.id))
+            .count(),
+        1
+    );
 
     // Turning it off again needs no authorization.
     put(
@@ -911,41 +1034,72 @@ async fn strava_guides_the_admin_from_the_template_to_the_setup_form() {
         .send()
         .await
         .text();
-    let dialog = between(&page, "id=\"new-mcp\"", "</dialog>");
 
-    assert!(dialog.contains(">Set up Strava</h2><p class=\"dialog__subtitle\">Runs inside MyMCPs with your own API application</p>"));
-    assert!(dialog.contains("<ol class=\"steps steps--detailed\" aria-label=\"Strava setup\">"));
-    // Nothing is saved yet: the first step is the one to do.
-    assert!(dialog.contains("<li class=\"step\" aria-current=\"step\"><div class=\"step__body\"><h3 class=\"step__title\">Create a Strava API application</h3>"));
-    assert!(!dialog.contains("data-complete"));
-    assert!(dialog.contains("<a class=\"link\" href=\"https://www.strava.com/settings/api\" target=\"_blank\" rel=\"noopener noreferrer\">Strava API settings"));
-    assert!(dialog.contains("Authorization Callback Domain"));
-    assert!(dialog.contains("<span class=\"copy-field__value\">http://localhost:3333</span>"));
-    // A built-in MCP has no transport or authentication to choose.
-    assert!(!dialog.contains("type=\"radio\""));
-    assert!(dialog.contains("<input type=\"hidden\" name=\"transport\" value=\"builtin\">"));
-    assert!(dialog.contains("<input type=\"hidden\" name=\"builtinKey\" value=\"strava\">"));
-    assert!(dialog.contains("<input type=\"hidden\" name=\"template\" value=\"strava\">"));
-    assert!(dialog.contains("name=\"name\" type=\"text\" value=\"Strava\""));
-    assert!(dialog.contains(
-        "value=\"Read Strava activities, training totals, zones, segments, and routes.\""
-    ));
-    assert!(dialog.contains("<h3 class=\"step__title\">Paste its Client ID and Client Secret</h3><p class=\"text-body-sm\">Both are shown on the My API Application page once the application exists.</p>"));
-    assert!(dialog.contains(">Client Secret</label>"));
-    assert!(dialog.contains("Encrypted at rest and only sent to the provider."));
+    let header = text(element(&page, "data-page-header", ""));
     assert!(
-        dialog.contains("Once this MCP is saved, select Connect and approve access on Strava.")
+        header.starts_with("Set up Strava Runs inside MyMCPs with your own API application"),
+        "{header}"
+    );
+    assert!(page.contains("aria-label=\"Strava setup\""));
+    // Nothing is saved yet: the first step is the one to do.
+    assert_eq!(
+        steps(&page),
+        [
+            (
+                "current".to_string(),
+                "Create a Strava API application".to_string()
+            ),
+            (
+                "upcoming".to_string(),
+                "Paste its Client ID and Client Secret".to_string()
+            ),
+            (
+                "upcoming".to_string(),
+                "Connect your Strava account".to_string()
+            ),
+        ]
+    );
+    assert!(page.contains("href=\"https://www.strava.com/settings/api\""));
+    assert!(step_text(&page, "Create a Strava API application").contains("Strava API settings"));
+    assert_eq!(
+        copy_fields(&page),
+        [
+            "Website http://localhost:3333",
+            "Authorization Callback Domain localhost"
+        ]
+    );
+    // A built-in MCP has no transport or authentication to choose.
+    assert!(!page.contains("role=\"radio\""));
+    assert!(element(&page, "data-section", "mcp-form").contains("data-editing=\"new\""));
+    assert_eq!(value_of(&page, "Name"), "Strava");
+    assert_eq!(
+        value_of(&page, "Description"),
+        "Read Strava activities, training totals, zones, segments, and routes."
+    );
+    assert!(
+        step_text(&page, "Paste its Client ID and Client Secret").starts_with(
+            "Paste its Client ID and Client Secret Both are shown on the My API Application page once the application exists."
+        )
+    );
+    assert_eq!(
+        field_text(&page, "oauthClientSecret"),
+        "Client Secret Encrypted at rest and only sent to the provider."
+    );
+    assert!(
+        text(&page)
+            .contains("Once this MCP is saved, select Connect and approve access on Strava.")
     );
     // Write access is off until the admin allows it.
-    assert!(dialog.contains("name=\"builtinWriteEnabled\"><span"));
-    assert!(dialog.contains("Lets agents create manual activities, edit activity details, star segments, and update your weight. Turning it on applies the next time you connect or re-authorize."));
-    assert!(dialog.contains("name=\"enabled\" checked>"));
+    assert!(!switched_on(&page, "builtinWriteEnabled"));
+    assert!(text(&page).contains("Lets agents create manual activities, edit activity details, star segments, and update your weight. Turning it on applies the next time you connect or re-authorize."));
+    assert!(switched_on(&page, "enabled"));
 
     // The icon Strava asks for is a file of the instance, ready to download.
-    let icon = between(dialog, "<div class=\"cluster gap-300\">", "</div>");
-    let href = between(icon, "href=\"", "\"")["href=\"".len()..].to_string();
-    assert!(icon.contains("download=\"mymcps-app-icon.png\">"));
-    assert!(icon.contains("Download app icon"));
+    let icon = action(&page, "download-app-icon").unwrap();
+    assert_eq!(text(icon), "Download app icon");
+    let href = mymcps_web::testing::screens::attribute(icon, "href")
+        .unwrap()
+        .to_string();
     let file = app.get(&href).send().await;
     assert_eq!(file.status, StatusCode::OK);
     assert_eq!(file.header("content-type"), Some("image/png"));
@@ -975,11 +1129,12 @@ async fn asks_for_the_public_address_before_an_application_can_be_registered() {
             .send()
             .await
             .text();
-        let dialog = between(&page, "id=\"new-mcp\"", "</dialog>");
-        assert!(dialog.contains(&format!(
-            "<p class=\"banner__title\">Set APP_URL first</p><p>{provider} sends you back to this instance after you approve access. Set APP_URL to its public HTTPS origin and redeploy to see the values to enter.</p>"
+        let form = element(&page, "data-section", "mcp-form");
+        assert!(banners(form).contains(&(
+            "warning".to_string(),
+            format!("Set APP_URL first {provider} sends you back to this instance after you approve access. Set APP_URL to its public HTTPS origin and redeploy to see the values to enter.")
         )));
-        assert!(!dialog.contains("copy-field"));
+        assert!(copy_fields(&page).is_empty());
     }
 }
 
@@ -1114,18 +1269,19 @@ async fn icloud_asks_for_an_address_an_app_specific_password_and_at_least_one_pe
     )
     .await;
     assert_eq!(
-        field_errors(&missing),
+        missing,
         [
-            "Enter your iCloud Mail address, such as name@icloud.com",
-            PASSWORD_HINT
+            (
+                "builtinUsername".to_string(),
+                "Enter your iCloud Mail address, such as name@icloud.com".to_string()
+            ),
+            ("builtinPassword".to_string(), PASSWORD_HINT.to_string()),
+            (
+                "builtinPermissions".to_string(),
+                "Allow at least one permission".to_string()
+            ),
         ]
     );
-    assert!(missing.contains("<p class=\"banner__title\">Allow at least one permission</p><p>Without a permission, agents would get no tool from this MCP.</p>"));
-    // The error is named before the help line of the field.
-    assert!(missing.contains(
-        "aria-invalid=\"true\" aria-describedby=\"new-mcp-username-error new-mcp-username-help\">"
-    ));
-    assert!(missing.contains(">Set up iCloud Mail</h2>"));
 
     // The Apple Account password must never be stored.
     let account_password = refused(
@@ -1151,15 +1307,17 @@ async fn icloud_asks_for_an_address_an_app_specific_password_and_at_least_one_pe
         field_errors(&local_part),
         ["Enter your iCloud Mail address, such as name@icloud.com"]
     );
-    assert!(local_part.contains("name=\"builtinUsername\" type=\"text\" value=\"thomas\""));
 
     let mut unknown_permission = ICLOUD_FORM.to_vec();
     unknown_permission.push(("builtinPermissions[]", "admin"));
     let unknown = refused(&app, &admin, "/mcps", &unknown_permission).await;
-    assert!(field_errors(&unknown).is_empty());
-    assert!(unknown.contains(
-        "<p class=\"banner__title\">iCloud Mail has no &quot;admin&quot; permission</p>"
-    ));
+    assert_eq!(
+        unknown,
+        [(
+            "builtinPermissions".to_string(),
+            "iCloud Mail has no \"admin\" permission".to_string()
+        )]
+    );
 
     let alias = refused(
         &app,
@@ -1176,11 +1334,6 @@ async fn icloud_asks_for_an_address_an_app_specific_password_and_at_least_one_pe
         [
             "Enter up to 20 other addresses of this iCloud account, such as alias@icloud.com, separated by commas"
         ]
-    );
-    assert!(
-        alias.contains(
-            "name=\"builtinAliases\" type=\"text\" value=\"hello@thomas.example, thomas\""
-        )
     );
 
     assert_eq!(count_mcps(&app).await, 0);
@@ -1213,16 +1366,37 @@ async fn icloud_reopens_the_dialog_with_the_reason_when_the_sign_in_is_rejected(
     )
     .await
     .text();
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
-    assert!(dialog.contains("<p class=\"banner__title\">Last connection error</p>"));
-    assert!(dialog.contains("iCloud Mail rejected the sign-in."));
-    assert!(!dialog.contains("Authorization required"));
-    assert!(!dialog.contains(">Connect</a>"));
-    assert!(!dialog.contains("Re-authorize"));
-    assert!(!dialog.contains("Connected."));
+    assert_eq!(
+        banners(&page),
+        [(
+            "critical".to_string(),
+            format!("Last connection error {SIGN_IN_REJECTED}")
+        )]
+    );
+    // The banner says it: no toast says it again.
+    assert!(!toasts(&page).contains("iCloud Mail rejected the sign-in."));
+    assert!(!text(&page).contains("Authorization required"));
+    assert!(action(&page, "connect").is_none());
+    assert!(!text(&page).contains("Re-authorize"));
+    assert!(!text(&page).contains("Connected."));
     // A saved password that does not work has to be entered again.
-    assert!(dialog.contains("<li class=\"step\" data-complete><div class=\"step__body\"><h3 class=\"step__title\"><span class=\"visually-hidden\">Done: </span>Create an app-specific password</h3>"));
-    assert!(dialog.contains("<li class=\"step\" aria-current=\"step\"><div class=\"step__body\"><h3 class=\"step__title\">Enter your address and the password</h3>"));
+    assert_eq!(
+        steps(&page),
+        [
+            (
+                "done".to_string(),
+                "Create an app-specific password".to_string()
+            ),
+            (
+                "current".to_string(),
+                "Enter your address and the password".to_string()
+            ),
+            (
+                "upcoming".to_string(),
+                "Choose what agents can do".to_string()
+            ),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1232,35 +1406,34 @@ async fn icloud_shares_the_address_and_permissions_and_never_the_password_with_t
     let mcp =
         create_icloud_mail_mcp(&app, admin.id, "read send", Some("hello@thomas.example")).await;
 
-    let page = app
-        .get(&format!("/mcps/{}/edit", mcp.id))
-        .login_as(&admin)
-        .send()
-        .await
-        .text();
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
+    let page = edit_dialog(&app, &admin, mcp.id).await;
 
-    assert!(dialog.contains("<input type=\"hidden\" name=\"builtinKey\" value=\"icloud-mail\">"));
-    assert!(dialog.contains("name=\"builtinUsername\" type=\"text\" value=\"thomas@icloud.com\""));
-    assert!(dialog.contains("for=\"edit-mcp-password\">App-specific password (leave blank to keep) <span class=\"field__optional\">Optional</span></label><input class=\"input\" id=\"edit-mcp-password\" name=\"builtinPassword\" type=\"password\" autocomplete=\"off\" aria-describedby=\"edit-mcp-password-help\">"));
+    assert!(page.contains("aria-label=\"iCloud Mail setup\""));
+    assert_eq!(value_of(&page, "iCloud Mail address"), "thomas@icloud.com");
+    assert_eq!(input_type(&page, "App-specific password"), "password");
+    assert_eq!(value_of(&page, "App-specific password"), "");
     assert!(
-        dialog.contains("name=\"builtinAliases\" type=\"text\" value=\"hello@thomas.example\"")
+        field_text(&page, "builtinPassword")
+            .starts_with("App-specific password (leave blank to keep) Optional")
     );
-    assert!(dialog.contains("name=\"builtinPermissions[]\" value=\"read\" checked>"));
-    assert!(dialog.contains("name=\"builtinPermissions[]\" value=\"draft\">"));
-    assert!(dialog.contains("name=\"builtinPermissions[]\" value=\"send\" checked>"));
-    assert!(dialog.contains("name=\"builtinPermissions[]\" value=\"organize\">"));
-    // The sign-in works: the three steps are done.
     assert_eq!(
-        dialog.matches("<li class=\"step\" data-complete>").count(),
-        3
+        value_of(&page, "Other sender addresses"),
+        "hello@thomas.example"
     );
-    assert!(dialog.contains("Connected. Apple cannot limit what an app-specific password reaches"));
+    assert!(allowed(&page, "read"));
+    assert!(!allowed(&page, "draft"));
+    assert!(allowed(&page, "send"));
+    assert!(!allowed(&page, "organize"));
+    // The sign-in works: the three steps are done.
+    assert_eq!(step_states(&page), ["done", "done", "done"]);
+    assert!(
+        text(&page).contains("Connected. Apple cannot limit what an app-specific password reaches")
+    );
     // Apple has nothing to authorize, and write access is not a thing here.
-    assert!(!dialog.contains("Authorization required"));
-    assert!(!dialog.contains("Re-authorize"));
-    assert!(!dialog.contains("Allow write access"));
-    assert!(!dialog.contains("class=\"banner"));
+    assert!(!text(&page).contains("Authorization required"));
+    assert!(!text(&page).contains("Re-authorize"));
+    assert!(!text(&page).contains("Allow write access"));
+    assert_eq!(banners(&page), Vec::<(String, String)>::new());
 
     assert!(!page.contains(PASSWORD));
     assert!(!page.contains(mcp.builtin_password.as_deref().unwrap()));
@@ -1331,9 +1504,13 @@ async fn icloud_keeps_the_saved_password_when_none_is_entered_and_applies_new_pe
         Some("hello@thomas.example tt@icloud.com")
     );
     // The dialog writes them back separated by commas.
-    assert!(edit_dialog(&app, &admin, mcp.id).await.contains(
-        "name=\"builtinAliases\" type=\"text\" value=\"hello@thomas.example, tt@icloud.com\""
-    ));
+    assert_eq!(
+        value_of(
+            &edit_dialog(&app, &admin, mcp.id).await,
+            "Other sender addresses"
+        ),
+        "hello@thomas.example, tt@icloud.com"
+    );
     save(&[
         ("builtinPassword", ""),
         ("builtinPermissions[]", "draft"),
@@ -1348,8 +1525,13 @@ async fn icloud_keeps_the_saved_password_when_none_is_entered_and_applies_new_pe
         &with(&base, &[("builtinPassword", "")]),
     )
     .await;
-    assert!(emptied.contains("<p class=\"banner__title\">Allow at least one permission</p>"));
-    assert!(emptied.contains(">Edit iCloud Mail</h2>"));
+    assert_eq!(
+        emptied,
+        [(
+            "builtinPermissions".to_string(),
+            "Allow at least one permission".to_string()
+        )]
+    );
     let unchanged = find_mcp(&app, mcp.id).await;
     assert_eq!(unchanged.builtin_permissions.as_deref(), Some("draft"));
     assert_eq!(unchanged.builtin_aliases, None);
@@ -1407,42 +1589,61 @@ async fn icloud_guides_the_admin_from_the_template_to_the_setup_form() {
         .send()
         .await
         .text();
-    let dialog = between(&page, "id=\"new-mcp\"", "</dialog>");
 
-    assert!(dialog.contains(">Set up iCloud Mail</h2><p class=\"dialog__subtitle\">Runs inside MyMCPs with an app-specific password</p>"));
+    let header = text(element(&page, "data-page-header", ""));
     assert!(
-        dialog.contains("<ol class=\"steps steps--detailed\" aria-label=\"iCloud Mail setup\">")
+        header.starts_with("Set up iCloud Mail Runs inside MyMCPs with an app-specific password"),
+        "{header}"
     );
-    assert!(dialog.contains("<h3 class=\"step__title\">Create an app-specific password</h3>"));
-    assert!(dialog.contains("<a class=\"link\" href=\"https://account.apple.com/account/manage\" target=\"_blank\" rel=\"noopener noreferrer\">your Apple Account"));
-    assert!(dialog.contains("<input type=\"hidden\" name=\"transport\" value=\"builtin\">"));
-    assert!(dialog.contains("<input type=\"hidden\" name=\"builtinKey\" value=\"icloud-mail\">"));
-    assert!(dialog.contains("for=\"new-mcp-username\">iCloud Mail address</label>"));
-    assert!(dialog.contains("placeholder=\"name@icloud.com\""));
-    assert!(dialog.contains("for=\"new-mcp-password\">App-specific password</label><input class=\"input\" id=\"new-mcp-password\" name=\"builtinPassword\" type=\"password\" placeholder=\"abcd-efgh-ijkl-mnop\""));
-    assert!(dialog.contains("Encrypted at rest and only sent to the provider's mail servers."));
-    assert!(dialog.contains(
-        ">Other sender addresses <span class=\"field__optional\">Optional</span></label>"
-    ));
+    assert!(page.contains("aria-label=\"iCloud Mail setup\""));
+    assert_eq!(
+        steps(&page),
+        [
+            (
+                "current".to_string(),
+                "Create an app-specific password".to_string()
+            ),
+            (
+                "upcoming".to_string(),
+                "Enter your address and the password".to_string()
+            ),
+            (
+                "upcoming".to_string(),
+                "Choose what agents can do".to_string()
+            ),
+        ]
+    );
+    assert!(page.contains("href=\"https://account.apple.com/account/manage\""));
+    assert!(step_text(&page, "Create an app-specific password").contains("your Apple Account"));
+    assert!(element(&page, "data-section", "mcp-form").contains("data-editing=\"new\""));
+    assert!(field_text(&page, "builtinUsername").starts_with("iCloud Mail address"));
+    assert!(
+        mymcps_web::testing::screens::input(&page, "iCloud Mail address")
+            .contains("placeholder=\"name@icloud.com\"")
+    );
+    let password = mymcps_web::testing::screens::input(&page, "App-specific password");
+    assert!(password.contains("type=\"password\""));
+    assert!(password.contains("placeholder=\"abcd-efgh-ijkl-mnop\""));
+    assert!(
+        field_text(&page, "builtinPassword")
+            .ends_with("Encrypted at rest and only sent to the provider's mail servers.")
+    );
+    assert!(field_text(&page, "builtinAliases").starts_with("Other sender addresses Optional"));
 
     // Apple cannot scope the password, so the permissions are chosen here.
     // Only reading is allowed until the admin decides otherwise.
-    assert!(dialog.contains("Saving this MCP signs in to iCloud Mail to check the password. Apple cannot limit what an app-specific password reaches"));
-    assert!(dialog.contains("name=\"builtinPermissions[]\" value=\"read\" checked><span class=\"choice__text\"><span class=\"choice__label\">Read mail</span>"));
-    for (permission, label) in [
-        ("draft", "Save drafts"),
-        ("send", "Send mail"),
-        ("organize", "Organize mail"),
+    assert!(text(&page).contains("Saving this MCP signs in to iCloud Mail to check the password. Apple cannot limit what an app-specific password reaches"));
+    for (permission, label, on) in [
+        ("read", "Read mail", true),
+        ("draft", "Save drafts", false),
+        ("send", "Send mail", false),
+        ("organize", "Organize mail", false),
     ] {
-        assert!(
-            dialog.contains(&format!(
-                "name=\"builtinPermissions[]\" value=\"{permission}\"><span class=\"choice__text\"><span class=\"choice__label\">{label}</span>"
-            )),
-            "{label}"
-        );
+        assert_eq!(allowed(&page, permission), on, "{label}");
+        assert!(text(element(&page, "data-permission", permission)).starts_with(label));
     }
-    assert!(!dialog.contains("Allow write access"));
-    assert!(!dialog.contains("oauthClientId"));
+    assert!(!text(&page).contains("Allow write access"));
+    assert!(!has_field(&page, "oauthClientId"));
 }
 
 // -------------------------------------------------------------- Google Ads
@@ -1505,16 +1706,22 @@ async fn google_ads_creates_the_mcp_with_its_accounts_and_waits_for_authorizatio
 
     // The dialog shows the accounts again: they are not credentials.
     let dialog = edit_dialog(&app, &admin, mcp.id).await;
-    assert!(dialog.contains("name=\"builtinSettings[loginCustomerId]\" type=\"text\" value=\"9876543210\" placeholder=\"123-456-7890\""));
-    assert!(dialog.contains(
-        "name=\"builtinSettings[customerIds]\" type=\"text\" value=\"1234567890 2345678901\""
-    ));
+    assert_eq!(value_of(&dialog, "Manager account ID"), "9876543210");
     assert!(
-        dialog.contains("Connect opens Google Ads so you can approve access with your account.")
+        mymcps_web::testing::screens::input(&dialog, "Manager account ID")
+            .contains("placeholder=\"123-456-7890\"")
+    );
+    assert_eq!(
+        value_of(&dialog, "Accounts agents may use"),
+        "1234567890 2345678901"
+    );
+    assert!(
+        text(&dialog)
+            .contains("Connect opens Google Ads so you can approve access with your account.")
     );
     assert!(!dialog.contains("google-client-secret"));
     // One scope reads and writes, so there is nothing to grant again for write access.
-    assert!(!dialog.contains("Write access not granted yet"));
+    assert!(!text(&dialog).contains("Write access not granted yet"));
 }
 
 #[tokio::test]
@@ -1537,22 +1744,25 @@ async fn google_ads_reports_every_wrong_field_of_the_dialog_at_once() {
     )
     .await;
 
+    // Each field says what is wrong with it.
     assert_eq!(
-        field_errors(&dialog),
+        dialog,
         [
-            "The Google Client ID ends in .apps.googleusercontent.com",
-            "Enter the ID of the manager account, such as 123-456-7890",
-            "Enter up to 50 Google Ads account IDs, such as 123-456-7890, separated by commas",
+            (
+                "oauthClientId".to_string(),
+                "The Google Client ID ends in .apps.googleusercontent.com".to_string()
+            ),
+            (
+                "builtinSettings.loginCustomerId".to_string(),
+                "Enter the ID of the manager account, such as 123-456-7890".to_string()
+            ),
+            (
+                "builtinSettings.customerIds".to_string(),
+                "Enter up to 50 Google Ads account IDs, such as 123-456-7890, separated by commas"
+                    .to_string()
+            ),
         ]
     );
-    // What was typed is in the fields again, as it was typed.
-    assert!(
-        dialog.contains("name=\"builtinSettings[loginCustomerId]\" type=\"text\" value=\"12345\"")
-    );
-    assert!(dialog.contains(
-        "name=\"builtinSettings[customerIds]\" type=\"text\" value=\"123-456-7890, acme\""
-    ));
-    assert!(dialog.contains("id=\"new-mcp-login-customer-id-error\""));
     assert_eq!(count_mcps(&app).await, 0);
 }
 
@@ -1686,29 +1896,55 @@ async fn google_ads_guides_the_admin_through_its_own_setup() {
         .send()
         .await
         .text();
-    let dialog = between(&page, "id=\"new-mcp\"", "</dialog>");
 
-    assert!(dialog.contains(">Set up Google Ads</h2><p class=\"dialog__subtitle\">Runs inside MyMCPs with an OAuth client from your own Google Cloud project</p>"));
-    assert!(dialog.contains("<h3 class=\"step__title\">Create a Google Cloud OAuth client</h3>"));
-    assert!(dialog.contains(
+    let header = text(element(&page, "data-page-header", ""));
+    assert!(header.starts_with("Set up Google Ads Runs inside MyMCPs with an OAuth client from your own Google Cloud project"), "{header}");
+    assert_eq!(
+        steps(&page),
+        [
+            (
+                "current".to_string(),
+                "Create a Google Cloud OAuth client".to_string()
+            ),
+            (
+                "upcoming".to_string(),
+                "Paste its Client ID and Client Secret, and choose the accounts".to_string()
+            ),
+            (
+                "upcoming".to_string(),
+                "Connect your Google Ads account".to_string()
+            ),
+        ]
+    );
+    assert!(page.contains(
         "href=\"https://console.cloud.google.com/apis/library/googleads.googleapis.com\""
     ));
     // The redirect URI Google asks for, and no application icon.
-    assert!(dialog.contains("<span class=\"field__label\">Authorized redirect URI</span><div class=\"copy-field copy-field--wrap\"><span class=\"copy-field__value\">http://localhost:3333/mcps/oauth/callback</span>"));
-    assert!(dialog.contains("aria-label=\"Copy authorized redirect URI\""));
-    assert!(!dialog.contains("Download app icon"));
-    assert!(dialog.contains("<h3 class=\"step__title\">Paste its Client ID and Client Secret, and choose the accounts</h3>"));
-    assert!(dialog.contains("placeholder=\"1234567890-abc123.apps.googleusercontent.com\""));
-    assert!(dialog.contains("for=\"new-mcp-login-customer-id\">Manager account ID <span class=\"field__optional\">Optional</span></label>"));
-    assert!(dialog.contains(
-        "name=\"builtinSettings[loginCustomerId]\" type=\"text\" placeholder=\"123-456-7890\""
-    ));
-    assert!(dialog.contains("for=\"new-mcp-customer-ids\">Accounts agents may use <span class=\"field__optional\">Optional</span></label>"));
-    assert!(dialog.contains("Limits every tool to these Google Ads accounts. Left blank, agents reach every account your sign-in does."));
-    assert!(dialog.contains("<h3 class=\"step__title\">Connect your Google Ads account</h3>"));
+    assert_eq!(
+        copy_fields(&page),
+        ["Authorized redirect URI http://localhost:3333/mcps/oauth/callback"]
+    );
+    assert!(page.contains("aria-label=\"Copy authorized redirect URI\""));
+    assert!(action(&page, "download-app-icon").is_none());
+    assert!(
+        mymcps_web::testing::screens::input(&page, "Client ID")
+            .contains("placeholder=\"1234567890-abc123.apps.googleusercontent.com\"")
+    );
+    assert!(
+        field_text(&page, "builtinSettings.loginCustomerId")
+            .starts_with("Manager account ID Optional")
+    );
+    assert!(
+        mymcps_web::testing::screens::input(&page, "Manager account ID")
+            .contains("placeholder=\"123-456-7890\"")
+    );
+    assert_eq!(
+        field_text(&page, "builtinSettings.customerIds"),
+        "Accounts agents may use Optional Limits every tool to these Google Ads accounts. Left blank, agents reach every account your sign-in does."
+    );
     // Its one scope reads and writes: write access needs no new authorization.
     assert!(
-        dialog
+        text(&page)
             .contains("which you can change under Tool approvals. It applies as soon as you save.")
     );
 }
@@ -1765,9 +2001,9 @@ async fn google_ads_applies_write_access_without_a_new_authorization() {
         [("customerIds".to_string(), "1234567890".to_string())]
     );
     let dialog = edit_dialog(&app, &admin, mcp.id).await;
-    assert!(dialog.contains("name=\"builtinWriteEnabled\" checked>"));
-    assert!(!dialog.contains("Write access not granted yet"));
-    assert!(dialog.contains("Connected. MyMCPs reads the accounts"));
+    assert!(switched_on(&dialog, "builtinWriteEnabled"));
+    assert!(!text(&dialog).contains("Write access not granted yet"));
+    assert!(text(&dialog).contains("Connected. MyMCPs reads the accounts"));
 }
 
 // ------------------------------------------------------------------- Gmail
@@ -1783,20 +2019,42 @@ async fn gmail_guides_the_admin_through_its_own_setup() {
         .send()
         .await
         .text();
-    let dialog = between(&page, "id=\"new-mcp\"", "</dialog>");
 
-    assert!(dialog.contains(">Set up Gmail</h2><p class=\"dialog__subtitle\">Runs inside MyMCPs with an OAuth client from your own Google Cloud project</p>"));
-    assert!(dialog.contains("<input type=\"hidden\" name=\"builtinKey\" value=\"gmail\">"));
+    let header = text(element(&page, "data-page-header", ""));
+    assert!(header.starts_with("Set up Gmail Runs inside MyMCPs with an OAuth client from your own Google Cloud project"), "{header}");
+    assert!(page.contains("aria-label=\"Gmail setup\""));
     assert!(
-        dialog.contains(
+        page.contains(
             "href=\"https://console.cloud.google.com/apis/library/gmail.googleapis.com\""
         )
     );
-    assert!(dialog.contains("<span class=\"field__label\">Authorized redirect URI</span><div class=\"copy-field copy-field--wrap\"><span class=\"copy-field__value\">http://localhost:3333/mcps/oauth/callback</span>"));
-    assert!(dialog.contains("<h3 class=\"step__title\">Choose the OAuth client</h3>"));
-    assert!(dialog.contains("<h3 class=\"step__title\">Connect your Gmail account</h3>"));
-    assert!(dialog.contains("Allow write access"));
-    assert!(!dialog.contains("builtinSettings["));
+    assert_eq!(
+        copy_fields(&page),
+        ["Authorized redirect URI http://localhost:3333/mcps/oauth/callback"]
+    );
+    assert_eq!(
+        steps(&page),
+        [
+            (
+                "current".to_string(),
+                "Enable the API in a Google Cloud project".to_string()
+            ),
+            (
+                "upcoming".to_string(),
+                "Choose the OAuth client".to_string()
+            ),
+            (
+                "upcoming".to_string(),
+                "Connect your Gmail account".to_string()
+            ),
+        ]
+    );
+    // No client is saved yet: the form asks for a new one.
+    assert!(field_text(&page, "credentialName").starts_with("Name Optional"));
+    assert!(has_field(&page, "oauthClientId"));
+    assert!(!has_field(&page, "oauthCredentialId"));
+    assert!(text(&page).contains("Allow write access"));
+    assert!(!page.contains("data-field=\"builtinSettings."));
 }
 
 /// Sends the admin to Google, and returns the address they are sent to.

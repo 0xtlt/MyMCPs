@@ -22,7 +22,7 @@ use mymcps_upstream::Upstream;
 use mymcps_web::AppState;
 use mymcps_web::state::builtins;
 use mymcps_web::testing::factories::{create_admin, create_mcp, create_member, create_team};
-use mymcps_web::testing::screens::{element, is_live, text};
+use mymcps_web::testing::screens::{element, is_live, text, toasts};
 use mymcps_web::testing::{TestApp, TestResponse};
 use serde_json::json;
 
@@ -58,12 +58,6 @@ async fn page(app: &TestApp, user: &mymcps_core::models::User, path: &str) -> Te
     let response = app.get(path).login_as(user).send().await;
     assert_eq!(response.status, StatusCode::OK, "{path}");
     response
-}
-
-/// The rows of the table, one piece of the page for each.
-fn table_rows(page: &str) -> Vec<&str> {
-    let body = between(page, "<tbody>", "</tbody>");
-    body.split("<tr>").skip(1).collect()
 }
 
 // --- the registry ---
@@ -680,21 +674,24 @@ async fn answers_the_address_of_an_mcp_by_opening_its_dialog() {
     assert_eq!(missing.flashed("error"), Some(json!("MCP not found")));
     assert_eq!(missing.flashed("editingMcpId"), None);
 
-    // The registry then draws the dialog open.
+    // The registry then sends the browser on to the form of that MCP.
     let opened = reopened(
         &app,
         app.get("/mcps").login_as(&admin).session(shown.session()),
     )
     .await
     .text();
-    assert!(opened.contains("id=\"edit-mcp\""));
-    assert!(opened.contains("data-open"));
-    assert!(opened.contains("<h2 class=\"dialog__title\" id=\"edit-mcp-title\">Edit Docs</h2>"));
+    assert!(is_live(&opened));
+    assert!(
+        element(&opened, "data-section", "mcp-form")
+            .contains(&format!("data-editing=\"{}\"", mcp.id))
+    );
+    assert!(text(&opened).contains("Edit Docs"));
 
-    // Without it, the registry is the live screen, and no dialog.
+    // Without it, the registry is the live screen, and no form.
     let closed = page(&app, &admin, "/mcps").await.text();
     assert!(is_live(&closed));
-    assert!(!closed.contains("edit-mcp"));
+    assert!(!closed.contains("data-section=\"mcp-form\""));
 
     // A flashed id that is not one the server wrote opens nothing.
     for forged in [json!("7"), json!(1.5), json!({ "id": mcp.id }), json!(999)] {
@@ -725,65 +722,42 @@ async fn opens_the_edit_dialog_at_its_own_address() {
     create_mcp(&app, admin.id, |mcp| mcp.name = "Other".into()).await;
     let path = format!("/mcps/{}/edit", mcp.id);
 
-    // A full page: the registry, and the dialog open over it.
+    // A screen of its own, drawn on the server, that keeps the list behind it.
     let full = page(&app, &admin, &format!("{path}?transport=http"))
         .await
         .text();
-    assert!(full.contains("<span class=\"cell-title\">Other</span>"));
-    assert!(full.contains("data-dialog-return=\"/mcps?transport=http\" data-open"));
-    let dialog = between(&full, "id=\"edit-mcp\"", "</dialog>");
-    assert!(
-        dialog
-            .contains("<p class=\"dialog__subtitle\"><span class=\"text-code-md\">docs</span></p>")
-    );
-    assert!(dialog.contains(&format!(
-        "<form class=\"dialog__body\" id=\"edit-mcp-form\" method=\"post\" action=\"/mcps/{}?_method=PUT\" data-async>",
-        mcp.id
-    )));
-    assert!(dialog.contains("name=\"name\" type=\"text\" value=\"Docs\""));
-    assert!(dialog.contains("name=\"description\" type=\"text\" value=\"Search the docs\""));
-    assert!(dialog.contains("name=\"transport\" value=\"http\" checked"));
-    assert!(dialog.contains("name=\"httpUrl\" type=\"text\" value=\"https://docs.example/mcp\""));
-    assert!(dialog.contains("name=\"authType\" value=\"auto\" checked"));
-    assert!(dialog.contains("name=\"enabled\" checked"));
-    assert!(dialog.contains("<span class=\"badge badge--success push-end\">Ready</span>"));
-    // The other requests of the dialog are forms of their own.
-    assert!(dialog.contains(&format!(
-        "<form id=\"edit-mcp-probe\" method=\"post\" action=\"/mcps/{}/probe\" data-async hidden>",
-        mcp.id
-    )));
-    assert!(dialog.contains(&format!(
-        "<form id=\"edit-mcp-delete\" method=\"post\" action=\"/mcps/{}?_method=DELETE\" data-confirm=\"This cannot be undone.\" data-confirm-title=\"Delete Docs?\"",
-        mcp.id
-    )));
-    assert!(dialog.contains("form=\"edit-mcp-delete\">Delete</button>"));
-    assert!(dialog.contains("form=\"edit-mcp-form\">Save changes</button>"));
-    assert!(dialog.contains(&format!("href=\"/mcps/{}/tools\"", mcp.id)));
+    assert!(is_live(&full));
+    assert!(!text(&full).contains("Other"));
+    let header = text(element(&full, "data-page-header", ""));
+    assert!(header.contains("Edit Docs"), "{header}");
+    assert!(header.ends_with("docs"), "{header}");
+    assert!(element(&full, "data-action", "cancel").contains("href=\"/mcps?transport=http\""));
+    assert_eq!(value_of(&full, "Name"), "Docs");
+    assert_eq!(value_of(&full, "Description"), "Search the docs");
+    assert_eq!(chosen(&full, "transport"), "http");
+    assert_eq!(value_of(&full, "HTTP URL"), "https://docs.example/mcp");
+    assert_eq!(chosen(&full, "authType"), "auto");
+    assert!(switched_on(&full, "enabled"));
+    assert!(section_text(&full, "mcp-actions").ends_with("Ready"));
+    // What the screen does besides saving it.
+    assert!(action(&full, "probe").is_some());
+    assert!(action(&full, "delete").is_some());
+    assert_eq!(text(action(&full, "save").unwrap()), "Save changes");
+    assert!(full.contains(&format!("href=\"/mcps/{}/tools\"", mcp.id)));
     // Nothing went wrong, nothing to connect: no banner.
-    assert!(!dialog.contains("class=\"banner"));
+    assert_eq!(banners(&full), Vec::<(String, String)>::new());
 
-    // The page script asks for the content of the dialog alone.
-    let fragment = from_script(app.get(&path))
-        .header("x-fragment", "edit-mcp")
-        .login_as(&admin)
-        .send()
-        .await;
-    assert_eq!(fragment.status, StatusCode::OK);
-    let fragment = fragment.text();
-    assert!(fragment.starts_with("<div class=\"dialog__header\">"));
-    assert!(fragment.contains("Edit Docs"));
-    assert!(!fragment.contains("<html"));
-    assert!(!fragment.contains("cell-title"));
-
-    // An MCP that is gone sends the script back to the registry.
-    let gone = from_script(app.get("/mcps/999/edit"))
-        .header("x-fragment", "edit-mcp")
-        .login_as(&admin)
-        .send()
-        .await;
-    assert_eq!(gone.status, StatusCode::NO_CONTENT);
-    assert_eq!(gone.header("x-location"), Some("/mcps"));
+    // An MCP that is gone, or of another team, sends the browser back to
+    // the registry, which says so.
+    let gone = app.get("/mcps/999/edit").login_as(&admin).send().await;
+    assert_redirect(&gone, "/mcps");
     assert_eq!(gone.flashed("error"), Some(json!("MCP not found")));
+    let gone = app
+        .get("/mcps/999/edit?transport=http")
+        .login_as(&admin)
+        .send()
+        .await;
+    assert_eq!(gone.location(), Some("/mcps?transport=http"));
 }
 
 #[tokio::test]
@@ -806,14 +780,17 @@ async fn opens_on_the_last_error_and_says_it_once() {
         .await
         .text();
 
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
-    assert!(dialog.contains("<div class=\"banner banner--critical\" role=\"alert\">"));
-    assert!(dialog.contains(
-        "<p class=\"banner__title\">Last connection error</p><p>HTTP 503 from upstream</p>"
-    ));
-    assert!(dialog.contains("<span class=\"badge badge--critical push-end\">Error</span>"));
+    assert_eq!(
+        banners(&page),
+        vec![(
+            "critical".to_string(),
+            "Last connection error HTTP 503 from upstream".to_string()
+        )]
+    );
+    assert!(element(&page, "data-section", "last-error").contains("role=\"alert\""));
+    assert!(section_text(&page, "mcp-actions").ends_with("Error"));
     // The banner says it: no toast repeats it.
-    assert!(!page.contains("<p class=\"toast__message\">HTTP 503 from upstream</p>"));
+    assert!(!toasts(&page).contains("HTTP 503 from upstream"));
 
     // Another message is still shown.
     let mut session = serde_json::Map::new();
@@ -824,10 +801,18 @@ async fn opens_on_the_last_error_and_says_it_once() {
     let page = reopened(&app, app.get("/mcps").login_as(&admin).session(session))
         .await
         .text();
-    assert!(page.contains("<p class=\"toast__message\">Update failed</p>"));
+    assert!(toasts(&page).contains("Update failed"));
 }
 
 // --- the gallery of templates (tests/browser/mcp_template_gallery.spec.ts) ---
+
+/// The templates the gallery shows, by their id.
+fn template_cards(page: &str) -> Vec<String> {
+    mymcps_web::testing::screens::all(page, "data-template")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
 
 #[tokio::test]
 async fn offers_the_templates_of_the_gallery() {
@@ -835,44 +820,47 @@ async fn offers_the_templates_of_the_gallery() {
     let admin = create_admin(&app).await;
 
     let page = page(&app, &admin, "/mcps/new").await.text();
-    let gallery = between(&page, "id=\"add-mcp\"", "</dialog>");
-
-    // The address means the gallery is open.
-    assert!(page.contains("<dialog class=\"dialog dialog--xl\" id=\"add-mcp\" aria-labelledby=\"add-mcp-title\" data-open data-dialog-return=\"/mcps\">"));
-    assert!(gallery.contains("Start from a trusted template or configure your own server"));
+    assert!(is_live(&page));
+    let gallery = element(&page, "data-section", "add-mcp");
+    assert!(text(gallery).contains("Start from a trusted template or configure your own server"));
+    // The gallery opens on its first tab: Popular.
     assert_eq!(
-        gallery.matches("<article class=\"template-card\"").count(),
-        22
+        template_cards(&page),
+        [
+            "notion",
+            "shopify-dev",
+            "github",
+            "linear",
+            "atlassian-rovo",
+            "postman",
+            "sentry",
+            "microsoft-learn",
+            "strava",
+            "icloud-mail",
+            "google-ads",
+            "gmail",
+        ]
     );
-    // Without the page script the gallery shows its first tab: Popular.
     assert_eq!(
-        gallery.matches("data-filter-item").count()
-            - gallery
-                .matches("\" hidden><div class=\"template-card__header\">")
-                .count(),
-        12
+        text(element(&page, "data-testid", "template-count")),
+        "12 templates"
     );
-    assert!(gallery.contains(
-        "data-filter-count data-singular=\"template\" data-plural=\"templates\">12 templates</p>"
-    ));
-    for name in [
-        "Notion",
-        "Shopify Dev",
-        "Atlassian Rovo",
-        "GitHub",
-        "Supabase",
-        "Postman",
-        "Microsoft Learn",
-        "Google Ads",
-        "Gmail",
+    for (id, name) in [
+        ("notion", "Notion"),
+        ("shopify-dev", "Shopify Dev"),
+        ("atlassian-rovo", "Atlassian Rovo"),
+        ("github", "GitHub"),
+        ("postman", "Postman"),
+        ("microsoft-learn", "Microsoft Learn"),
+        ("google-ads", "Google Ads"),
+        ("gmail", "Gmail"),
     ] {
-        assert!(
-            gallery.contains(&format!("<h3 class=\"template-card__name\">{name}</h3>")),
-            "{name}"
-        );
+        let card = element(&page, "data-template", id);
+        assert!(text(card).starts_with(name), "{name}");
     }
 
-    // Every category is a tab of the filter, Marketing included.
+    // Every category is a tab, Marketing included.
+    let tabs = element(&page, "data-section", "template-tabs");
     for (value, label) in [
         ("popular", "Popular"),
         ("all", "All"),
@@ -881,66 +869,41 @@ async fn offers_the_templates_of_the_gallery() {
         ("commerce", "Commerce"),
         ("marketing", "Marketing"),
         ("infrastructure", "Infrastructure"),
-        ("health", "Health &amp; fitness"),
+        ("health", "Health & fitness"),
     ] {
+        let tab = element(tabs, "data-tab", value);
         assert!(
-            gallery.contains(&format!(
-                "role=\"tab\" data-filter-value=\"{value}\" aria-selected=\"{}\"",
-                value == "popular"
-            )),
+            tab.contains(&format!("aria-selected=\"{}\"", value == "popular")),
             "{value}"
         );
-        assert!(gallery.contains(&format!(">{label}</button>")), "{label}");
+        assert_eq!(text(tab), label);
     }
 
-    // What the search and the tabs look at.
-    let shopify = between(gallery, "data-filter-text=\"shopify dev", "</article>");
-    assert!(shopify.contains("data-filter-tags=\"popular commerce\""));
-    assert!(shopify.contains("<p class=\"template-card__category\">Commerce</p>"));
-    // A popular template says so next to its action, where a badge has room.
-    assert!(shopify.contains("<a class=\"button button--secondary\" href=\"/mcps/new?template=shopify-dev\">Set up Shopify Dev</a><span class=\"badge badge--no-dot template-card__popular\">Popular</span>"));
+    // A card says what the template is, and says so when it is popular.
+    let shopify = text(element(&page, "data-template", "shopify-dev"));
+    assert!(shopify.starts_with("Shopify Dev Commerce"), "{shopify}");
+    assert!(shopify.ends_with("Set up Shopify Dev Popular"), "{shopify}");
     assert!(!shopify.contains("Built-in"));
-    let stripe = between(gallery, "data-filter-text=\"stripe", "</article>");
-    assert!(stripe.contains("data-filter-tags=\"commerce\" hidden"));
-    assert!(!stripe.contains("Popular"));
-    // A built-in MCP says so in its header, and the search finds it by that word.
-    for (text, category, tags) in [
-        ("strava", "Health &amp; fitness", "popular health"),
-        ("icloud mail", "Productivity", "popular productivity"),
-        ("google ads", "Marketing", "popular marketing"),
-        ("gmail", "Productivity", "popular productivity"),
+    // A built-in MCP says so in its header.
+    for (id, header) in [
+        ("strava", "Strava Health & fitness Built-in"),
+        ("icloud-mail", "iCloud Mail Productivity Built-in"),
+        ("google-ads", "Google Ads Marketing Built-in"),
+        ("gmail", "Gmail Productivity Built-in"),
     ] {
-        let card = between(
-            gallery,
-            &format!("data-filter-text=\"{text} "),
-            "</article>",
-        );
-        assert!(
-            card.contains(&format!("built-in\" data-filter-tags=\"{tags}\"")),
-            "{text}"
-        );
-        assert!(
-            card.contains(&format!(
-                "<p class=\"template-card__category\">{category}</p></div><span class=\"badge badge--no-dot\">Built-in</span>"
-            )),
-            "{text}"
-        );
-        assert!(
-            card.contains(
-                "<span class=\"badge badge--no-dot template-card__popular\">Popular</span>"
-            )
-        );
+        let card = text(element(&page, "data-template", id));
+        assert!(card.starts_with(header), "{card}");
+        assert!(card.ends_with("Popular"), "{card}");
     }
-    assert_eq!(gallery.matches(">Built-in</span>").count(), 5);
-    assert_eq!(gallery.matches(">Popular</span>").count(), 12);
+    // Every built-in MCP but Search Console is popular, on the first tab.
+    assert_eq!(text(gallery).matches("Built-in").count(), 4);
+    assert_eq!(text(gallery).matches("Popular").count(), 12 + 1);
 
-    assert!(gallery.contains("No templates found"));
-    assert!(gallery.contains("href=\"/mcps/new?template=custom\">"));
-    assert!(gallery.contains("Custom MCP"));
+    assert!(action(&page, "custom-mcp").is_some());
     // A template that does not exist is the gallery again.
     let unknown = page_of(&app, &admin, "/mcps/new?template=nope").await;
-    assert!(unknown.contains("id=\"add-mcp\" aria-labelledby=\"add-mcp-title\" data-open"));
-    assert!(!unknown.contains("id=\"new-mcp\""));
+    assert!(unknown.contains("data-section=\"add-mcp\""));
+    assert!(!unknown.contains("data-section=\"mcp-form\""));
 }
 
 async fn page_of(app: &TestApp, user: &mymcps_core::models::User, path: &str) -> String {
@@ -953,68 +916,60 @@ async fn prefills_the_setup_form_of_a_template() {
     let admin = create_admin(&app).await;
 
     let shopify = page_of(&app, &admin, "/mcps/new?template=shopify-dev").await;
-    let dialog = between(&shopify, "id=\"new-mcp\"", "</dialog>");
-    assert!(shopify.contains("<dialog class=\"dialog\" id=\"new-mcp\" aria-labelledby=\"new-mcp-title\" data-open data-dialog-static data-dialog-return=\"/mcps\">"));
-    // The gallery stays in the page, closed.
-    assert!(shopify.contains(
-        "id=\"add-mcp\" aria-labelledby=\"add-mcp-title\" data-dialog-return=\"/mcps\">"
-    ));
-    assert!(
-        dialog.contains("<h2 class=\"dialog__title\" id=\"new-mcp-title\">Set up Shopify Dev</h2>")
-    );
-    assert!(dialog.contains("Review the prefilled settings, then add this MCP"));
-    assert!(dialog.contains("<form class=\"dialog__body\" id=\"new-mcp-form\" method=\"post\" action=\"/mcps\" data-async>"));
-    assert!(dialog.contains("<input type=\"hidden\" name=\"template\" value=\"shopify-dev\">"));
-    assert!(dialog.contains("name=\"name\" type=\"text\" value=\"Shopify Dev\""));
-    assert!(dialog.contains("name=\"npmPackage\" type=\"text\" value=\"@shopify/dev-mcp\""));
-    assert!(dialog.contains("name=\"npmVersion\" type=\"text\" value=\"latest\""));
-    assert!(dialog.contains("name=\"transport\" value=\"npm\" checked"));
-    assert!(!dialog.contains("name=\"transport\" value=\"http\" checked"));
-    // The fields of the other transport are in the form, hidden.
-    assert!(dialog.contains("<div class=\"field\" data-show-when=\"transport=http\" hidden>"));
-    assert!(dialog.contains("<div class=\"stack\" data-show-when=\"transport=npm\">"));
-    assert!(dialog.contains("href=\"/mcps/new\">"));
-    assert!(dialog.contains("Back to templates"));
-    assert!(dialog.contains("form=\"new-mcp-form\">Add MCP</button>"));
+    assert!(shopify.contains("data-section=\"new-mcp\""));
+    // The form replaces the gallery on the same screen.
+    assert!(!shopify.contains("data-section=\"gallery\""));
+    let header = text(element(&shopify, "data-page-header", ""));
+    assert!(header.starts_with("Set up Shopify Dev"), "{header}");
+    assert!(header.contains("Review the prefilled settings, then add this MCP"));
+    assert!(element(&shopify, "data-section", "mcp-form").contains("data-editing=\"new\""));
+    assert_eq!(value_of(&shopify, "Name"), "Shopify Dev");
+    assert_eq!(value_of(&shopify, "npm package"), "@shopify/dev-mcp");
+    assert_eq!(value_of(&shopify, "Version"), "latest");
+    assert_eq!(chosen(&shopify, "transport"), "npm");
+    // The fields of the other transport are not drawn.
+    assert!(!has_field(&shopify, "httpUrl"));
+    assert!(has_field(&shopify, "npmPackage"));
+    assert!(element(&shopify, "data-action", "back-to-templates").contains("href=\"/mcps/new\""));
+    assert_eq!(text(action(&shopify, "save").unwrap()), "Add MCP");
 
     let atlassian = page_of(&app, &admin, "/mcps/new?template=atlassian-rovo").await;
-    assert!(atlassian.contains(
-        "name=\"httpUrl\" type=\"text\" value=\"https://mcp.atlassian.com/v1/mcp/authv2\""
-    ));
-    assert!(atlassian.contains("<div class=\"field\" data-show-when=\"transport=http\">"));
+    assert_eq!(
+        value_of(&atlassian, "HTTP URL"),
+        "https://mcp.atlassian.com/v1/mcp/authv2"
+    );
+    assert!(!has_field(&atlassian, "npmPackage"));
 
     let mongodb = page_of(&app, &admin, "/mcps/new?template=mongodb").await;
-    assert!(mongodb.contains("name=\"npmPackage\" type=\"text\" value=\"mongodb-mcp-server\""));
-    assert!(mongodb.contains("name=\"npmArgs\" type=\"text\" value=\"--readOnly\""));
-    assert!(
-        mongodb
-            .contains("name=\"npmEnv[0][name]\" type=\"text\" value=\"MDB_MCP_CONNECTION_STRING\"")
-    );
+    assert_eq!(value_of(&mongodb, "npm package"), "mongodb-mcp-server");
+    assert_eq!(value_of(&mongodb, "Extra args"), "--readOnly");
+    let row = element(&mongodb, "data-env-row", "0");
+    assert_eq!(value_of(row, "Name"), "MDB_MCP_CONNECTION_STRING");
     // Its value is the admin's to enter.
-    assert!(
-        mongodb
-            .contains("name=\"npmEnv[0][value]\" type=\"password\" autocomplete=\"off\" required>")
-    );
+    assert_eq!(value_of(row, "Value"), "");
+    assert_eq!(input_type(row, "Value"), "password");
 
     let context7 = page_of(&app, &admin, "/mcps/new?template=context7").await;
-    assert!(context7.contains("name=\"authType\" value=\"bearer\" checked"));
-    assert!(context7.contains("<div class=\"field\" data-show-when=\"authType=bearer\">"));
+    assert_eq!(chosen(&context7, "authType"), "bearer");
+    assert!(has_field(&context7, "authBearer"));
 
     // A custom MCP starts from nothing: HTTP, Auto, enabled, the name to type.
     let custom = page_of(&app, &admin, "/mcps/new?template=custom&status=error").await;
-    let dialog = between(&custom, "id=\"new-mcp\"", "</dialog>");
-    assert!(dialog.contains(">Set up a custom MCP</h2>"));
-    assert!(dialog.contains("Register an HTTP or npm upstream server"));
-    assert!(!dialog.contains("name=\"template\""));
-    assert!(dialog.contains("name=\"name\" type=\"text\" autocomplete=\"off\" autofocus>"));
-    assert!(dialog.contains("name=\"transport\" value=\"http\" checked"));
-    assert!(dialog.contains("name=\"authType\" value=\"auto\" checked"));
-    assert!(dialog.contains("name=\"enabled\" checked"));
-    assert!(dialog.contains("<div class=\"repeat-list\" data-repeat-list></div>"));
-    assert!(!dialog.contains("class=\"banner"));
-    // The list behind the dialog stays as it was.
-    assert!(custom.contains("data-dialog-return=\"/mcps?status=error\""));
-    assert!(dialog.contains("href=\"/mcps/new?status=error\">"));
+    let header = text(element(&custom, "data-page-header", ""));
+    assert!(header.starts_with("Set up a custom MCP"), "{header}");
+    assert!(header.contains("Register an HTTP or npm upstream server"));
+    assert_eq!(value_of(&custom, "Name"), "");
+    assert_eq!(chosen(&custom, "transport"), "http");
+    assert_eq!(chosen(&custom, "authType"), "auto");
+    assert!(switched_on(&custom, "enabled"));
+    assert!(!custom.contains("data-env-row"));
+    assert_eq!(banners(&custom), Vec::<(String, String)>::new());
+    // The list behind the form stays as it was.
+    assert!(element(&custom, "data-action", "cancel").contains("href=\"/mcps?status=error\""));
+    assert!(
+        element(&custom, "data-action", "back-to-templates")
+            .contains("href=\"/mcps/new?status=error\"")
+    );
 }
 
 // --- creating, editing and deleting ---
@@ -1127,20 +1082,22 @@ async fn reopens_the_dialog_of_an_mcp_that_wants_oauth() {
     )
     .await
     .text();
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
-    assert!(page.contains("<p class=\"toast__message\">MCP created</p>"));
-    assert!(dialog.contains("<div class=\"banner banner--warning\" role=\"status\">"));
-    assert!(dialog.contains("<p class=\"banner__title\">Authorization required</p><p>This MCP requires OAuth. Connect your account to finish setup.</p>"));
-    assert!(dialog.contains(&format!(
-        "<a class=\"button button--secondary\" href=\"/mcps/{}/oauth/start\">Connect</a>",
-        mcp.id
-    )));
-    assert!(dialog.contains("<span class=\"badge badge--warning push-end\">Draft</span>"));
-    // The row offers it too.
-    assert!(table_rows(&page)[0].contains(&format!(
-        "<a class=\"menu__item\" role=\"menuitem\" href=\"/mcps/{}/oauth/start\">",
-        mcp.id
-    )));
+    assert!(toasts(&page).contains("MCP created"));
+    assert_eq!(
+        banners(&page),
+        vec![(
+            "warning".to_string(),
+            "Authorization required This MCP requires OAuth. Connect your account to finish setup. Connect"
+                .to_string()
+        )]
+    );
+    let connect = element(&page, "data-section", "authorization");
+    assert!(connect.contains(&format!("href=\"/mcps/{}/oauth/start\"", mcp.id)));
+    assert_eq!(text(element(connect, "data-action", "connect")), "Connect");
+    assert!(section_text(&page, "mcp-actions").ends_with("Draft"));
+    // The registry says it waits for it.
+    let registry = page_of(&app, &admin, "/mcps").await;
+    assert!(registry_rows(&registry)[0].1.contains("Draft"));
 }
 
 /// A server that lists its tools to anyone, and publishes the provider that
@@ -1192,11 +1149,15 @@ async fn connects_an_mcp_that_lists_its_tools_without_an_account() {
     let shown = page(&app, &admin, &format!("/mcps/{}/edit", mcp.id))
         .await
         .text();
-    let dialog = between(&shown, "id=\"edit-mcp\"", "</dialog>");
-    assert!(dialog.contains("<div class=\"banner\" role=\"status\">"));
-    assert!(dialog.contains("<p class=\"banner__title\">Account may be needed</p><p>This server lists its tools without an account, but may refuse calls until you connect one.</p>"));
-    assert!(dialog.contains(&connect));
-    assert!(table_rows(&shown)[0].contains(&connect));
+    assert_eq!(
+        banners(&shown),
+        vec![(
+            "info".to_string(),
+            "Account may be needed This server lists its tools without an account, but may refuse calls until you connect one. Connect"
+                .to_string()
+        )]
+    );
+    assert!(element(&shown, "data-section", "connect").contains(&connect));
     let tested = app
         .post(&format!("/mcps/{}/probe", mcp.id))
         .login_as(&admin)
@@ -1229,9 +1190,8 @@ async fn connects_an_mcp_that_lists_its_tools_without_an_account() {
     let shown = page(&app, &admin, &format!("/mcps/{}/edit", mcp.id))
         .await
         .text();
-    let dialog = between(&shown, "id=\"edit-mcp\"", "</dialog>");
-    assert!(dialog.contains("<p class=\"banner__title\">Authorization required</p>"));
-    assert!(dialog.contains(&connect));
+    assert!(section_text(&shown, "authorization").starts_with("Authorization required"));
+    assert!(element(&shown, "data-section", "authorization").contains(&connect));
 
     // Another address is another server.
     app.put(&format!("/mcps/{}", mcp.id))
@@ -1295,15 +1255,18 @@ async fn saves_the_oauth_client_entered_for_an_http_mcp() {
     // What a call showed is not undone by entering the client.
     assert!(saved.oauth_required);
 
-    // The dialog shows the client and never the secret.
+    // The form shows the client and never the secret.
     let shown = page(&app, &admin, &format!("/mcps/{}/edit", mcp.id))
         .await
         .text();
-    let dialog = between(&shown, "id=\"edit-mcp\"", "</dialog>");
-    assert!(dialog.contains("value=\"client-1\""));
-    assert!(dialog.contains("value=\"gmail.readonly gmail.compose\""));
-    assert!(dialog.contains("/mcps/oauth/callback</span>"));
-    assert!(!dialog.contains("secret-1"));
+    assert_eq!(value_of(&shown, "Client ID"), "client-1");
+    assert_eq!(value_of(&shown, "Scopes"), "gmail.readonly gmail.compose");
+    assert!(
+        text(element(&shown, "data-section", "oauth-client"))
+            .contains("Redirect URI http://localhost:3333/mcps/oauth/callback")
+    );
+    assert_eq!(value_of(&shown, "Client secret"), "");
+    assert!(!shown.contains("secret-1"));
 
     // Saved as it is, or from a form without the fields, everything stays.
     sign_in().await;
@@ -1355,12 +1318,12 @@ async fn saves_the_oauth_client_entered_for_an_http_mcp() {
             .csrf()
             .form(&form)
             .send()
-            .await
-            .text();
-        assert!(refused.contains(message), "{refused}");
+            .await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+        let said = refused.json();
+        assert_eq!(said["message"], json!(message), "{said}");
         // What was typed as a secret is never sent back.
-        assert!(!refused.contains("secret-3"));
-        assert!(refused.contains("name=\"oauthClientSecret\""));
+        assert!(!refused.text().contains("secret-3"));
     }
 
     // At another address, what the form still shows is not entered anew.
@@ -1405,10 +1368,9 @@ async fn blanks_the_client_that_was_entered_and_keeps_the_one_that_was_registere
     }
 }
 
-/// The edit dialog of an MCP.
+/// The edit screen of an MCP.
 async fn edit_dialog(app: &TestApp, admin: &User, id: i64) -> String {
-    let shown = page(app, admin, &format!("/mcps/{id}/edit")).await.text();
-    between(&shown, "id=\"edit-mcp\"", "</dialog>").to_string()
+    page(app, admin, &format!("/mcps/{id}/edit")).await.text()
 }
 
 #[tokio::test]
@@ -1432,19 +1394,23 @@ async fn never_sends_a_client_secret_back_when_another_field_is_refused() {
         .csrf()
         .form(&form)
         .send()
-        .await
-        .text();
-    assert!(!refused.contains("typed-secret"));
-    // The Client ID stays, in sight.
-    assert!(refused.contains("value=\"typed-client\""));
-    assert!(!refused.contains("aria-controls=\"edit-mcp-oauth-client\""));
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        refused.json(),
+        json!({
+            "message": "The name field must be defined",
+            "errors": { "name": "The name field must be defined" }
+        })
+    );
+    // Nothing that was typed comes back: the screen keeps what it holds.
+    assert!(!refused.text().contains("typed-secret"));
+    assert!(!refused.text().contains("typed-client"));
+    assert!(find_mcp(&app, mcp.id).await.oauth_client_id.is_none());
 }
 
 #[tokio::test]
 async fn the_dialog_shows_an_oauth_client_where_one_can_be_used() {
-    const FIELD: &str = "name=\"oauthClientId\"";
-    const DISCLOSURE: &str = "data-toggle=\"#edit-mcp-oauth-client\" aria-expanded=\"false\" aria-controls=\"edit-mcp-oauth-client\">Custom OAuth client</button>";
-    const COLLAPSED: &str = "id=\"edit-mcp-oauth-client\" hidden>";
     let app = app_with_an_open_listing().await;
     let admin = create_admin(&app).await;
     let dialog = async |adjust: &dyn Fn(&mut Mcp)| {
@@ -1455,62 +1421,75 @@ async fn the_dialog_shows_an_oauth_client_where_one_can_be_used() {
         .await;
         edit_dialog(&app, &admin, mcp.id).await
     };
+    // The button that opens the section, while it is closed.
+    let collapsed = |page: &str| {
+        action(page, "custom-oauth-client").is_some_and(|button| {
+            button.contains("aria-expanded=\"false\"") && text(button) == "Custom OAuth client"
+        }) && !has_field(page, "oauthClientId")
+    };
 
     // Nothing points to OAuth, or the provider takes one client only.
-    assert!(!dialog(&|_| {}).await.contains(FIELD));
+    let plain = dialog(&|_| {}).await;
+    assert!(!plain.contains("data-section=\"oauth-client\""));
     let figma = dialog(&|mcp| {
         mcp.http_url = Some("https://mcp.figma.com/mcp".into());
         mcp.oauth_support = Some(McpOauthSupport::Offered);
     })
     .await;
-    assert!(!figma.contains(FIELD));
+    assert!(!figma.contains("data-section=\"oauth-client\""));
     // Not needed by most providers.
     let offered = dialog(&|mcp| mcp.oauth_support = Some(McpOauthSupport::Offered)).await;
-    assert!(offered.contains(DISCLOSURE) && offered.contains(COLLAPSED));
-    assert!(offered.contains("Only for providers without automatic registration, such as Google. Create an OAuth client there with this redirect URI."));
-    assert!(offered.contains(
-        "Separate with spaces. Blank requests every listed scope. Applies at the next sign-in."
-    ));
+    assert!(collapsed(&offered));
     // Scopes that were granted are not asked for by the person.
     let granted = dialog(&|mcp| {
         mcp.oauth_support = Some(McpOauthSupport::Offered);
         mcp.oauth_scopes = Some("granted".into());
     })
     .await;
-    assert!(granted.contains(COLLAPSED) && !granted.contains("value=\"granted\""));
+    assert!(collapsed(&granted) && !granted.contains("value=\"granted\""));
     let scoped = dialog(&|mcp| mcp.oauth_requested_scopes = Some("asked".into())).await;
-    assert!(!scoped.contains(DISCLOSURE) && scoped.contains("value=\"asked\""));
+    assert!(!collapsed(&scoped));
+    assert_eq!(value_of(&scoped, "Scopes"), "asked");
+    let section = text(element(&scoped, "data-section", "oauth-client"));
+    assert!(
+        section.contains("Only for providers without automatic registration, such as Google. Create an OAuth client there with this redirect URI."),
+        "{section}"
+    );
+    assert!(section.contains(
+        "Separate with spaces. Blank requests every listed scope. Applies at the next sign-in."
+    ));
 
-    // A saved secret is that of the saved client.
+    // A saved secret is that of the saved client: kept while the form names
+    // that client and that server, and never shown.
     let saved = dialog(&|mcp| {
         mcp.oauth_client_id = Some("client-1".into());
         mcp.oauth_client_secret = app.core.encrypt_secret(Some("secret-1"));
         mcp.oauth_access_token = app.core.encrypt_secret(Some("token"));
     })
     .await;
-    assert!(!saved.contains(DISCLOSURE) && !saved.contains(COLLAPSED));
-    let condition =
-        "transport=http&amp;httpUrl:origin=https://gmail.example&amp;oauthClientId=client-1";
-    assert!(saved.contains(&format!(
-        "<span data-show-when=\"{condition}\"> (leave blank to keep)</span>"
-    )));
-    assert!(saved.contains(&format!(
-        "data-hide-when=\"{condition}\" hidden>The saved secret only works with the saved Client ID and server. Enter the new one.</p>"
-    )));
-    assert!(saved.contains("Changing the Client ID or Client Secret disconnects the account."));
-    assert!(saved.contains("<legend class=\"field-group__label\">Custom OAuth client "));
-    assert!(saved.contains("<div class=\"input-group input--mono\"><input class=\"input-group__control\" id=\"edit-mcp-oauth-client-secret\""));
-    let secret = between(&saved, "id=\"edit-mcp-oauth-client-secret\"", "</div>");
-    assert!(secret.contains("type=\"password\""));
-    assert!(secret.contains("data-password-toggle=\"#edit-mcp-oauth-client-secret\""));
-    // One the page script cannot compare is kept as the form was drawn.
-    let unsafe_id = dialog(&|mcp| {
-        mcp.oauth_client_id = Some("a&b".into());
-        mcp.oauth_client_secret = app.core.encrypt_secret(Some("secret-1"));
-    })
-    .await;
-    assert!(!unsafe_id.contains("oauthClientId=a"));
-    assert!(unsafe_id.contains("Client Secret (leave blank to keep)"));
+    assert!(!collapsed(&saved));
+    assert!(
+        text(element(&saved, "data-section", "oauth-client"))
+            .starts_with("Custom OAuth client (Optional)")
+    );
+    assert_eq!(value_of(&saved, "Client ID"), "client-1");
+    let secret = field_text(&saved, "oauthClientSecret");
+    assert!(
+        secret.starts_with("Client Secret (leave blank to keep) Optional"),
+        "{secret}"
+    );
+    assert!(!secret.contains("Enter the new one"));
+    assert!(
+        field_text(&saved, "oauthClientId")
+            .contains("Changing the Client ID or Client Secret disconnects the account.")
+    );
+    assert_eq!(input_type(&saved, "Client secret"), "password");
+    assert_eq!(value_of(&saved, "Client secret"), "");
+    assert!(
+        element(&saved, "data-field", "oauthClientSecret")
+            .contains("aria-label=\"Show client secret\"")
+    );
+    assert!(!saved.contains("secret-1"));
 }
 
 #[tokio::test]
@@ -1529,11 +1508,21 @@ async fn the_dialog_offers_connect_next_to_the_last_connection_error() {
         })
         .await;
         let dialog = edit_dialog(&app, &admin, mcp.id).await;
-        assert!(dialog.contains("<p class=\"banner__title\">Last connection error</p>"));
+        let banner = element(&dialog, "data-section", "last-error");
+        assert!(text(banner).starts_with("Last connection error"));
+        assert_eq!(text(element(banner, "data-action", "connect")), "Connect");
+        // In this tab, or in another one whose address is pasted back.
         let start = format!("href=\"/mcps/{}/oauth/start\"", mcp.id);
-        assert_eq!(dialog.matches(&start).count(), 1);
-        assert!(dialog.contains(">Connect</a>"));
-        assert_eq!(dialog.contains("data-oauth-paste-submit"), pasted);
+        assert_eq!(
+            dialog.matches(&start).count(),
+            usize::from(!pasted),
+            "{url}"
+        );
+        assert_eq!(
+            dialog.contains("data-section=\"oauth-paste\""),
+            pasted,
+            "{url}"
+        );
     }
 }
 
@@ -1633,15 +1622,14 @@ async fn an_http_mcp_uses_a_saved_oauth_client() {
     let mcp = gmail_mcp(&app, &admin).await;
     // Nothing to select yet.
     let dialog = edit_dialog(&app, &admin, mcp.id).await;
-    assert!(!dialog.contains("httpCredentialId"));
+    assert!(!has_field(&dialog, "httpCredentialId"));
 
     let credential = save_credential(&app, &admin, mcp.team_id).await;
     let id = credential.id.to_string();
+    // Offered once the section is opened, which it is not yet.
     let dialog = edit_dialog(&app, &admin, mcp.id).await;
-    assert!(dialog.contains(&format!(
-        "<option value=\"\">Enter manually</option><option value=\"{id}\">Workspace (Google)</option>"
-    )));
-    assert!(dialog.contains("aria-controls=\"edit-mcp-oauth-client\""));
+    assert!(action(&dialog, "custom-oauth-client").is_some());
+    assert!(!has_field(&dialog, "httpCredentialId"));
 
     let chosen = [("httpCredentialId", id.as_str()), ("oauthScopes", "read")];
     let response = save_gmail(&app, &admin, mcp.id, &chosen).await;
@@ -1660,16 +1648,14 @@ async fn an_http_mcp_uses_a_saved_oauth_client() {
     assert!(!saved.oauth_required);
 
     let dialog = edit_dialog(&app, &admin, mcp.id).await;
-    assert!(dialog.contains(&format!("<option value=\"{id}\" selected>")));
-    assert!(!dialog.contains("aria-controls=\"edit-mcp-oauth-client\""));
-    assert!(
-        dialog.contains("<div class=\"grid grid--2\" data-show-when=\"httpCredentialId=\" hidden>")
-    );
-    assert!(dialog.contains("name=\"oauthScopes\""));
-    assert!(dialog.contains(&format!(
-        "href=\"/mcps/{}/oauth/start\">Connect</a>",
-        mcp.id
-    )));
+    assert!(action(&dialog, "custom-oauth-client").is_none());
+    assert!(field_text(&dialog, "httpCredentialId").starts_with("OAuth client Workspace (Google)"));
+    assert!(dialog.contains("aria-label=\"OAuth client: Workspace (Google)\""));
+    // The fields of a client entered by hand are not drawn.
+    assert!(!has_field(&dialog, "oauthClientId"));
+    assert!(!has_field(&dialog, "oauthClientSecret"));
+    assert!(has_field(&dialog, "oauthScopes"));
+    assert!(dialog.contains(&format!("href=\"/mcps/{}/oauth/start\"", mcp.id)));
     // The client is not the one of the manual fields.
     assert!(!dialog.contains("saved-secret") && !dialog.contains("saved-client"));
     assert!(!dialog.contains("leave blank to keep"));
@@ -1799,32 +1785,27 @@ async fn refuses_a_saved_oauth_client_of_another_team() {
     for (id, message) in [
         (
             other.id.to_string(),
-            "Choose an OAuth client saved for this team, or enter one",
+            Some("Choose an OAuth client saved for this team, or enter one"),
         ),
         (
             "999".into(),
-            "Choose an OAuth client saved for this team, or enter one",
+            Some("Choose an OAuth client saved for this team, or enter one"),
         ),
-        ("new".into(), "id=\"edit-mcp-http-credential-error\""),
-        ("-1".into(), "id=\"edit-mcp-http-credential-error\""),
-        (
-            "9223372036854775808".into(),
-            "id=\"edit-mcp-http-credential-error\"",
-        ),
-        (
-            "99999999999999999999999".into(),
-            "id=\"edit-mcp-http-credential-error\"",
-        ),
+        ("new".into(), None),
+        ("-1".into(), None),
+        ("9223372036854775808".into(), None),
+        ("99999999999999999999999".into(), None),
     ] {
         let response = save_gmail(&app, &admin, mcp.id, &[("httpCredentialId", &id)]).await;
         assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
-        let refused = response.text();
-        assert!(refused.contains(message), "{refused}");
-        // In sight, with the fields to enter a client instead.
-        assert!(!refused.contains("aria-controls=\"edit-mcp-oauth-client\""));
-        assert!(
-            refused.contains("<div class=\"grid grid--2\" data-show-when=\"httpCredentialId=\">")
-        );
+        // The field says it, where the form shows the client it chose.
+        let said = response.json();
+        let refusal = said["errors"]["httpCredentialId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{id}: {said}"));
+        if let Some(message) = message {
+            assert_eq!(refusal, message);
+        }
         let saved = find_mcp(&app, mcp.id).await;
         assert_eq!(saved.provider_credential_id, None);
         assert_eq!(saved.oauth_client_id, None);
@@ -1959,7 +1940,8 @@ async fn sends_a_refused_form_back_with_what_is_wrong() {
     // Nothing of the form is kept in the session.
     assert!(!format!("{:?}", plain.session()).contains("typed-header-value"));
 
-    // The page script gets the dialog again, with every field that is wrong.
+    // The screen gets every field that is wrong, and keeps what was typed:
+    // nothing of it comes back, a secret least of all.
     let scripted = from_script(app.post("/mcps"))
         .login_as(&admin)
         .csrf()
@@ -1967,38 +1949,40 @@ async fn sends_a_refused_form_back_with_what_is_wrong() {
         .send()
         .await;
     assert_eq!(scripted.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let dialog = scripted.text();
-    assert!(dialog.starts_with("<div class=\"dialog__header\">"));
-    assert!(dialog.contains(">Set up Notion</h2>"));
-    assert!(dialog.contains("name=\"name\" type=\"text\" autocomplete=\"off\" aria-invalid=\"true\" aria-describedby=\"new-mcp-name-error\"><p class=\"field__error\" id=\"new-mcp-name-error\">The name field must be defined</p>"));
-    assert!(dialog.contains("value=\"ftp://docs.example/mcp\""));
-    assert!(dialog.contains(
-        "<p class=\"field__error\" id=\"new-mcp-http-url-error\">MCP URL must use HTTP or HTTPS</p>"
-    ));
-    assert!(dialog.contains("<p class=\"field__error\" id=\"new-mcp-auth-header-name-error\">The authHeaderName field format is invalid</p>"));
-    // What was typed comes back, so nothing has to be typed twice.
-    assert!(dialog.contains("name=\"description\" type=\"text\" value=\"Kept\""));
-    assert!(dialog.contains("name=\"authHeaderName\" type=\"text\" value=\"X Api Key\""));
-    assert!(
-        dialog.contains("name=\"authHeaderValue\" type=\"password\" value=\"typed-header-value\"")
+    assert_eq!(
+        scripted.json(),
+        json!({
+            "message": "The name field must be defined",
+            "errors": {
+                "name": "The name field must be defined",
+                "httpUrl": "MCP URL must use HTTP or HTTPS",
+                "authHeaderName": "The authHeaderName field format is invalid",
+            }
+        })
     );
-    assert!(dialog.contains("name=\"authType\" value=\"header\" checked"));
-    // The first field to correct takes the focus, not the name by default.
-    assert!(!dialog.contains("autofocus"));
+    assert!(!scripted.text().contains("typed-header-value"));
+    assert!(!format!("{:?}", scripted.session()).contains("typed-header-value"));
 
     assert_eq!(count_mcps(&app).await, 0);
     assert!(calls.is_empty());
 
-    // A refusal no field can show is said above the form.
+    // A refusal no field shows is said too: the screen puts it above the form.
     let transport = from_script(app.post("/mcps"))
         .login_as(&admin)
         .csrf()
         .form(&http_form(&[("transport", "ftp"), ("authType", "oauth")]))
         .send()
-        .await
-        .text();
-    assert!(transport.contains("<p class=\"banner__title\">This MCP could not be saved</p><p>The selected transport is invalid</p>"));
-    assert!(transport.contains("<p>The selected authType is invalid</p>"));
+        .await;
+    assert_eq!(transport.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let said = transport.json();
+    assert_eq!(
+        said["errors"]["transport"],
+        json!("The selected transport is invalid")
+    );
+    assert_eq!(
+        said["errors"]["authType"],
+        json!("The selected authType is invalid")
+    );
 }
 
 #[tokio::test]
@@ -2068,7 +2052,8 @@ async fn updates_an_mcp_and_tests_it_again() {
         .await;
     assert_eq!(find_mcp(&app, mcp.id).await.slug, "guides-2");
 
-    // A refused edit is drawn from the row as it is saved, with what was typed.
+    // A refused edit changes nothing, and says what is wrong: the screen
+    // keeps what was typed.
     let refused = from_script(app.put(&format!("/mcps/{}", mcp.id)))
         .login_as(&admin)
         .csrf()
@@ -2079,10 +2064,13 @@ async fn updates_an_mcp_and_tests_it_again() {
         .send()
         .await;
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let dialog = refused.text();
-    assert!(dialog.contains("<h2 class=\"dialog__title\" id=\"edit-mcp-title\">Edit Guides</h2>"));
-    assert!(dialog.contains("name=\"name\" type=\"text\" value=\"Typed name\""));
-    assert!(dialog.contains("<p class=\"field__error\" id=\"edit-mcp-http-url-error\">The httpUrl field must be a valid URL</p>"));
+    assert_eq!(
+        refused.json(),
+        json!({
+            "message": "The httpUrl field must be a valid URL",
+            "errors": { "httpUrl": "The httpUrl field must be a valid URL" }
+        })
+    );
     assert_eq!(find_mcp(&app, mcp.id).await.name, "Guides");
 
     let missing = app
@@ -2118,22 +2106,37 @@ async fn saves_how_long_a_tool_call_of_an_mcp_waits() {
     let dialog = page(&app, &admin, &format!("/mcps/{}/edit", mcp.id))
         .await
         .text();
-    assert!(dialog.contains("name=\"toolTimeoutSeconds\" type=\"number\" inputmode=\"numeric\" min=\"1\" max=\"300\" step=\"1\" placeholder=\"60\""));
-    assert!(dialog.contains("At most 300 for a remote server."));
-    assert!(dialog.contains("At most 120: the package runs on this server for the whole call."));
+    let timeout = mymcps_web::testing::screens::input(&dialog, "Tool call timeout");
+    assert!(timeout.contains("placeholder=\"60\""), "{timeout}");
+    assert!(timeout.contains("inputmode=\"numeric\""), "{timeout}");
+    assert_eq!(value_of(&dialog, "Tool call timeout"), "");
+    assert_eq!(
+        field_text(&dialog, "toolTimeoutSeconds"),
+        "Tool call timeout Optional seconds How long a tool call waits for its answer. Blank waits 60 seconds. At most 300 for a remote server."
+    );
+    let npm = create_mcp(&app, admin.id, |mcp| mcp.transport = McpTransport::Npm).await;
+    let npm = page(&app, &admin, &format!("/mcps/{}/edit", npm.id))
+        .await
+        .text();
+    assert!(
+        field_text(&npm, "toolTimeoutSeconds")
+            .ends_with("At most 120: the package runs on this server for the whole call.")
+    );
 
     assert_eq!(save("240").await.status, StatusCode::NO_CONTENT);
     assert_eq!(find_mcp(&app, mcp.id).await.tool_timeout_seconds, Some(240));
     let dialog = page(&app, &admin, &format!("/mcps/{}/edit", mcp.id))
         .await
         .text();
-    assert!(dialog.contains("placeholder=\"60\" value=\"240\""));
+    assert_eq!(value_of(&dialog, "Tool call timeout"), "240");
 
     // Above what a remote MCP may wait: refused, and nothing changes.
     let refused = save("301").await;
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(refused.text().contains("<p class=\"field__error\" id=\"edit-mcp-tool-timeout-error\">A remote MCP waits at most 300 seconds for a tool call</p>"));
-    assert!(refused.text().contains("value=\"301\""));
+    assert_eq!(
+        refused.json()["errors"]["toolTimeoutSeconds"],
+        json!("A remote MCP waits at most 300 seconds for a tool call")
+    );
     assert_eq!(find_mcp(&app, mcp.id).await.tool_timeout_seconds, Some(240));
 
     // Left blank, it waits the default again.
@@ -2187,26 +2190,18 @@ async fn saves_the_environment_rows_of_the_form() {
     let app = app_without_node().await;
     let admin = create_admin(&app).await;
 
-    // The rows the page script adds are numbered from a template.
-    let custom = page_of(&app, &admin, "/mcps/new?template=custom").await;
-    assert!(custom.contains(
-        "<fieldset class=\"field-group\" data-repeat data-repeat-min=\"0\" data-repeat-max=\"50\">"
+    // The form of a package starts with no variable, and a button to add one.
+    let custom = page_of(&app, &admin, "/mcps/new?template=mongodb").await;
+    let variables = text(element(&custom, "data-fieldset", "npmEnv"));
+    assert!(variables.starts_with(
+        "Environment variables Values are encrypted and only provided to this MCP process."
     ));
-    assert!(custom.contains("Values are encrypted and only provided to this MCP process."));
-    let template = between(&custom, "<template data-repeat-template>", "</template>");
-    assert!(
-        template.contains("name=\"npmEnv[__i__][name]\" type=\"text\" placeholder=\"API_KEY\"")
-    );
-    assert!(template.contains("for=\"new-mcp-env-__i__-value\">Value</label>"));
-    assert!(template.contains(
-        "name=\"npmEnv[__i__][value]\" type=\"password\" autocomplete=\"off\" required>"
-    ));
-    assert!(
-        template.contains(
-            "data-repeat-remove aria-label=\"Remove environment variable\">Remove</button>"
-        )
-    );
-    assert!(custom.contains("data-repeat-add>"));
+    assert!(variables.ends_with("Add variable"));
+    assert!(action(&custom, "add-variable").is_some());
+    let row = element(&custom, "data-env-row", "0");
+    assert!(mymcps_web::testing::screens::input(row, "Name").contains("placeholder=\"API_KEY\""));
+    assert_eq!(input_type(row, "Value"), "password");
+    assert!(row.contains("aria-label=\"Remove MDB_MCP_CONNECTION_STRING\""));
 
     // Rows keep their order whatever index the script gave them, also past
     // the ones the body parser reads as a list.
@@ -2248,11 +2243,15 @@ async fn saves_the_environment_rows_of_the_form() {
     let edit = page_of(&app, &admin, &format!("/mcps/{}/edit", mcp.id)).await;
     assert!(!edit.contains("secret-one") && !edit.contains("eu-west-3"));
     assert!(!edit.contains(&saved));
-    let dialog = between(&edit, "id=\"edit-mcp\"", "</dialog>");
-    assert!(dialog.contains("name=\"npmEnv[0][name]\" type=\"text\" value=\"API_KEY\""));
-    assert!(dialog.contains("name=\"npmEnv[1][name]\" type=\"text\" value=\"REGION\""));
-    assert!(dialog.contains("aria-label=\"Remove API_KEY\">Remove</button>"));
-    assert!(dialog.contains("name=\"npmArgs\" type=\"text\" value=\"--verbose --port 8080\""));
+    let first = element(&edit, "data-env-row", "0");
+    assert_eq!(value_of(first, "Name"), "API_KEY");
+    assert_eq!(value_of(first, "Value"), "");
+    assert!(first.contains("aria-label=\"Remove API_KEY\""));
+    assert_eq!(
+        value_of(element(&edit, "data-env-row", "1"), "Name"),
+        "REGION"
+    );
+    assert_eq!(value_of(&edit, "Extra args"), "--verbose --port 8080");
 }
 
 #[tokio::test]
@@ -2267,13 +2266,19 @@ async fn refuses_environment_rows_the_form_cannot_save() {
             .send()
             .await;
         assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
-        response.text()
+        // What was typed is never sent back: the screen keeps it.
+        for (_, value) in fields.iter().filter(|(name, _)| name.ends_with("[value]")) {
+            assert!(value.is_empty() || !response.text().contains(value));
+        }
+        response.json()["errors"].clone()
     };
 
     // A new variable needs a value, and its row says so.
     let blank = refused(&[("npmEnv[0][name]", "NEW_SECRET"), ("npmEnv[0][value]", "")]).await;
-    assert!(blank.contains("name=\"npmEnv[0][name]\" type=\"text\" value=\"NEW_SECRET\""));
-    assert!(blank.contains("<p class=\"field__error\" id=\"new-mcp-env-0-value-error\">A value is required for a new environment variable</p>"));
+    assert_eq!(
+        blank["npmEnv.0.value"],
+        json!("A value is required for a new environment variable")
+    );
 
     let duplicate = refused(&[
         ("npmEnv[0][name]", "DUPLICATE"),
@@ -2282,21 +2287,22 @@ async fn refuses_environment_rows_the_form_cannot_save() {
         ("npmEnv[1][value]", "two"),
     ])
     .await;
-    assert!(duplicate.contains("<p class=\"field__error\" id=\"new-mcp-env-1-name-error\">Environment variable names must be unique</p>"));
-    // What was typed is in the form again.
-    assert!(duplicate.contains("name=\"npmEnv[1][value]\" type=\"password\" value=\"two\""));
+    assert_eq!(
+        duplicate["npmEnv.1.name"],
+        json!("Environment variable names must be unique")
+    );
 
     let reserved = refused(&[
         ("npmEnv[0][name]", "HOME"),
         ("npmEnv[0][value]", "elsewhere"),
     ])
     .await;
-    assert!(
-        reserved
-            .contains("&quot;HOME&quot; is set by MyMCPs for the sandbox and cannot be changed")
+    assert_eq!(
+        reserved["npmEnv.0.name"],
+        json!("\"HOME\" is set by MyMCPs for the sandbox and cannot be changed")
     );
 
-    // A refusal about the whole list is said above the form.
+    // A refusal about the whole list has no row: the screen says it above the form.
     let value = "x".repeat(8192);
     let mut oversized: Vec<(String, String)> = Vec::new();
     for index in 0..9 {
@@ -2308,7 +2314,10 @@ async fn refuses_environment_rows_the_form_cannot_save() {
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     let too_large = refused(&oversized).await;
-    assert!(too_large.contains("<p class=\"banner__title\">Environment variables error</p><p>Environment variables must not exceed 64 KiB in total</p>"));
+    assert_eq!(
+        too_large["npmEnv"],
+        json!("Environment variables must not exceed 64 KiB in total")
+    );
 
     assert_eq!(count_mcps(&app).await, 0);
 }
@@ -2329,23 +2338,18 @@ async fn offers_to_keep_a_saved_bearer_token_only_for_the_same_origin() {
     .await;
 
     let page = page_of(&app, &admin, &format!("/mcps/{}/edit", mcp.id)).await;
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
 
     // The saved token is never in the page, as text or as ciphertext.
     assert!(!page.contains("saved-bearer"));
     assert!(!page.contains(token.as_deref().unwrap()));
-    assert!(dialog.contains("name=\"authBearer\" type=\"password\" autocomplete=\"off\""));
-
-    // The label offers to keep it while the URL has the origin it was saved
-    // for: the page script follows what is typed with this condition.
-    let keeps = "transport=http&amp;httpUrl:origin=https://old.example";
-    assert!(dialog.contains(&format!(
-        "for=\"edit-mcp-auth-bearer\">Bearer token<span data-show-when=\"{keeps}\"> (leave blank to keep)</span> <span class=\"field__optional\" data-show-when=\"{keeps}\">Optional</span></label>"
-    )));
-    // Once it has another one, the form says the saved token stays behind.
-    assert!(dialog.contains(&format!(
-        "<p class=\"field__help\" id=\"edit-mcp-auth-bearer-help\" data-hide-when=\"{keeps}\" hidden>The saved token is not sent to a different server. Enter the token for this one.</p>"
-    )));
+    let label = "Bearer token (leave blank to keep)";
+    assert_eq!(input_type(&page, label), "password");
+    assert_eq!(value_of(&page, label), "");
+    // The label offers to keep it while the URL has the origin it was saved for.
+    assert_eq!(
+        field_text(&page, "authBearer"),
+        "Bearer token (leave blank to keep) Optional"
+    );
 
     // An MCP without a saved token has nothing to keep.
     let plain = create_mcp(&app, admin.id, |mcp| {
@@ -2354,44 +2358,34 @@ async fn offers_to_keep_a_saved_bearer_token_only_for_the_same_origin() {
     })
     .await;
     let page = page_of(&app, &admin, &format!("/mcps/{}/edit", plain.id)).await;
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
-    assert!(dialog.contains("for=\"edit-mcp-auth-bearer\">Bearer token</label>"));
-    assert!(!dialog.contains("leave blank to keep"));
-    assert!(!dialog.contains("The saved token is not sent"));
+    assert_eq!(field_text(&page, "authBearer"), "Bearer token");
 
-    // A form sent back refused for another origin already says so.
-    let moved = from_script(app.put(&format!("/mcps/{}", mcp.id)))
-        .login_as(&admin)
-        .csrf()
-        .form(&http_form(&[
-            ("name", ""),
-            ("httpUrl", "https://attacker.example/mcp"),
-            ("authType", "bearer"),
-        ]))
-        .send()
-        .await
-        .text();
-    assert!(moved.contains(&format!(
-        "<span data-show-when=\"{keeps}\" hidden> (leave blank to keep)</span>"
-    )));
-    assert!(moved.contains(&format!(
-        "data-hide-when=\"{keeps}\">The saved token is not sent to a different server."
-    )));
-    // The same server at another path still receives the saved token.
-    let same = from_script(app.put(&format!("/mcps/{}", mcp.id)))
-        .login_as(&admin)
-        .csrf()
-        .form(&http_form(&[
-            ("name", ""),
-            ("httpUrl", "https://old.example/v2/mcp"),
-            ("authType", "bearer"),
-        ]))
-        .send()
-        .await
-        .text();
-    assert!(same.contains(&format!(
-        "<span data-show-when=\"{keeps}\"> (leave blank to keep)</span>"
-    )));
+    // What the form says follows what is typed: once the URL has another
+    // origin, the saved token stays behind; another path of the same server
+    // still receives it.
+    let saved = mymcps_web::mcp_view::McpView::of(&app.state.upstream, &mcp, None);
+    let mut values = mymcps_web::mcp_view::FormValues::from_mcp(&saved);
+    assert!(mymcps_web::mcp_view::keeps_saved_credentials(
+        &saved, &values
+    ));
+    values.http_url = "https://attacker.example/mcp".into();
+    assert!(!mymcps_web::mcp_view::keeps_saved_credentials(
+        &saved, &values
+    ));
+    values.http_url = "https://old.example/v2/mcp".into();
+    assert!(mymcps_web::mcp_view::keeps_saved_credentials(
+        &saved, &values
+    ));
+    // An address still being typed is not a decision yet.
+    values.http_url = "https://".into();
+    assert!(mymcps_web::mcp_view::keeps_saved_credentials(
+        &saved, &values
+    ));
+    values.http_url = "https://old.example/mcp".into();
+    values.tailnet_id = "1".into();
+    assert!(!mymcps_web::mcp_view::keeps_saved_credentials(
+        &saved, &values
+    ));
 }
 
 #[tokio::test]
@@ -2409,20 +2403,26 @@ async fn offers_to_keep_a_saved_header_value_the_same_way() {
     .await;
 
     let page = page_of(&app, &admin, &format!("/mcps/{}/edit", mcp.id)).await;
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
 
     assert!(!page.contains("saved-header-value"));
     assert!(!page.contains(value.as_deref().unwrap()));
-    assert!(dialog.contains("name=\"authHeaderName\" type=\"text\" value=\"X-Api-Key\""));
-    let keeps = "transport=http&amp;httpUrl:origin=https://old.example:8443";
-    assert!(dialog.contains(&format!(
-        ">Header value<span data-show-when=\"{keeps}\"> (leave blank to keep)</span>"
-    )));
-    assert!(dialog.contains(&format!(
-        "data-hide-when=\"{keeps}\" hidden>The saved value is not sent to a different server. Enter the value for this one.</p>"
-    )));
-    assert!(dialog.contains("<div class=\"grid grid--2\" data-show-when=\"authType=header\">"));
-    assert!(dialog.contains("<div class=\"field\" data-show-when=\"authType=bearer\" hidden>"));
+    assert_eq!(value_of(&page, "Header name"), "X-Api-Key");
+    assert_eq!(
+        field_text(&page, "authHeaderValue"),
+        "Header value (leave blank to keep) Optional"
+    );
+    assert_eq!(value_of(&page, "Header value (leave blank to keep)"), "");
+    // Only the fields of the chosen authentication are drawn.
+    assert_eq!(chosen(&page, "authType"), "header");
+    assert!(!has_field(&page, "authBearer"));
+
+    // Another port is another origin.
+    let saved = mymcps_web::mcp_view::McpView::of(&app.state.upstream, &mcp, None);
+    let mut values = mymcps_web::mcp_view::FormValues::from_mcp(&saved);
+    values.http_url = "https://old.example/mcp".into();
+    assert!(!mymcps_web::mcp_view::keeps_saved_credentials(
+        &saved, &values
+    ));
 }
 
 #[tokio::test]
@@ -2440,26 +2440,27 @@ async fn asks_for_environment_values_again_once_the_package_changes() {
     .await;
 
     let page = page_of(&app, &admin, &format!("/mcps/{}/edit", mcp.id)).await;
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
 
     assert!(!page.contains("saved-api-key"));
     assert!(!page.contains(saved.as_deref().unwrap()));
     // A saved variable keeps its value when the field is left blank, while
-    // the form runs the package it was entered for and the row keeps its name.
-    let keeps = "npmPackage=@example/trusted-mcp&amp;npmEnv[0][name]=API_KEY";
-    assert!(dialog.contains(&format!(
-        "for=\"edit-mcp-env-0-value\">Value <span class=\"field__optional\" data-show-when=\"{keeps}\">Optional</span></label>"
-    )));
-    assert!(dialog.contains(&format!(
-        "name=\"npmEnv[0][value]\" type=\"password\" autocomplete=\"off\" data-optional-when=\"{keeps}\" aria-describedby=\"edit-mcp-env-0-value-help\">"
-    )));
-    assert!(dialog.contains(
-        "<p class=\"field__help\" id=\"edit-mcp-env-0-value-help\" data-show-when=\"npmEnv[0][name]=API_KEY\">\
-         <span data-hide-when=\"npmPackage!=@example/trusted-mcp\">Leave blank to keep the saved value</span>\
-         <span data-show-when=\"npmPackage!=@example/trusted-mcp\" hidden>Enter the value again for the new package</span></p>"
+    // the form runs the package it was entered for.
+    assert_eq!(
+        field_text(&page, "npmEnv.0.value"),
+        "Value Optional Leave blank to keep the saved value"
+    );
+    assert_eq!(value_of(element(&page, "data-env-row", "0"), "Value"), "");
+    let view = mymcps_web::mcp_view::McpView::of(&app.state.upstream, &mcp, None);
+    let mut values = mymcps_web::mcp_view::FormValues::from_mcp(&view);
+    assert!(mymcps_web::mcp_view::keeps_saved_credentials(
+        &view, &values
+    ));
+    values.npm_package = "@example/other-mcp".into();
+    assert!(!mymcps_web::mcp_view::keeps_saved_credentials(
+        &view, &values
     ));
 
-    // A form sent back for another package asks for the value again.
+    // A form for another package that leaves the value blank is refused.
     let moved = from_script(app.put(&format!("/mcps/{}", mcp.id)))
         .login_as(&admin)
         .csrf()
@@ -2472,18 +2473,11 @@ async fn asks_for_environment_values_again_once_the_package_changes() {
         .send()
         .await;
     assert_eq!(moved.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let moved = moved.text();
-    assert!(
-        moved.contains(
-            "Enter this value again: saved values are not passed on to a different package"
-        )
+    assert_eq!(
+        moved.json()["errors"]["npmEnv.0.value"],
+        json!("Enter this value again: saved values are not passed on to a different package")
     );
-    assert!(moved.contains("<span data-hide-when=\"npmPackage!=@example/trusted-mcp\" hidden>Leave blank to keep the saved value</span>"));
-    assert!(moved.contains("<span data-show-when=\"npmPackage!=@example/trusted-mcp\">Enter the value again for the new package</span>"));
-    assert!(moved.contains(&format!(
-        "name=\"npmEnv[0][value]\" type=\"password\" autocomplete=\"off\" required data-optional-when=\"{keeps}\""
-    )));
-    assert!(!moved.contains("saved-api-key"));
+    assert!(!moved.text().contains("saved-api-key"));
     assert_eq!(
         find_mcp(&app, mcp.id).await.npm_package.as_deref(),
         Some("@example/trusted-mcp")
@@ -2529,28 +2523,27 @@ async fn shows_the_version_that_is_installed_and_offers_the_update() {
     )
     .unwrap();
 
-    let page = page_of(&app, &admin, &format!("/mcps/{}/edit", latest.id)).await;
-    let rows = table_rows(&page);
-    assert!(rows[1].contains("<span class=\"cell-code\">@shopify/dev-mcp</span><span class=\"cell-sub\">installed 1.14.4</span>"));
+    let registry = page_of(&app, &admin, "/mcps").await;
+    let rows = registry_rows(&registry);
+    let row = |slug: &str| &rows.iter().find(|(row, _)| row == slug).unwrap().1;
+    assert!(row(&latest.slug).contains("@shopify/dev-mcp installed 1.14.4"));
     // Nothing is installed for the pinned one yet.
-    assert!(!rows[0].contains("installed"));
+    assert!(!row(&pinned.slug).contains("installed"));
 
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
-    // Version and extra args sit side by side, the installed version under the first.
-    assert!(dialog.contains("<div class=\"grid grid--2\"><div class=\"field\"><label class=\"field__label\" for=\"edit-mcp-npm-version\">"));
-    assert!(dialog.contains("name=\"npmVersion\" type=\"text\" value=\"latest\" placeholder=\"latest\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" aria-describedby=\"edit-mcp-npm-version-help\"><p class=\"field__help\" id=\"edit-mcp-npm-version-help\">Installed: 1.14.4</p>"));
-    assert!(dialog.contains("form=\"edit-mcp-update\">"));
-    assert!(dialog.contains("Update MCP"));
-    assert!(dialog.contains(&format!(
-        "<form id=\"edit-mcp-update\" method=\"post\" action=\"/mcps/{}/update\" data-async hidden>",
-        latest.id
-    )));
+    let page = page_of(&app, &admin, &format!("/mcps/{}/edit", latest.id)).await;
+    // The installed version is said under the version asked for.
+    assert_eq!(value_of(&page, "Version"), "latest");
+    assert_eq!(
+        field_text(&page, "npmVersion"),
+        "Version Optional Installed: 1.14.4"
+    );
+    let update = action(&page, "update").unwrap();
+    assert_eq!(text(update), "Update MCP");
 
-    // A pinned version is not updated: its dialog does not offer it.
+    // A pinned version is not updated: its form does not offer it.
     let page = page_of(&app, &admin, &format!("/mcps/{}/edit", pinned.id)).await;
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
-    assert!(!dialog.contains("Update MCP"));
-    assert!(!dialog.contains("Installed:"));
+    assert!(action(&page, "update").is_none());
+    assert!(!text(&page).contains("Installed:"));
 }
 
 // --- OAuth through a pasted callback (tests/browser/mcp_oauth_pasted_callback.spec.ts) ---
@@ -2575,34 +2568,24 @@ async fn takes_a_pasted_callback_for_providers_that_redirect_to_a_loopback_addre
     .await;
 
     let page = page_of(&app, &admin, &format!("/mcps/{}/edit", figma.id)).await;
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
-    assert!(dialog.contains("This MCP requires OAuth. Connect opens the provider in a new tab; paste the address it ends on below."));
-    // Connect opens another tab, so that this page stays to receive the address.
-    assert!(dialog.contains(&format!(
-        "<a class=\"button button--secondary\" href=\"/mcps/{}/oauth/start\" target=\"_blank\" rel=\"noopener\">Connect</a>",
-        figma.id
-    )));
-    assert!(dialog.contains("<div class=\"field\" data-oauth-paste>"));
-    assert!(dialog.contains(
-        "<label class=\"field__label\" for=\"edit-mcp-callback\">Callback address</label>"
-    ));
-    // The field has no name: it is not part of the form that saves the MCP.
-    assert!(dialog.contains(
-        "<input class=\"input grow\" id=\"edit-mcp-callback\" type=\"text\" inputmode=\"url\""
-    ));
-    assert!(dialog.contains("data-oauth-paste-submit>Finish connecting</button>"));
-    assert!(dialog.contains(
-        "data-oauth-paste-error hidden>Paste the full localhost address, including ?code=…</p>"
-    ));
-    // From the list, connecting goes through the dialog that takes the address.
-    let row = table_rows(&page)
-        .into_iter()
-        .find(|row| row.contains("Figma"))
-        .unwrap();
-    assert!(row.contains(&format!(
-        "<a class=\"menu__item\" role=\"menuitem\" href=\"/mcps/{}/edit\" data-dialog-open=\"#edit-mcp\" data-dialog-fetch data-dialog-history>",
-        figma.id
-    )));
+    assert!(section_text(&page, "authorization").contains("This MCP requires OAuth. Connect opens the provider in a new tab; paste the address it ends on below."));
+    // Connect opens another tab, so that this screen stays to receive the
+    // address: it is a button, not a link that would leave it.
+    let connect = action(&page, "connect").unwrap();
+    assert_eq!(text(connect), "Connect");
+    assert!(!page.contains("/oauth/start"));
+    let paste = element(&page, "data-section", "oauth-paste");
+    assert!(text(paste).starts_with("Callback address"));
+    assert!(
+        mymcps_web::testing::screens::input(paste, "Callback address").contains("type=\"url\"")
+    );
+    assert_eq!(
+        text(element(paste, "data-action", "finish-connecting")),
+        "Finish connecting"
+    );
+    assert!(text(paste).ends_with("Copy it from the address bar and paste it here."));
+    // What an address that is not the answer would say is not said yet.
+    assert!(!text(paste).contains("Paste the full localhost address"));
 
     // No authorization was started in this session, so reaching the callback
     // with the pasted response is reported as an invalid callback.
@@ -2620,14 +2603,16 @@ async fn takes_a_pasted_callback_for_providers_that_redirect_to_a_loopback_addre
 
     // Providers that accept the instance's callback keep the direct redirect.
     let page = page_of(&app, &admin, &format!("/mcps/{}/edit", notion.id)).await;
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
-    assert!(dialog.contains(&format!(
-        "<a class=\"button button--secondary\" href=\"/mcps/{}/oauth/start\">Connect</a>",
-        notion.id
-    )));
-    assert!(dialog.contains("This MCP requires OAuth. Connect your account to finish setup."));
-    assert!(!dialog.contains("Callback address"));
-    assert!(!dialog.contains("data-oauth-paste"));
+    assert!(
+        element(&page, "data-section", "authorization")
+            .contains(&format!("href=\"/mcps/{}/oauth/start\"", notion.id))
+    );
+    assert!(
+        section_text(&page, "authorization")
+            .contains("This MCP requires OAuth. Connect your account to finish setup.")
+    );
+    assert!(!text(&page).contains("Callback address"));
+    assert!(!page.contains("data-section=\"oauth-paste\""));
 }
 
 #[tokio::test]
@@ -2643,21 +2628,18 @@ async fn authorizes_a_connected_loopback_provider_again_from_its_dialog() {
     .await;
 
     let page = page_of(&app, &admin, &format!("/mcps/{}/edit", figma.id)).await;
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
 
     assert!(!page.contains("figma-access-token") && !page.contains(token.as_deref().unwrap()));
-    // The link opens the provider in another tab and brings up what takes the address.
-    assert!(dialog.contains(&format!(
-        "<a class=\"button button--secondary\" href=\"/mcps/{}/oauth/start\" target=\"_blank\" rel=\"noopener\" data-reveal=\"#edit-mcp-authorize\">Re-authorize</a>",
-        figma.id
-    )));
-    let waiting = between(
-        dialog,
-        "<div class=\"stack\" id=\"edit-mcp-authorize\" hidden>",
-        "Test connection",
+    // Re-authorize opens the provider in another tab, then brings up what
+    // takes the address: until then, nothing waits for it.
+    let actions = element(&page, "data-section", "mcp-actions");
+    assert_eq!(
+        text(element(actions, "data-action", "connect")),
+        "Re-authorize"
     );
-    assert!(waiting.contains("Authorization required"));
-    assert!(waiting.contains("data-oauth-paste"));
+    assert!(!page.contains("/oauth/start"));
+    assert!(!page.contains("data-section=\"oauth-paste\""));
+    assert!(!page.contains("data-section=\"authorization\""));
 }
 
 // --- without a public address (tests/*/public_url_config.spec.ts) ---
@@ -2687,9 +2669,10 @@ async fn disables_oauth_actions_without_a_public_address() {
 
     let page = page_of(&app, &admin, &format!("/mcps/{}/edit", mcp.id)).await;
     assert!(page.contains("Set APP_URL to enable public links"));
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
-    assert!(dialog.contains("<a class=\"button button--secondary\" aria-disabled=\"true\" title=\"Set APP_URL to connect with OAuth\">Connect</a>"));
-    assert!(table_rows(&page)[0].contains("<a class=\"menu__item\" role=\"menuitem\" aria-disabled=\"true\" title=\"Set APP_URL to connect with OAuth\">"));
+    let connect = action(&page, "connect").unwrap();
+    assert_eq!(text(connect), "Connect");
+    assert!(!enabled(&page, "connect"));
+    assert!(connect.contains("title=\"Set APP_URL to connect with OAuth\""));
     assert!(!page.contains("/oauth/start"));
 
     // A direct OAuth start is rejected before making an upstream request.
@@ -2724,13 +2707,17 @@ async fn adds_no_npm_mcp_while_they_are_turned_off() {
 
     // The gallery offers no template that runs a package, and the form no npm transport.
     let gallery = page_of(&app, &admin, "/mcps/new").await;
-    assert!(!gallery.contains("template=shopify-dev"));
-    assert!(gallery.contains("template=atlassian-rovo"));
+    assert!(!template_cards(&gallery).contains(&"shopify-dev".to_string()));
+    assert!(template_cards(&gallery).contains(&"atlassian-rovo".to_string()));
     let shopify = page_of(&app, &admin, "/mcps/new?template=shopify-dev").await;
-    assert!(!shopify.contains("id=\"new-mcp\""));
+    assert!(shopify.contains("data-section=\"add-mcp\""));
+    assert!(!shopify.contains("data-section=\"mcp-form\""));
     let custom = page_of(&app, &admin, "/mcps/new?template=custom").await;
-    assert!(!custom.contains("name=\"transport\" value=\"npm\""));
-    assert!(custom.contains("npm MCPs are turned off on this instance by a super admin."));
+    assert_eq!(choices(&custom, "transport"), ["http"]);
+    assert!(
+        text(element(&custom, "data-fieldset", "transport"))
+            .contains("npm MCPs are turned off on this instance by a super admin.")
+    );
 
     // A form that asks for one anyway is refused, and nothing is saved.
     let response = app
@@ -2796,5 +2783,6 @@ async fn says_that_the_npm_mcps_of_a_team_do_not_run_while_they_are_turned_off()
     assert!(list.contains("The npm MCP of this team does not run, and agents do not see it"));
     // The MCP keeps its transport in its form, to be changed or turned into an HTTP one.
     let edit = page_of(&app, &admin, &format!("/mcps/{}/edit", npm.id)).await;
-    assert!(edit.contains("name=\"transport\" value=\"npm\" checked"));
+    assert_eq!(choices(&edit, "transport"), ["http", "npm"]);
+    assert_eq!(chosen(&edit, "transport"), "npm");
 }

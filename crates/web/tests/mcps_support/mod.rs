@@ -352,3 +352,98 @@ pub fn pressed(page: &str, name: &str) -> String {
     );
     chips[0].0.clone()
 }
+
+// --- what the live screens of an MCP draw ---------------------------------------
+
+/// The opening tag of an element, to read its own attributes.
+fn opening(element: &str) -> &str {
+    &element[..element.find('>').map_or(element.len(), |end| end + 1)]
+}
+
+/// What the text box named `label` for screen readers holds.
+pub fn value_of(page: &str, label: &str) -> String {
+    use mymcps_web::testing::screens::{attribute, input, text};
+    text(attribute(input(page, label), "value").unwrap_or_default())
+}
+
+/// The kind of text box named `label`: `text`, `password`, `url`.
+pub fn input_type(page: &str, label: &str) -> String {
+    use mymcps_web::testing::screens::{attribute, input};
+    attribute(input(page, label), "type")
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The choices of a set of option cards (`data-fieldset`), in order.
+pub fn choices(page: &str, group: &str) -> Vec<String> {
+    use mymcps_web::testing::screens::{all, element};
+    all(element(page, "data-fieldset", group), "data-choice")
+        .into_iter()
+        .map(|(choice, _)| choice)
+        .collect()
+}
+
+/// The option card chosen in a set of them (`data-fieldset`).
+pub fn chosen(page: &str, group: &str) -> String {
+    use mymcps_web::testing::screens::{all, element};
+    let chosen: Vec<String> = all(element(page, "data-fieldset", group), "data-choice")
+        .into_iter()
+        .filter(|(_, card)| opening(card).contains("data-chosen=\"true\""))
+        .map(|(choice, _)| choice)
+        .collect();
+    assert_eq!(chosen.len(), 1, "{group}: {chosen:?}");
+    chosen[0].clone()
+}
+
+/// Whether the switch of the row `name` (`data-switch-row`) is on.
+pub fn switched_on(page: &str, name: &str) -> bool {
+    use mymcps_web::testing::screens::element;
+    let row = element(page, "data-switch-row", name);
+    assert!(row.contains("data-switch="), "{name}: no switch");
+    row.contains("data-switch=\"on\"")
+}
+
+/// The banners of a page, by their tone, with what they say.
+pub fn banners(page: &str) -> Vec<(String, String)> {
+    use mymcps_web::testing::screens::{all, text};
+    all(page, "data-banner")
+        .into_iter()
+        .map(|(tone, banner)| (tone, text(banner)))
+        .collect()
+}
+
+/// Whether a field of a form (`data-field`) is drawn.
+pub fn has_field(page: &str, name: &str) -> bool {
+    mymcps_web::testing::screens::find(page, "data-field", name).is_some()
+}
+
+/// The text of a field of a form (`data-field`): its label, its error, its help.
+pub fn field_text(page: &str, name: &str) -> String {
+    use mymcps_web::testing::screens::{element, text};
+    text(element(page, "data-field", name))
+}
+
+/// The error a field of a form (`data-field`) shows.
+pub fn error_of(page: &str, name: &str) -> Option<String> {
+    use mymcps_web::testing::screens::{all, element, text};
+    all(element(page, "data-field", name), "data-field-error")
+        .first()
+        .map(|(_, error)| text(error))
+}
+
+/// The button or link of a screen that does `action` (`data-action`).
+pub fn action<'a>(page: &'a str, action: &str) -> Option<&'a str> {
+    mymcps_web::testing::screens::find(page, "data-action", action)
+}
+
+/// The text of the part of a screen `name` (`data-section`).
+pub fn section_text(page: &str, name: &str) -> String {
+    use mymcps_web::testing::screens::{element, text};
+    text(element(page, "data-section", name))
+}
+
+/// Whether the button `action` (`data-action`) can be used.
+pub fn enabled(page: &str, name: &str) -> bool {
+    let button = action(page, name).unwrap_or_else(|| panic!("{name} is not in the page"));
+    !opening(button).contains("aria-disabled=\"true\"")
+}

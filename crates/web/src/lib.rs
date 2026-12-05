@@ -16,6 +16,7 @@ pub mod install_config;
 pub mod live;
 pub mod mcp_management;
 pub mod mcp_templates;
+pub mod mcp_view;
 pub mod redirect;
 pub mod respond;
 pub mod routes;

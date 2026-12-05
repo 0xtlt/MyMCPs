@@ -206,18 +206,17 @@ async fn uses_a_full_page_redirect_and_completes_the_browser_callback() {
     let exchange = &flow.calls.with_path("/token")[0];
     assert_eq!(exchange.form("code").as_deref(), Some("authorization-code"));
 
-    // The dialog then opens on a connected MCP that can be authorized again.
+    // Its form then opens on a connected MCP that can be authorized again.
     let page = reopened(&flow.app, flow.app.get("/mcps").session(callback.session()))
         .await
         .text();
-    assert!(page.contains("<p class=\"toast__message\">OAuth connected</p>"));
-    let dialog = between(&page, "id=\"edit-mcp\"", "</dialog>");
-    assert!(dialog.contains("Edit Notion"));
-    assert!(!dialog.contains("Authorization required"));
-    assert!(dialog.contains(&format!(
-        "href=\"/mcps/{}/oauth/start\">Re-authorize</a>",
-        flow.mcp.id
-    )));
+    use mymcps_web::testing::screens::{element, text, toasts};
+    assert!(toasts(&page).contains("OAuth connected"));
+    assert!(text(&page).contains("Edit Notion"));
+    assert!(!text(&page).contains("Authorization required"));
+    let connect = element(&page, "data-action", "connect");
+    assert_eq!(text(connect), "Re-authorize");
+    assert!(connect.contains(&format!("href=\"/mcps/{}/oauth/start\"", flow.mcp.id)));
     assert!(!page.contains("access-token"));
 }
 

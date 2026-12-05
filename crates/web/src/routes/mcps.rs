@@ -34,11 +34,12 @@ use url::Url;
 
 use crate::auth::{CurrentTeam, CurrentUser};
 use crate::error::{AppError, is_fetch};
-use crate::forms::refusal;
+use crate::forms::{FormState, refusal};
 use crate::input::{Input, parse_query};
-use crate::mcp_templates::{McpTemplate, builtin_template, find_template};
+
+use crate::mcp_view::{CredentialChoice, McpView, TailnetChoice};
 use crate::redirect::{redirect_back, redirect_to, with_query};
-use crate::respond::{fragment, invalid_form, navigate, page};
+use crate::respond::{invalid_form_json, navigate};
 use crate::routes::FeatureRoutes;
 use crate::session::Session;
 use crate::state::AppState;
@@ -47,11 +48,6 @@ use crate::validators::mcp::{
     McpPayload, UPDATE_MCP_VALIDATOR,
 };
 use crate::validators::route_params::record_id;
-use crate::views::mcps::{
-    CreateDialog, CredentialChoice, Dialog, EDIT_DIALOG_ID, EditDialog, FormValues, McpForm,
-    McpView, McpsPage, PublicApp, ROWS_PER_PAGE, TailnetChoice, create_fragment, edit_fragment,
-    mcps_page,
-};
 use crate::views::shell::PageContext;
 
 const MAX_NPM_ENV_TOTAL_BYTES: usize = 64 * 1024;
@@ -74,10 +70,8 @@ pub fn routes() -> FeatureRoutes {
         signed_in: Router::new().route("/mcps/{id}", get(show)),
         admin: Router::new()
             .route("/mcps", post(store))
-            .route("/mcps/new", get(new))
             .route("/mcps/oauth/callback", get(oauth_callback))
             .route("/mcps/{id}", put(update).delete(destroy))
-            .route("/mcps/{id}/edit", get(edit))
             .route("/mcps/{id}/toggle", post(toggle))
             .route("/mcps/{id}/probe", post(probe))
             .route("/mcps/{id}/update", post(update_npm))
@@ -1054,7 +1048,7 @@ pub(crate) async fn find_mcp(
 
 /// The tailnets of a team, for the Network field of the form and for the
 /// list to name the one an MCP goes through.
-async fn tailnet_choices(db: &Db, team_id: i64) -> Result<Vec<TailnetChoice>, sqlx::Error> {
+pub async fn tailnet_choices(db: &Db, team_id: i64) -> Result<Vec<TailnetChoice>, sqlx::Error> {
     Ok(Tailnet::of_team(&**db, team_id)
         .await?
         .into_iter()
@@ -1067,7 +1061,10 @@ async fn tailnet_choices(db: &Db, team_id: i64) -> Result<Vec<TailnetChoice>, sq
 
 /// The saved OAuth clients of a team, for the built-in MCPs whose provider
 /// shares them and for HTTP MCPs.
-async fn credential_choices(db: &Db, team_id: i64) -> Result<Vec<CredentialChoice>, sqlx::Error> {
+pub(crate) async fn credential_choices(
+    db: &Db,
+    team_id: i64,
+) -> Result<Vec<CredentialChoice>, sqlx::Error> {
     Ok(ProviderCredential::of_team(&**db, team_id, None)
         .await?
         .into_iter()
@@ -1091,16 +1088,6 @@ fn not_found(session: &Session, headers: &HeaderMap, uri: &Uri) -> Response {
     navigate(headers, &registry(uri))
 }
 
-/// Whether the page script asks for the content of one of the page's
-/// dialogs, to put it in place itself.
-fn wants_fragment(headers: &HeaderMap, dialog_id: &str) -> bool {
-    is_fetch(headers)
-        && headers
-            .get("x-fragment")
-            .and_then(|value| value.to_str().ok())
-            == Some(dialog_id)
-}
-
 /// The rows of the environment editor as a list, whatever index the page
 /// script gave them. A form names them `npmEnv[7][name]`, and the body
 /// parser only reads small indexes as a list: a row added after others were
@@ -1119,13 +1106,6 @@ fn list_environment_rows(input: &mut Map<String, Value>) {
     indexed.sort_by_key(|(index, _)| *index);
     let rows = indexed.into_iter().map(|(_, row)| row).collect();
     input.insert("npmEnv".to_string(), Value::Array(rows));
-}
-
-/// What the page behind a dialog opens on.
-enum Open {
-    Gallery,
-    Create(Option<&'static McpTemplate>),
-    Edit(i64),
 }
 
 fn keeps(query: &McpListQuery, mcp: &McpView) -> bool {
@@ -1184,164 +1164,6 @@ impl Registry {
     }
 }
 
-/// The page of the registry, with one of its dialogs open or none.
-async fn registry_page(
-    state: &AppState,
-    context: &PageContext,
-    mut query: McpListQuery,
-    open: Open,
-) -> Result<Response, AppError> {
-    let Some(team) = &context.team else {
-        return Err(AppError::Unauthorized);
-    };
-    let mcps: Vec<Mcp> =
-        sqlx::query_as("select * from `mcps` where `team_id` = ? order by `name` asc, `id` asc")
-            .bind(team.team.id)
-            .fetch_all(&*state.core.db)
-            .await?;
-    let tool_counts = state.known_tool_counts();
-    let tailnets = tailnet_choices(&state.core.db, team.team.id).await?;
-    let credentials = credential_choices(&state.core.db, team.team.id).await?;
-    let npm_enabled = InstanceSetting::npm_enabled(&*state.core.db).await?;
-    let views: Vec<McpView> = mcps
-        .iter()
-        .map(|mcp| {
-            McpView::of(&state.upstream, mcp, tool_counts.get(&mcp.id).copied()).through(&tailnets)
-        })
-        .collect();
-
-    let matching: Vec<&McpView> = views.iter().filter(|mcp| keeps(&query, mcp)).collect();
-    let pages = matching.len().div_ceil(ROWS_PER_PAGE).max(1);
-    let current = (query.page.unwrap_or(1).max(1) as usize).min(pages);
-    query.page = u32::try_from(current).ok();
-    let rows: Vec<McpView> = matching
-        .iter()
-        .skip((current - 1) * ROWS_PER_PAGE)
-        .take(ROWS_PER_PAGE)
-        .map(|mcp| (*mcp).clone())
-        .collect();
-    let matching_enabled = matching.iter().filter(|mcp| mcp.enabled).count();
-
-    let public_app = PublicApp::of(&state.core.config);
-    let render = |dialog: Dialog| {
-        page(mcps_page(
-            context,
-            &McpsPage {
-                query: &query,
-                rows: &rows,
-                matching: matching.len(),
-                matching_enabled,
-                registered: views.len(),
-                npm_enabled,
-                npm_registered: mcps
-                    .iter()
-                    .filter(|mcp| mcp.transport == McpTransport::Npm)
-                    .count(),
-                dialog,
-            },
-        ))
-    };
-    Ok(match open {
-        Open::Gallery => render(Dialog::Gallery),
-        Open::Create(template) => {
-            let form = McpForm::new(template.map(FormValues::from_template).unwrap_or_default())
-                .with_tailnets(tailnets.clone())
-                .with_credentials(credentials.clone())
-                .with_npm_off(!npm_enabled);
-            render(Dialog::Create(&CreateDialog {
-                template,
-                form: &form,
-                public_app: public_app.as_ref(),
-                query: &query,
-            }))
-        }
-        Open::Edit(id) => match views.iter().find(|mcp| mcp.id == id) {
-            Some(mcp) => {
-                let form = McpForm::new(FormValues::from_mcp(mcp))
-                    .with_tailnets(tailnets.clone())
-                    .with_credentials(credentials.clone())
-                    .with_npm_off(!npm_enabled);
-                render(Dialog::Edit(&EditDialog {
-                    mcp,
-                    form: &form,
-                    public_app: public_app.as_ref(),
-                }))
-            }
-            None => render(Dialog::None),
-        },
-    })
-}
-
-/// `GET /mcps/new`: the registry with the gallery open, or with the create
-/// form of `?template=` (`custom` for a blank one).
-pub async fn new(
-    State(state): State<AppState>,
-    context: PageContext,
-    Input(input): Input,
-) -> Result<Response, AppError> {
-    let query = McpListQuery::read(&input);
-    let open = match query.template.as_deref() {
-        Some("custom") => Open::Create(None),
-        Some(id) => match find_template(id) {
-            Some(template)
-                if !template.is_npm() || InstanceSetting::npm_enabled(&*state.core.db).await? =>
-            {
-                Open::Create(Some(template))
-            }
-            _ => Open::Gallery,
-        },
-        None => Open::Gallery,
-    };
-    registry_page(&state, &context, query, open).await
-}
-
-/// `GET /mcps/{id}/edit`: the registry with the edit dialog of an MCP open.
-/// The page script asks for the content of the dialog alone.
-pub async fn edit(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Input(input): Input,
-) -> Result<Response, AppError> {
-    let team = context.current_team()?;
-    let Some(mcp) = find_mcp(&state, &team, &id).await? else {
-        return Ok(not_found(&session, &headers, &uri));
-    };
-    if !wants_fragment(&headers, EDIT_DIALOG_ID) {
-        return registry_page(
-            &state,
-            &context,
-            McpListQuery::read(&input),
-            Open::Edit(mcp.id),
-        )
-        .await;
-    }
-
-    let tool_count = state.known_tool_counts().get(&mcp.id).copied();
-    let tailnets = tailnet_choices(&state.core.db, team.id()).await?;
-    let credentials = credential_choices(&state.core.db, team.id()).await?;
-    let view = McpView::of(&state.upstream, &mcp, tool_count).through(&tailnets);
-    let npm_enabled = InstanceSetting::npm_enabled(&*state.core.db).await?;
-    let form = McpForm::new(FormValues::from_mcp(&view))
-        .with_tailnets(tailnets)
-        .with_credentials(credentials)
-        .with_npm_off(!npm_enabled);
-    Ok(fragment(
-        StatusCode::OK,
-        edit_fragment(
-            &context,
-            &EditDialog {
-                mcp: &view,
-                form: &form,
-                public_app: PublicApp::of(&state.core.config).as_ref(),
-            },
-        ),
-    ))
-}
-
 /// `GET /mcps/{id}`
 pub async fn show(
     State(state): State<AppState>,
@@ -1357,41 +1179,34 @@ pub async fn show(
     Ok(redirect_to(&registry(&uri)))
 }
 
-/// A refused create form: the page script gets the dialog again with what
-/// is wrong, a plain post goes back with the first error.
-fn refused_create(
-    state: &AppState,
-    context: &PageContext,
-    session: &Session,
-    headers: &HeaderMap,
-    input: &Map<String, Value>,
-    form: McpForm,
-) -> Response {
-    // The form says which template it started from. A built-in MCP has one
-    // of its own whatever the form says.
-    let template = match form.values.transport {
-        McpTransport::Builtin => builtin_template(&form.values.builtin_key),
-        _ => input
-            .get("template")
-            .and_then(Value::as_str)
-            .and_then(find_template),
-    };
-    let dialog = create_fragment(
-        context,
-        &CreateDialog {
-            template,
-            form: &form,
-            public_app: PublicApp::of(&state.core.config).as_ref(),
-            query: &McpListQuery::default(),
-        },
-    );
-    invalid_form(
+/// A refused form of an MCP: the live screen gets what is wrong with each
+/// field as JSON, a plain post goes back with the first error. Nothing of
+/// what was typed is sent back or kept: it holds secrets.
+fn refused(session: &Session, headers: &HeaderMap, error: &ValidationError) -> Response {
+    invalid_form_json(
         headers,
         session,
-        dialog,
-        form.first_error().unwrap_or_default(),
+        &FormState::new(error, &Map::new()),
         "/mcps",
     )
+}
+
+/// The team of a request, when the person administers it: the live
+/// screens call these handlers past the layer of the admin routes.
+fn admin_team(context: &PageContext) -> Result<CurrentTeam, AppError> {
+    if !context.is_team_admin() {
+        return Err(AppError::Forbidden);
+    }
+    context.current_team()
+}
+
+/// Refuses a member who does not administer the team.
+fn require_admin(team: &CurrentTeam) -> Result<(), AppError> {
+    if team.0.role.is_admin() {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden)
+    }
 }
 
 /// `POST /mcps`
@@ -1404,31 +1219,12 @@ pub async fn store(
     headers: HeaderMap,
     Input(mut input): Input,
 ) -> Result<Response, AppError> {
-    let team = context.current_team()?;
-    let tailnets = tailnet_choices(&state.core.db, team.id()).await?;
-    let credentials = credential_choices(&state.core.db, team.id()).await?;
-    let npm_enabled = InstanceSetting::npm_enabled(&*state.core.db).await?;
+    let team = admin_team(&context)?;
     list_environment_rows(&mut input);
-    let refused_form = |error: &ValidationError| {
-        McpForm::refused(FormValues::from_input(&input), error)
-            .with_tailnets(tailnets.clone())
-            .with_credentials(credentials.clone())
-            .with_npm_off(!npm_enabled)
-    };
     let payload: McpPayload = match CREATE_MCP_VALIDATOR.validate_as(&Value::Object(input.clone()))
     {
         Ok(payload) => payload,
-        Err(error) => {
-            let error = refusal(error)?;
-            return Ok(refused_create(
-                &state,
-                &context,
-                &session,
-                &headers,
-                &input,
-                refused_form(&error),
-            ));
-        }
+        Err(error) => return Ok(refused(&session, &headers, &refusal(error)?)),
     };
 
     let mut mcp = Mcp {
@@ -1443,16 +1239,7 @@ pub async fn store(
     }
     match assigned {
         Ok(()) => {}
-        Err(AssignError::Refused(error)) => {
-            return Ok(refused_create(
-                &state,
-                &context,
-                &session,
-                &headers,
-                &input,
-                refused_form(&error),
-            ));
-        }
+        Err(AssignError::Refused(error)) => return Ok(refused(&session, &headers, &error)),
         Err(AssignError::Database(error)) => return Err(error.into()),
     }
 
@@ -1469,35 +1256,6 @@ pub async fn store(
     Ok(navigate(&headers, &registry(&uri)))
 }
 
-/// A refused edit form, answered like a refused create form. The dialog is
-/// drawn from the row as it is saved: nothing of the refused form was.
-fn refused_update(
-    state: &AppState,
-    context: &PageContext,
-    session: &Session,
-    headers: &HeaderMap,
-    mcp: &Mcp,
-    form: McpForm,
-) -> Response {
-    let tool_count = state.known_tool_counts().get(&mcp.id).copied();
-    let view = McpView::of(&state.upstream, mcp, tool_count).through(&form.tailnets);
-    let dialog = edit_fragment(
-        context,
-        &EditDialog {
-            mcp: &view,
-            form: &form,
-            public_app: PublicApp::of(&state.core.config).as_ref(),
-        },
-    );
-    invalid_form(
-        headers,
-        session,
-        dialog,
-        form.first_error().unwrap_or_default(),
-        "/mcps",
-    )
-}
-
 /// `PUT /mcps/{id}`
 pub async fn update(
     State(state): State<AppState>,
@@ -1508,29 +1266,15 @@ pub async fn update(
     Path(id): Path<String>,
     Input(mut input): Input,
 ) -> Result<Response, AppError> {
-    let team = context.current_team()?;
+    let team = admin_team(&context)?;
     let Some(saved) = find_mcp(&state, &team, &id).await? else {
         return Ok(not_found(&session, &headers, &uri));
     };
-
-    let tailnets = tailnet_choices(&state.core.db, team.id()).await?;
-
-    let credentials = credential_choices(&state.core.db, team.id()).await?;
-    let npm_enabled = InstanceSetting::npm_enabled(&*state.core.db).await?;
     list_environment_rows(&mut input);
     let payload: McpPayload = match UPDATE_MCP_VALIDATOR.validate_as(&Value::Object(input.clone()))
     {
         Ok(payload) => payload,
-        Err(error) => {
-            let error = refusal(error)?;
-            let form = McpForm::refused(FormValues::from_input(&input), &error)
-                .with_tailnets(tailnets)
-                .with_credentials(credentials)
-                .with_npm_off(!npm_enabled);
-            return Ok(refused_update(
-                &state, &context, &session, &headers, &saved, form,
-            ));
-        }
+        Err(error) => return Ok(refused(&session, &headers, &refusal(error)?)),
     };
     let previous_npm_package = saved
         .npm_package
@@ -1544,15 +1288,7 @@ pub async fn update(
     }
     match assigned {
         Ok(()) => {}
-        Err(AssignError::Refused(error)) => {
-            let form = McpForm::refused(FormValues::from_input(&input), &error)
-                .with_tailnets(tailnets)
-                .with_credentials(credentials)
-                .with_npm_off(!npm_enabled);
-            return Ok(refused_update(
-                &state, &context, &session, &headers, &saved, form,
-            ));
-        }
+        Err(AssignError::Refused(error)) => return Ok(refused(&session, &headers, &error)),
         Err(AssignError::Database(error)) => return Err(error.into()),
     }
     let entered_oauth_client_changed = mcp.entered_oauth_client() != saved.entered_oauth_client()
@@ -1588,6 +1324,7 @@ pub async fn destroy(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
+    require_admin(&team)?;
     let Some(mcp) = find_mcp(&state, &team, &id).await? else {
         return Ok(not_found(&session, &headers, &uri));
     };
@@ -1610,6 +1347,7 @@ pub async fn toggle(
     Path(id): Path<String>,
     Input(input): Input,
 ) -> Result<Response, AppError> {
+    require_admin(&team)?;
     let Some(mut mcp) = find_mcp(&state, &team, &id).await? else {
         return Ok(not_found(&session, &headers, &uri));
     };
@@ -1698,6 +1436,7 @@ pub async fn probe(
     Path(id): Path<String>,
     Input(input): Input,
 ) -> Result<Response, AppError> {
+    require_admin(&team)?;
     let Some(mut mcp) = find_mcp(&state, &team, &id).await? else {
         return Ok(not_found(&session, &headers, &uri));
     };
@@ -1734,6 +1473,7 @@ pub async fn update_npm(
     Path(id): Path<String>,
     Input(input): Input,
 ) -> Result<Response, AppError> {
+    require_admin(&team)?;
     let Some(mut mcp) = find_mcp(&state, &team, &id).await? else {
         return Ok(not_found(&session, &headers, &uri));
     };

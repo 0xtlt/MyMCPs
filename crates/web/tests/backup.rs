@@ -26,7 +26,7 @@ use mymcps_web::testing::factories::{
     PASSWORD, create_mcp, create_member, create_super_admin, create_super_admin_with,
 };
 use mymcps_web::testing::screens::{
-    attribute, button, element, field_error, find, input, is_live, text, toasts,
+    attribute, button, element, field_error, find, heading, input, is_live, text, toasts,
 };
 use mymcps_web::testing::{TestApp, TestRequest, TestResponse, multipart_form};
 use serde_json::{Map, Value, json};
@@ -122,6 +122,24 @@ fn refused_field(response: &TestResponse, field: &str) -> Option<String> {
 fn assert_redirect(response: &TestResponse, path: &str) {
     assert_eq!(response.status, StatusCode::FOUND);
     assert_eq!(response.redirect_path().as_deref(), Some(path));
+}
+
+/// The error the import screen shows under one of its fields
+/// (`data-field`), if any.
+fn error_under(page: &str, field: &str) -> Option<String> {
+    let control = element(page, "data-field", field);
+    let after = &page[page.find(control).expect("the field") + control.len()..];
+    // Up to the next field.
+    let end = after.find(" data-field=\"").unwrap_or(after.len());
+    find(&after[..end], "data-field-error", "").map(text)
+}
+
+/// The title of the banner of the import screen, which says what is about
+/// no field.
+fn banner_of(page: &str) -> Option<String> {
+    let screen = element(page, "data-section", "import");
+    find(screen, "data-banner", "critical")
+        .map(|banner| text(element(banner, "data-banner-title", "")))
 }
 
 /// The files exports and imports have in the data directory right now.
@@ -592,29 +610,33 @@ async fn the_setup_screen_offers_to_import_a_backup() {
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(response.header("cache-control"), Some("no-store"));
     let page = response.text();
+    assert!(is_live(&page));
     assert!(page.contains("<title>Import a backup · MyMCPs</title>"));
-    assert!(
-        page.contains("<h1 class=\"auth-card__title\" id=\"import-title\">Import a backup</h1>")
-    );
-    assert!(page.contains(
+    assert_eq!(heading(&page, 1), "Import a backup");
+    assert!(text(&page).contains(
         "Restore the users, MCPs, access tokens, call logs and settings of another MyMCPs instance."
     ));
-    // A plain form that carries a file, with the token before the file.
-    assert!(page.contains(
-        "<form class=\"form\" method=\"post\" action=\"/onboarding/import\" enctype=\"multipart/form-data\"><input type=\"hidden\" name=\"_csrf\""
+    // The file is chosen with the picker of the browser and goes up over
+    // the socket, then the password goes with it.
+    let form = element(&page, "data-section", "import");
+    assert!(text(form).contains(
+        "Backup file Choose file No file chosen A .mymcps file exported from the Settings of another instance."
     ));
-    assert!(page.contains("<label class=\"field__label\" for=\"backup\">Backup file</label><input class=\"input\" id=\"backup\" name=\"backup\" type=\"file\" accept=\".mymcps\" required>"));
-    assert!(
-        page.contains("<label class=\"field__label\" for=\"password\">Backup password</label>")
+    let choose = button(form, "Choose file").expect("the file picker");
+    assert_eq!(attribute(choose, "data-action"), Some("choose-backup"));
+    assert_eq!(
+        text(element(form, "data-testid", "backup-file")),
+        "No file chosen"
     );
-    assert!(page.contains("id=\"password\" name=\"password\" type=\"password\""));
-    assert!(page.contains(
-        "<button type=\"submit\" class=\"button button--primary button--block\" data-busy-label=\"Importing…\">Import backup</button>"
-    ));
-    assert!(page.contains(
-        "<a class=\"button button--block\" href=\"/onboarding\">Create a new instance instead</a>"
-    ));
-    assert!(!page.contains("aria-invalid"));
+    let password = input(form, "Backup password");
+    assert!(password.contains("type=\"password\""));
+    assert!(password.contains("value=\"\""));
+    let submit = button(form, "Import backup").expect("the import button");
+    assert_eq!(attribute(submit, "data-action"), Some("import-backup"));
+    let instead = button(form, "Create a new instance instead").expect("the way back");
+    assert_eq!(attribute(instead, "href"), Some("/onboarding"));
+    assert!(find(&page, "data-field-error", "").is_none());
+    assert_eq!(banner_of(&page), None);
     assert_eq!(temporary_files(&app), Vec::<PathBuf>::new());
 }
 
@@ -1158,15 +1180,15 @@ async fn asks_for_a_file_and_for_its_password() {
         refused_field(&empty, "password").as_deref(),
         Some(NO_PASSWORD)
     );
+    // Each error under its field, and none above them: both are about a field.
     let page = app.get(IMPORT).session(empty.session()).send().await.text();
-    assert!(page.contains("<div class=\"banner banner--critical\" role=\"alert\">"));
-    assert!(page.contains(&format!("<p class=\"banner__title\">{NO_FILE}</p>")));
-    assert!(page.contains(&format!(
-        "type=\"file\" accept=\".mymcps\" required aria-invalid=\"true\" aria-describedby=\"backup-error\"><p class=\"field__error\" id=\"backup-error\">{NO_FILE}</p>"
-    )));
-    assert!(page.contains(&format!(
-        "<p class=\"field__error\" id=\"password-error\">{NO_PASSWORD}</p>"
-    )));
+    assert_eq!(error_under(&page, "backup").as_deref(), Some(NO_FILE));
+    assert_eq!(error_under(&page, "password").as_deref(), Some(NO_PASSWORD));
+    assert_eq!(
+        field_error(&page, "Backup password").as_deref(),
+        Some(NO_PASSWORD)
+    );
+    assert_eq!(banner_of(&page), None);
 
     let no_file = import_request(&app)
         .csrf()
@@ -1253,9 +1275,13 @@ async fn refuses_a_wrong_password_and_a_file_that_was_damaged() {
         Some(WRONG_PASSWORD)
     );
     let page = app.get(IMPORT).session(wrong.session()).send().await.text();
-    assert!(page.contains(&format!(
-        "<p class=\"field__error\" id=\"password-error\">{WRONG_PASSWORD}</p>"
-    )));
+    assert_eq!(
+        field_error(&page, "Backup password").as_deref(),
+        Some(WRONG_PASSWORD)
+    );
+    assert_eq!(error_under(&page, "backup"), None);
+    // What was typed is not shown again.
+    assert!(input(&page, "Backup password").contains("value=\"\""));
     assert!(!page.contains("another password"));
 
     // A byte changed in the first chunk reads as a wrong password: nothing
@@ -1472,8 +1498,9 @@ async fn takes_one_import_at_a_time() {
         .send()
         .await
         .text();
-    assert!(page.contains(&format!("<p class=\"banner__title\">{UNDER_WAY}</p>")));
-    assert!(!page.contains("aria-invalid"));
+    // About no field: above them, and no field is marked.
+    assert_eq!(banner_of(&page).as_deref(), Some(UNDER_WAY));
+    assert!(find(&page, "data-field-error", "").is_none());
     // A form without a file takes nobody's place.
     let no_file = import_request(&app).csrf().multipart(&[]).send().await;
     assert_eq!(refused_field(&no_file, "backup").as_deref(), Some(NO_FILE));
@@ -1481,6 +1508,91 @@ async fn takes_one_import_at_a_time() {
     drop(under_way);
     assert_redirect(&import(&app, &file, BACKUP_PASSWORD).await, "/login");
     // The place is free again once an import is over, however it ended.
+    assert!(app.state.backups.begin_import().is_some());
+}
+
+/// The live screen uploads the file over its socket and hands where it
+/// landed to `import_file`: the checks and the answers of the form post,
+/// and the uploaded file is deleted whatever happened.
+#[tokio::test]
+async fn imports_a_file_the_screen_uploaded_and_deletes_it() {
+    use mymcps_web::routes::backup::import_file;
+
+    let (source, _) = instance_with_admin().await;
+    let file = seal(&snapshot(&source, &[]).await);
+    let app = TestApp::new().await;
+    let uploads = tempfile::tempdir().unwrap();
+    let upload = |name: &str, bytes: &[u8]| {
+        let path = uploads.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let flashed_errors = |session: &Session| {
+        Session::from_values(session.snapshot())
+            .flashed("errors")
+            .unwrap_or(Value::Null)
+    };
+    let location = |answer: &axum::response::Response| {
+        answer.headers()["location"].to_str().unwrap().to_string()
+    };
+
+    // Nothing uploaded: the form again, with why.
+    let session = Session::default();
+    let answer = import_file(
+        &app.state,
+        &session,
+        "203.0.113.7",
+        None,
+        Some(BACKUP_PASSWORD.into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer.status(), StatusCode::FOUND);
+    assert_eq!(location(&answer), IMPORT);
+    assert_eq!(flashed_errors(&session), json!({ "backup": NO_FILE }));
+
+    // A wrong password: the form again, nothing written, the upload gone.
+    let wrong = upload("wrong.mymcps", &file);
+    let session = Session::default();
+    let answer = import_file(
+        &app.state,
+        &session,
+        "203.0.113.7",
+        Some(&wrong),
+        Some("another password".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(location(&answer), IMPORT);
+    assert_eq!(
+        flashed_errors(&session),
+        json!({ "password": WRONG_PASSWORD })
+    );
+    assert!(!wrong.exists());
+    assert_untouched(&app).await;
+    assert_eq!(temporary_files(&app), Vec::<PathBuf>::new());
+
+    // The right one: the instance is the one of the backup, and its people
+    // sign in.
+    let right = upload("right.mymcps", &file);
+    let answer = import_file(
+        &app.state,
+        &Session::default(),
+        "203.0.113.7",
+        Some(&right),
+        Some(BACKUP_PASSWORD.into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(location(&answer), "/login");
+    assert!(!right.exists());
+    let emails: Vec<String> = sqlx::query_scalar("select `email` from `users`")
+        .fetch_all(&*app.core.db)
+        .await
+        .unwrap();
+    assert_eq!(emails, ["ada@example.com"]);
+    assert_eq!(temporary_files(&app), Vec::<PathBuf>::new());
+    // The place of the import was given back.
     assert!(app.state.backups.begin_import().is_some());
 }
 
