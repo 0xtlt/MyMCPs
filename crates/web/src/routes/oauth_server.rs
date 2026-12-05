@@ -234,59 +234,11 @@ fn send_to_client(
         let host = Url::parse(location)
             .map(|url| host_of(&url))
             .unwrap_or_default();
-        let markup = leaving_page(client_name.unwrap_or(&host), &host, location);
-        return Html(markup.into_string()).into_response();
+        let page = crate::document::leaving_page(client_name.unwrap_or(&host), &host, location);
+        return Html(page).into_response();
     }
     // The location is complete: nothing of this request's query string is added to it.
     (StatusCode::FOUND, [(LOCATION, target)]).into_response()
-}
-
-/// What a consent form posted without a script is answered with: a page
-/// that sends the browser on to the client, by itself and through a link.
-/// The policy of the pages (`form-action 'self'`) stops a form from being
-/// answered with a redirect to another site, and it stays that way.
-///
-/// The page is a whole document of its own: the instruction to move on
-/// belongs in its head, and it runs no script.
-fn leaving_page(client_name: &str, redirect_host: &str, location: &str) -> maud::Markup {
-    use crate::assets::asset_url;
-    use crate::views::icon::logo;
-    maud::html! {
-        (maud::DOCTYPE)
-        html lang="en" {
-            head {
-                meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1";
-                meta name="robots" content="noindex, nofollow, noarchive, nosnippet";
-                meta name="googlebot" content="noindex, nofollow, noarchive, nosnippet";
-                meta http-equiv="refresh" content=(format!("0;url={location}"));
-                title { "Returning to " (client_name) " · MyMCPs" }
-                link rel="icon" href=(asset_url("brand/favicon.svg")) type="image/svg+xml";
-                link rel="alternate icon" href="/favicon.png" type="image/png";
-                link rel="stylesheet" href=(asset_url("css/app.css"));
-            }
-            body class="auth" {
-                main class="auth__main" id="main" {
-                    section class="auth-card control-lg" aria-labelledby="leaving-title" {
-                        (logo())
-                        div class="auth-card__heading" {
-                            h1 class="auth-card__title" id="leaving-title" { "Returning to " (client_name) }
-                            p class="auth-card__subtitle" {
-                                "Your answer is on its way to " (redirect_host)
-                                ". Continue there if this page does not move on by itself."
-                            }
-                        }
-                        a class="button button--primary button--block" id="oauth-continue" href=(location) rel="noreferrer" {
-                            "Continue"
-                        }
-                    }
-                    p class="auth__footnote" {
-                        "Self-hosted · invite-only" span class="hide-mobile" { " · no public registration" }
-                    }
-                }
-            }
-        }
-    }
 }
 
 struct AuthorizationCall<'a> {

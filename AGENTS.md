@@ -10,7 +10,7 @@ Project-specific guidance for AI coding agents.
 
 ## Pages and design
 
-The server renders its own pages: `maud` templates in `crates/web/src/views`, one stylesheet (`crates/web/assets/css/app.css`) and one script (`crates/web/assets/js/app.js`), both written by hand and embedded in the binary. There is no JavaScript build and no component library.
+The server draws its screens with PrismSDK (`crates/web/src/live`): each screen is Rust, sent to the browser over one socket. The error pages and the OAuth hand-off page are static documents (`crates/web/src/document.rs`) styled by `crates/web/assets/css/app.css`. There is no JavaScript build.
 
 - Read [docs/design-system.md](docs/design-system.md) before you write or change a page: it lists every component with its markup and class names, the page shell, the `data-` attributes the script understands, and the protocol of the forms sent without a page load. The design it implements is the Figma file "MyMCP".
 - Compose a page from the components that exist. Add CSS only when no component fits, at the end of `app.css`, with the `--mm-*` tokens: no raw colour and no value the tokens already name.

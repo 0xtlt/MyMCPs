@@ -15,8 +15,10 @@
 //! `cx.set_cookie`. The socket refuses a handshake from another origin, so
 //! no other site can drive a screen: that is the CSRF check of the socket.
 //!
-//! The other pages are still drawn by `crate::views` (maud): their links
-//! load them as pages. The screens are `/`, `/login`, `/mcps` with the
+//! Every page of the interface is a screen; only the error pages and the
+//! page an OAuth consent hands over with are static documents
+//! ([`crate::document`]). A link to a path that is not a screen loads it as
+//! a page, whose guards answer. The screens are `/`, `/login`, `/mcps` with the
 //! gallery, the form and the tool approvals of an MCP, the settings, the
 //! team, the users, the screens before sign-in (the backup import among
 //! them), `/tokens`, `/credentials`, `/tailnets`, `/approvals`, `/logs` and
@@ -64,7 +66,7 @@ use crate::routes::FeatureRoutes;
 use crate::security::CspNonce;
 use crate::session::Session;
 use crate::state::AppState;
-use crate::views::shell::PageContext;
+use crate::views::PageContext;
 
 pub use bridge::Viewer;
 

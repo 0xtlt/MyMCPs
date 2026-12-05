@@ -7,6 +7,7 @@ pub mod auth;
 pub mod client_ip;
 pub mod cookies;
 pub mod csrf;
+pub mod document;
 pub mod error;
 pub mod errors;
 pub mod forms;

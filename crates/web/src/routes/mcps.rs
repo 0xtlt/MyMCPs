@@ -48,7 +48,7 @@ use crate::validators::mcp::{
     McpPayload, UPDATE_MCP_VALIDATOR,
 };
 use crate::validators::route_params::record_id;
-use crate::views::shell::PageContext;
+use crate::views::PageContext;
 
 const MAX_NPM_ENV_TOTAL_BYTES: usize = 64 * 1024;
 

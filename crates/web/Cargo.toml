@@ -39,7 +39,6 @@ sha2.workspace = true
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "matched-path", "original-uri"] }
 tower = { version = "0.5", features = ["util"] }
-maud = { version = "0.27", features = ["axum"] }
 # The live dashboard screens: rendered on the server, patched over a WebSocket.
 prismsdk = { version = "0.7.2", default-features = false, features = ["web"] }
 rust-embed = { version = "8", features = ["mime-guess"] }

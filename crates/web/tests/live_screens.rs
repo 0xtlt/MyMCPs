@@ -18,7 +18,7 @@ use mymcps_web::testing::factories::{
 };
 use mymcps_web::testing::screens::{attribute, element, is_live, text};
 use mymcps_web::testing::{TestApp, session_for};
-use mymcps_web::views::shell::PageContext;
+use mymcps_web::views::PageContext;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use support::{create_mcp_call_log, create_stored_access_token};
 

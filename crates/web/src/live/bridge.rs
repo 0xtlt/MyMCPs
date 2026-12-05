@@ -17,7 +17,7 @@ use crate::cookies::Cookies;
 use crate::forms::FormState;
 use crate::session::Session;
 use crate::state::AppState;
-use crate::views::shell::PageContext;
+use crate::views::PageContext;
 
 /// Who looks at a screen, as the layers of the request saw them: the page
 /// request during the first paint, the socket handshake in the live session.

@@ -28,7 +28,7 @@ use crate::routes::FeatureRoutes;
 use crate::session::Session;
 use crate::state::AppState;
 use crate::validators::route_params::record_id;
-use crate::views::shell::PageContext;
+use crate::views::PageContext;
 
 const MAX_DESCRIPTION_CHARS: usize = 600;
 
