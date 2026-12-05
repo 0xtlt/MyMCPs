@@ -1,49 +1,11 @@
-//! Server-rendered HTML. Each feature has a module here; they share the
-//! page shell and the icons. The markup follows `docs/design-system.md`.
+//! What the screens share besides their markup: the context of a request,
+//! the icons, and how values, counts and statuses read.
 
-pub mod backup;
 pub mod charts;
+pub mod context;
 pub mod icon;
-pub mod mcp_tools;
-pub mod mcps;
-pub mod shell;
 
-use maud::{Markup, html};
-use mymcps_core::Timestamp;
-
-pub use icon::{icon, icon_with};
-pub use shell::{PageContext, app_page, auth_page};
-
-/// A date and time, rewritten by the page script in the viewer's time zone.
-/// The text is the UTC time, for a page without script.
-pub fn time(timestamp: Timestamp) -> Markup {
-    let utc = timestamp.as_datetime();
-    html! {
-        time datetime=(timestamp.to_iso()) { (utc.format("%d/%m/%Y, %H:%M:%S")) }
-    }
-}
-
-/// A date alone.
-pub fn date(timestamp: Timestamp) -> Markup {
-    html! {
-        time datetime=(timestamp.to_iso()) data-format="date" { (timestamp.as_datetime().format("%d/%m/%Y")) }
-    }
-}
-
-/// How long ago, such as `2 min ago`. The script keeps it current.
-pub fn relative_time(timestamp: Timestamp) -> Markup {
-    html! {
-        time datetime=(timestamp.to_iso()) data-format="relative" { (timestamp.as_datetime().format("%d/%m/%Y, %H:%M")) }
-    }
-}
-
-/// A date and time to the minute, as tables show them. The script rewrites
-/// it in the viewer's time zone; the text is the UTC time.
-pub fn time_minute(timestamp: Timestamp) -> Markup {
-    html! {
-        time datetime=(timestamp.to_iso()) data-format="minute" { (timestamp.as_datetime().format("%d/%m/%Y, %H:%M")) }
-    }
-}
+pub use context::PageContext;
 
 /// A stored value as a label reads: `ready` -> `Ready`. Badges, statuses and
 /// filter options all go through it, so every label of the interface starts
@@ -60,16 +22,6 @@ pub fn label(value: &str) -> String {
     }
 }
 
-/// A sentence whose `backticked` words are identifiers: they render as code
-/// chips, as identifiers do everywhere else.
-pub fn inline_code(text: &str) -> Markup {
-    html! {
-        @for (index, part) in text.split('`').enumerate() {
-            @if index % 2 == 1 { code class="code" { (part) } } @else { (part) }
-        }
-    }
-}
-
 /// What an MCP's status reads as, in its badge and in the filter of the list.
 pub fn mcp_status_label(status: mymcps_core::models::McpStatus) -> &'static str {
     use mymcps_core::models::McpStatus;
@@ -77,29 +29,6 @@ pub fn mcp_status_label(status: mymcps_core::models::McpStatus) -> &'static str 
         McpStatus::Ready => "Ready",
         McpStatus::Error => "Error",
         McpStatus::Draft => "Draft",
-    }
-}
-
-/// The badge of an MCP's status, the same on every page.
-pub fn mcp_status_badge(status: mymcps_core::models::McpStatus) -> Markup {
-    use mymcps_core::models::McpStatus;
-    let tone = match status {
-        McpStatus::Ready => "badge badge--success",
-        McpStatus::Error => "badge badge--critical",
-        McpStatus::Draft => "badge badge--warning",
-    };
-    html! { span class=(tone) { (mcp_status_label(status)) } }
-}
-
-/// The badge of a token, the same on Home and on Access tokens: amber while
-/// it still works but ends within a week, neutral once nothing can use it.
-pub fn token_state_badge(state: crate::routes::home::TokenState) -> Markup {
-    use crate::routes::home::TokenState;
-    match state {
-        TokenState::Active => html! { span class="badge badge--success" { "Active" } },
-        TokenState::Expiring => html! { span class="badge badge--warning" { "Expiring" } },
-        TokenState::Expired => html! { span class="badge" { "Expired" } },
-        TokenState::Revoked => html! { span class="badge" { "Revoked" } },
     }
 }
 

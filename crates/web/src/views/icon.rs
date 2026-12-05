@@ -1,9 +1,7 @@
-//! Icons, inlined in the page so they take the colour of their text.
+//! The icons and the logo, as SVG documents the screens draw as pictures.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
-
-use maud::{Markup, PreEscaped, html};
 
 use crate::assets::{asset_names, asset_text};
 
@@ -23,28 +21,6 @@ static ICONS: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
         })
         .collect()
 });
-
-/// The icon `icons/<name>.svg` at 16px. A name with no file draws nothing,
-/// and says so in the log rather than breaking the page.
-pub fn icon(name: &str) -> Markup {
-    icon_with(name, "")
-}
-
-/// An icon with modifier classes, such as `icon--lg` or `icon--critical`.
-pub fn icon_with(name: &str, modifiers: &str) -> Markup {
-    let Some(paths) = ICONS.get(name) else {
-        tracing::warn!(icon = name, "Unknown icon");
-        return html! {};
-    };
-    let class = if modifiers.is_empty() {
-        "icon".to_string()
-    } else {
-        format!("icon {modifiers}")
-    };
-    html! {
-        svg class=(class) viewBox="0 0 24 24" aria-hidden="true" { (PreEscaped(paths)) }
-    }
-}
 
 /// The whole SVG document of `icons/<name>.svg`, for the live screens, which
 /// draw it as a picture. Outline icons are drawn with the 1.5px stroke of the
@@ -90,27 +66,29 @@ static LOGO_LETTER: LazyLock<String> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
-fn logo_mark() -> Markup {
-    html! {
-        svg class="logo__mark" viewBox="0 0 28 28" aria-hidden="true" {
-            path class="logo__tile" d=(LOGO_TILE) {}
-            path class="logo__letter" d=(LOGO_LETTER.as_str()) {}
-        }
-    }
+/// The logo with its wordmark on a light surface, inlined in a static
+/// page ([`crate::document`]): the classes of `app.css` colour it.
+pub fn logo_markup() -> String {
+    format!(
+        "<span class=\"logo\"><svg class=\"logo__mark\" viewBox=\"0 0 28 28\" aria-hidden=\"true\">\
+         <path class=\"logo__tile\" d=\"{LOGO_TILE}\"></path>\
+         <path class=\"logo__letter\" d=\"{}\"></path></svg>\
+         <span class=\"logo__wordmark\">MyMCPs</span></span>",
+        LOGO_LETTER.as_str()
+    )
 }
 
-/// The logo with its wordmark, on the dark frame, linking home.
-pub fn logo_on_frame() -> Markup {
-    html! {
-        a class="logo logo--on-frame" href="/" { (logo_mark()) span class="logo__wordmark" { "MyMCPs" } }
-    }
-}
-
-/// The logo with its wordmark on a light surface.
-pub fn logo() -> Markup {
-    html! {
-        span class="logo" { (logo_mark()) span class="logo__wordmark" { "MyMCPs" } }
-    }
+/// The icon `icons/<name>.svg` inlined in a static page, with the classes
+/// `icon` and `modifiers`; an unknown name draws nothing. `modifiers` is
+/// written as given: only constant class names go there.
+pub fn icon_markup(name: &str, modifiers: &str) -> String {
+    let Some(paths) = ICONS.get(name) else {
+        tracing::warn!(icon = name, "Unknown icon");
+        return String::new();
+    };
+    format!(
+        "<svg class=\"icon {modifiers}\" viewBox=\"0 0 24 24\" aria-hidden=\"true\">{paths}</svg>"
+    )
 }
 
 #[cfg(test)]
@@ -119,24 +97,21 @@ mod tests {
 
     #[test]
     fn inlines_the_paths_of_an_icon() {
-        let house = icon("house").into_string();
+        let house = icon_markup("house", "icon--lg");
         assert!(house.starts_with(
-            "<svg class=\"icon\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M15 21v-8"
+            "<svg class=\"icon icon--lg\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M15 21v-8"
         ));
         assert!(!house.contains("xmlns"));
-        assert!(
-            icon_with("check", "icon--lg icon--success")
-                .into_string()
-                .starts_with("<svg class=\"icon icon--lg icon--success\"")
-        );
-        assert_eq!(icon("no-such-icon").into_string(), "");
+        assert_eq!(icon_markup("no-such-icon", ""), "");
         assert!(has_icon("plug") && !has_icon("../css/app"));
+        assert!(icon_document("house").is_some_and(|svg| svg.contains("xmlns")));
     }
 
     #[test]
     fn draws_the_logo_from_the_brand_file() {
-        let logo = logo_on_frame().into_string();
+        let logo = logo_markup();
         assert!(logo.contains("class=\"logo__letter\" d=\"M7 8.36501"));
         assert!(logo.contains("MyMCPs"));
+        assert!(logo_document("#000", "#fff").contains("M7 8.36501"));
     }
 }

@@ -251,7 +251,7 @@ The tailnets of a team, and the MCPs that use them, are part of a [backup](docs/
 
 ## Stack
 
-MyMCPs is one Rust binary: an [axum](https://github.com/tokio-rs/axum) server that renders its pages with [maud](https://maud.lambda.xyz/), stores its data in SQLite, speaks MCP with its own implementation of the protocol, and runs npm-based MCPs with [Node.js](https://nodejs.org/) in a sandbox of the kernel. Its pages need no JavaScript build. See [SECURITY.md](SECURITY.md) for the deployment security baseline and vulnerability reporting process.
+MyMCPs is one Rust binary: an [axum](https://github.com/tokio-rs/axum) server that draws its screens with [PrismSDK](https://crates.io/crates/prismsdk), stores its data in SQLite, speaks MCP with its own implementation of the protocol, and runs npm-based MCPs with [Node.js](https://nodejs.org/) in a sandbox of the kernel. Its pages need no JavaScript build. See [SECURITY.md](SECURITY.md) for the deployment security baseline and vulnerability reporting process.
 
 ## License
 

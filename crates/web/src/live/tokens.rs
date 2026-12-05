@@ -404,7 +404,7 @@ fn outcome(browser: &Browser, answer: Answer, failure: &str) -> Outcome {
 
 /// The request of a handler, as the page that sends it: who sends it as
 /// they are in the team now, and the scope of tokens that gives them.
-fn request(viewer: &Viewer) -> Result<(crate::views::shell::PageContext, TokenScope), Outcome> {
+fn request(viewer: &Viewer) -> Result<(crate::views::PageContext, TokenScope), Outcome> {
     let page = viewer
         .page_now()
         .ok_or_else(|| Outcome::Done(NOT_MEMBER.into(), true))?;

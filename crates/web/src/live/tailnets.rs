@@ -339,7 +339,7 @@ fn outcome(browser: &Browser, answer: Answer, failure: &str) -> Outcome {
 
 /// The page of the request a handler gets: the person as they are in the
 /// team now, refused unless they administer it.
-fn admin_page(viewer: &Viewer) -> Option<crate::views::shell::PageContext> {
+fn admin_page(viewer: &Viewer) -> Option<crate::views::PageContext> {
     let team = viewer.admin_team_now()?;
     let mut page = viewer.page.clone();
     page.team = Some(team);

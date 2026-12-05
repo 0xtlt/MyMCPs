@@ -5,62 +5,38 @@ use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use http::header::CONTENT_TYPE;
 use http::{Method, StatusCode};
-use maud::Markup;
 
+use crate::document;
 use crate::error::{AppError, ErrorStatus, SERVER_ERROR_MESSAGE, wants_html};
-use crate::security::CspNonce;
-use crate::views::shell::{PageContext, auth_page, error_card};
 
 /// No route has this address.
 pub async fn not_found() -> AppError {
     AppError::NotFound
 }
 
-fn error_page(nonce: String, status: StatusCode) -> Markup {
-    // Drawn without the session: an error can happen before it is known,
-    // and the page must not depend on what failed.
-    let context = PageContext {
-        user: None,
-        team: None,
-        teams: Vec::new(),
-        super_admin: false,
-        registration_open: false,
-        path: String::new(),
-        csrf: String::new(),
-        nonce,
-        flash_success: None,
-        flash_error: None,
-        pending_approvals: 0,
-        app_url: None,
-        app_url_configured: true,
-        sidebar_collapsed: false,
-        is_fetch: false,
-    };
+fn error_page(status: StatusCode) -> String {
     if status == StatusCode::TOO_MANY_REQUESTS {
         // Not a failure: the person only has to wait. Neutral, as "Page not found" is.
-        let card = error_card(
+        document::error_page(
             "clock",
             false,
             "Too many requests",
             "Wait a moment, then try again.",
-        );
-        auth_page(&context, "Too many requests", card)
+        )
     } else if status == StatusCode::NOT_FOUND {
-        let card = error_card(
+        document::error_page(
             "search",
             false,
             "Page not found",
             "This route does not exist. Head back home to continue.",
-        );
-        auth_page(&context, "Page not found", card)
+        )
     } else {
-        let card = error_card(
+        document::error_page(
             "circle-x",
             true,
             "Something went wrong",
             "An unexpected error occurred. Try again or return home.",
-        );
-        auth_page(&context, "Something went wrong", card)
+        )
     }
 }
 
@@ -71,11 +47,6 @@ pub async fn error_pages_layer(request: Request, next: Next) -> Response {
     let browser = wants_html(request.headers());
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    let nonce = request
-        .extensions()
-        .get::<CspNonce>()
-        .map(|nonce| nonce.0.clone())
-        .unwrap_or_default();
 
     let response = next.run(request).await;
     let Some(ErrorStatus(status)) = response.extensions().get::<ErrorStatus>().copied() else {
@@ -87,7 +58,7 @@ pub async fn error_pages_layer(request: Request, next: Next) -> Response {
         if !browser || method == Method::HEAD {
             return response;
         }
-        let mut page = (status, Html(error_page(nonce, status).into_string())).into_response();
+        let mut page = (status, Html(error_page(status))).into_response();
         for (name, value) in response.headers() {
             if name != CONTENT_TYPE && name != http::header::CONTENT_LENGTH {
                 page.headers_mut().append(name.clone(), value.clone());
@@ -99,7 +70,7 @@ pub async fn error_pages_layer(request: Request, next: Next) -> Response {
         return status.into_response();
     }
     if browser && (status == StatusCode::NOT_FOUND || status.is_server_error()) {
-        return (status, Html(error_page(nonce, status).into_string())).into_response();
+        return (status, Html(error_page(status))).into_response();
     }
 
     let message = if status.is_server_error() {

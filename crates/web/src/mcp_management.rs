@@ -17,11 +17,11 @@ use mymcps_vine::{Error as VineError, ValidationError};
 use serde_json::{Map, Value, json};
 use url::Url;
 
+use crate::mcp_view::McpView;
 use crate::routes::mcps::{
     AssignError, assign_mcp_from_payload, discard_sandbox, discard_uploads, uses_oauth,
 };
 use crate::validators::mcp::{CREATE_MCP_VALIDATOR, McpPayload, UPDATE_MCP_VALIDATOR};
-use crate::views::mcps::McpView;
 
 const BUILTIN_REFUSAL: &str = "Built-in MCPs cannot be created or changed with this tool: configure built-in MCPs from the MyMCPs page.";
 

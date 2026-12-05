@@ -22,11 +22,11 @@ use crate::live::chrome::{
     icon_button, input_box, page_header, pill, show_flashes, table_heading, tile,
 };
 use crate::live::viewer;
+use crate::mcp_view::PublicApp;
 use crate::redirect::redirect_to;
 use crate::routes::credentials::{CredentialRow, FIELDS, find_in_team, provider_label};
 use crate::session::Session;
 use crate::state::AppState;
-use crate::views::mcps::PublicApp;
 
 const NOT_FOUND: &str = "OAuth client not found";
 

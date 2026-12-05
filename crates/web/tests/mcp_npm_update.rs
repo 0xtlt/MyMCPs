@@ -276,7 +276,7 @@ async fn answers_the_row_and_the_dialog_that_asked_for_the_update() {
     assert_eq!(scripted.flashed("editingMcpId"), Some(json!(mcp.id)));
     assert_eq!(*reloaded.lock().unwrap(), [mcp.id, mcp.id]);
 
-    // The registry then shows the message over the dialog, open again.
+    // The registry then sends the browser on to its form, which says it.
     let page = reopened(
         &app,
         app.get("/mcps")
@@ -285,9 +285,9 @@ async fn answers_the_row_and_the_dialog_that_asked_for_the_update() {
     )
     .await
     .text();
-    assert!(page.contains("<p class=\"toast__message\">MCP updated to latest</p>"));
-    assert!(page.contains("data-open data-dialog-trigger="));
-    assert!(page.contains("Edit Shopify Dev"));
+    assert!(mymcps_web::testing::screens::toasts(&page).contains("MCP updated to latest"));
+    assert!(page.contains(&format!("data-editing=\"{}\"", mcp.id)));
+    assert!(mymcps_web::testing::screens::text(&page).contains("Edit Shopify Dev"));
 
     let missing = app
         .post("/mcps/999/update")

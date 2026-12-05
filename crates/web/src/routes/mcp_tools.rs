@@ -5,8 +5,8 @@
 use axum::Router;
 use axum::extract::{OriginalUri, Path, State};
 use axum::response::Response;
-use axum::routing::get;
-use http::{HeaderMap, StatusCode};
+use axum::routing::put;
+use http::HeaderMap;
 use mymcps_core::models::Mcp;
 use mymcps_core::redaction::sanitize_mcp_diagnostic;
 use mymcps_gateway::validators::approvals::UPDATE_TOOL_APPROVALS;
@@ -20,16 +20,15 @@ use serde_json::{Map, Value};
 
 use crate::auth::CurrentTeam;
 use crate::error::{AppError, is_fetch};
-use crate::forms::refusal;
+use crate::forms::{FormState, refusal};
 use crate::input::Input;
 use crate::redirect::{redirect_back, redirect_to, with_query};
-use crate::respond::{fragment, navigate, page};
+use crate::respond::{navigate, refused_form};
 use crate::routes::FeatureRoutes;
 use crate::session::Session;
 use crate::state::AppState;
 use crate::validators::route_params::record_id;
-use crate::views::mcp_tools::{McpToolsPage, Notice, ToolRow, mcp_tools_page, tools_fragment};
-use crate::views::shell::PageContext;
+use crate::views::PageContext;
 
 const MAX_DESCRIPTION_CHARS: usize = 600;
 
@@ -41,13 +40,48 @@ pub fn routes() -> FeatureRoutes {
     FeatureRoutes {
         // Which tools ask for an approval decides what agents may do on
         // their own: it is for the owners and administrators of the team.
-        admin: Router::new().route("/mcps/{id}/tools", get(index).put(update)),
+        // The page itself is a live screen (`crate::live::mcp_tools`).
+        admin: Router::new().route("/mcps/{id}/tools", put(update)),
         ..Default::default()
     }
 }
 
+/// One tool of the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolRow {
+    pub name: String,
+    pub description: Option<String>,
+    pub mode: ToolApprovalMode,
+    /// What the tool does until someone chooses. Built-in tools that spend money ask.
+    pub default_mode: ToolApprovalMode,
+    /// False for a tool with a saved choice that its MCP no longer lists.
+    pub is_listed: bool,
+    /// False for a tool whose name the form cannot send: it is shown, and
+    /// has no choice to make.
+    pub can_be_chosen: bool,
+}
+
+/// What the Tool approvals page shows.
+#[derive(Debug, Clone)]
+pub struct McpToolsPage {
+    pub mcp_id: i64,
+    pub mcp_name: String,
+    pub tools: Vec<ToolRow>,
+    /// Why the MCP could not be asked for its tools.
+    pub list_error: Option<String>,
+    /// What is saved could not be read, so every tool asks until it is saved again.
+    pub saved_unreadable: bool,
+}
+
+impl McpToolsPage {
+    /// The tools the form sends, each with its choice.
+    pub fn choosable(&self) -> impl Iterator<Item = &ToolRow> {
+        self.tools.iter().filter(|tool| tool.can_be_chosen)
+    }
+}
+
 /// The MCP a route names, in the team the person works in.
-async fn find_mcp(
+pub(crate) async fn find_mcp(
     state: &AppState,
     team: &CurrentTeam,
     id: &str,
@@ -122,7 +156,7 @@ async fn list_tools(state: &AppState, mcp: &mut Mcp) -> (Vec<ListedTool>, Option
 }
 
 /// What the page shows of an MCP: its tools, each with what is saved for it.
-async fn tools_page(state: &AppState, mcp: &mut Mcp) -> McpToolsPage {
+pub(crate) async fn tools_page(state: &AppState, mcp: &mut Mcp) -> McpToolsPage {
     let (tools, list_error) = list_tools(state, mcp).await;
     let builtins = state.upstream.builtins();
     let saved = saved_tool_approvals(mcp);
@@ -170,23 +204,6 @@ async fn tools_page(state: &AppState, mcp: &mut Mcp) -> McpToolsPage {
         list_error,
         saved_unreadable: saved.is_none(),
     }
-}
-
-/// `GET /mcps/{id}/tools`
-pub async fn index(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    team: CurrentTeam,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Response, AppError> {
-    let Some(mut mcp) = find_mcp(&state, &team, &id).await? else {
-        return Ok(not_found(&session, &headers, uri.query()));
-    };
-    let tools = tools_page(&state, &mut mcp).await;
-    Ok(page(mcp_tools_page(&context, &tools)))
 }
 
 #[derive(Deserialize)]
@@ -258,6 +275,10 @@ pub async fn update(
     Path(id): Path<String>,
     Input(input): Input,
 ) -> Result<Response, AppError> {
+    // The live screen calls this handler past the layer of the admin routes.
+    if !context.is_team_admin() {
+        return Err(AppError::Forbidden);
+    }
     let team = context.current_team()?;
     let Some(mut mcp) = find_mcp(&state, &team, &id).await? else {
         return Ok(not_found(&session, &headers, uri.query()));
@@ -276,11 +297,11 @@ pub async fn update(
                 .map(|first| (first.field.clone(), first.message.clone()))
                 .unwrap_or_default();
             if is_fetch(&headers) {
-                let tools = tools_page(&state, &mut mcp).await;
-                return Ok(fragment(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    tools_fragment(&context, &tools, Some(Notice::Refused(&message))),
-                ));
+                return Ok(refused_form(&FormState::with_error(
+                    &field,
+                    &message,
+                    &Map::new(),
+                )));
             }
             session.flash(
                 "errors",
@@ -294,13 +315,10 @@ pub async fn update(
     assign_tool_approvals(state.upstream.builtins(), &mut mcp, &choices);
     mcp.save(&*state.core.db).await?;
 
-    // The page's script puts the saved form in place, where the person was.
+    // The live screen reads what is now saved, where the person was, and
+    // says so itself.
     if is_fetch(&headers) {
-        let tools = tools_page(&state, &mut mcp).await;
-        return Ok(fragment(
-            StatusCode::OK,
-            tools_fragment(&context, &tools, Some(Notice::Saved(SAVED))),
-        ));
+        return Ok(navigate(&headers, &with_query(&page_path, uri.query())));
     }
     session.flash("success", SAVED);
     Ok(redirect_to(&with_query(&page_path, uri.query())))

@@ -25,7 +25,7 @@ use crate::state::AppState;
 use crate::validators::credential::{
     CREATE_CREDENTIAL_VALIDATOR, CredentialPayload, UPDATE_CREDENTIAL_VALIDATOR, credential_id,
 };
-use crate::views::shell::PageContext;
+use crate::views::PageContext;
 
 const NOT_FOUND: &str = "OAuth client not found";
 const NAME_TAKEN: &str = "This team already has a credential with this name";

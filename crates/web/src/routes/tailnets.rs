@@ -35,7 +35,7 @@ use crate::state::AppState;
 use crate::validators::tailnet::{
     SignInMethod, TailnetPayload, create_tailnet_validator, tailnet_id,
 };
-use crate::views::shell::PageContext;
+use crate::views::PageContext;
 
 /// What the list shows of a tailnet.
 #[derive(Debug, Clone)]

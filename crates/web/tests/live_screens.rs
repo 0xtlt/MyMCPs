@@ -18,7 +18,7 @@ use mymcps_web::testing::factories::{
 };
 use mymcps_web::testing::screens::{attribute, element, is_live, text};
 use mymcps_web::testing::{TestApp, session_for};
-use mymcps_web::views::shell::PageContext;
+use mymcps_web::views::PageContext;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use support::{create_mcp_call_log, create_stored_access_token};
 
@@ -1318,6 +1318,309 @@ async fn an_oauth_consent_over_the_socket_is_given_by_the_account_of_now() {
         said.contains("\"call\":\"open_url\",\"url\":\"/authorize?"),
         "{said}"
     );
+}
+
+// ------------------------------------------------------- the MCP screens
+
+const VAULT_MCP: &str = "Secret Vault MCP";
+const VAULT_DESCRIPTION: &str = "Holds the secret vault of the team";
+const VAULT_TOOL: &str = "open_the_vault";
+const VAULT_BEARER: &str = "vault-bearer-secret";
+
+/// An MCP that only the administrators of its team may see or change: a
+/// bearer token, a saved choice for one of its tools, and no server that
+/// answers.
+async fn vault_mcp(app: &TestApp, admin: &User) -> i64 {
+    create_mcp(app, admin.id, |mcp| {
+        mcp.name = VAULT_MCP.into();
+        mcp.slug = "vault".into();
+        mcp.description = Some(VAULT_DESCRIPTION.into());
+        mcp.http_url = Some("http://127.0.0.1:9/mcp".into());
+        mcp.auth_type = mymcps_core::models::McpAuthType::Bearer;
+        mcp.auth_bearer = app.core.encrypt_secret(Some(VAULT_BEARER));
+        mcp.tool_approvals = Some(serde_json::json!({ VAULT_TOOL: "ask" }).to_string());
+    })
+    .await
+    .id
+}
+
+/// The name of an MCP, and what is saved of its tools, as the database has them.
+async fn saved_mcp(app: &TestApp, id: i64) -> (String, Option<String>) {
+    sqlx::query_as("select `name`, `tool_approvals` from `mcps` where `id` = ?")
+        .bind(id)
+        .fetch_one(&*app.core.db)
+        .await
+        .unwrap()
+}
+
+/// Whether the session drew a node whose `data-*` attribute `name` is `value`.
+fn has_attribute(said: &str, name: &str, value: &str) -> bool {
+    operations(said).iter().any(|op| {
+        op["op"] == "attrs"
+            && op["attrs"]
+                .as_array()
+                .is_some_and(|attrs| attrs.iter().any(|pair| pair[0] == name && pair[1] == value))
+    })
+}
+
+/// The screens that add an MCP, change it and choose which of its tools
+/// ask show a member of the team nothing of it, and nothing to do: the
+/// socket is open to them, and each screen refuses them on its own.
+#[tokio::test]
+async fn the_screens_of_an_mcp_show_a_member_nothing_of_it() {
+    let app = TestApp::new().await;
+    let admin = create_admin(&app).await;
+    let member = create_member(&app).await;
+    let id = vault_mcp(&app, &admin).await;
+    let address = app.listen().await;
+    let edit = format!("/mcps/{id}/edit");
+    let tools = format!("/mcps/{id}/tools");
+
+    // An administrator reads them over the socket, and never the token.
+    let said = over_the_socket(&app, address, &admin, &edit).await;
+    assert!(
+        said.contains(VAULT_MCP) && said.contains(VAULT_DESCRIPTION),
+        "{said}"
+    );
+    assert!(has_attribute(&said, "data-action", "save"), "{said}");
+    assert!(!said.contains(VAULT_BEARER));
+    let said = over_the_socket(&app, address, &admin, &tools).await;
+    assert!(said.contains(VAULT_TOOL), "{said}");
+    assert!(has_attribute(&said, "data-action", "save-tools"), "{said}");
+    let said = over_the_socket(&app, address, &admin, "/mcps/new").await;
+    assert!(has_attribute(&said, "data-action", "custom-mcp"), "{said}");
+    let said = over_the_socket(&app, address, &admin, "/mcps/new?template=custom").await;
+    assert!(has_attribute(&said, "data-action", "save"), "{said}");
+
+    for path in [
+        "/mcps/new",
+        "/mcps/new?template=custom",
+        "/mcps/new?template=gmail",
+        &edit,
+        &tools,
+    ] {
+        let said = over_the_socket(&app, address, &member, path).await;
+        assert!(said.contains("Admin access required"), "{path}: {said}");
+        for secret in [VAULT_MCP, VAULT_DESCRIPTION, VAULT_TOOL, VAULT_BEARER] {
+            assert!(!said.contains(secret), "{path} shows {secret}");
+        }
+        for action in [
+            "save",
+            "save-tools",
+            "custom-mcp",
+            "set-up",
+            "probe",
+            "delete",
+            "connect",
+        ] {
+            assert!(
+                !has_attribute(&said, "data-action", action),
+                "{path} offers {action}"
+            );
+        }
+        assert!(!said.contains("data-template"), "{path}: {said}");
+    }
+}
+
+/// What the MCP screens let someone do when they were drawn is checked
+/// again when they do it: an administrator demoted, signed out elsewhere
+/// or removed from the team since the socket opened saves nothing, and the
+/// screens it opens since then show nothing of the MCP.
+#[tokio::test]
+async fn the_screens_of_an_mcp_change_nothing_for_an_account_that_lost_its_rights() {
+    let app = TestApp::new().await;
+    let admin = create_admin(&app).await;
+    let id = vault_mcp(&app, &admin).await;
+    let address = app.listen().await;
+    let edit = format!("/mcps/{id}/edit");
+    let tools = format!("/mcps/{id}/tools");
+    let saved_choices = Some(serde_json::json!({ VAULT_TOOL: "ask" }).to_string());
+    let set_role = async |role: &str| {
+        sqlx::query("update `team_user` set `role` = ? where `user_id` = ?")
+            .bind(role)
+            .bind(admin.id)
+            .execute(&*app.core.db)
+            .await
+            .unwrap();
+    };
+    // The edit screen, drawn for `user`, with a new name typed.
+    let rename = async |user: &User, name: &str| {
+        let mut socket = open_socket(&app, address, user, &edit).await;
+        let said = read_until_quiet(&mut socket).await;
+        let field = node_labelled(&said, "text_input", "Name");
+        let save = node_with_attribute(&said, "data-action", "save");
+        send_event(
+            &mut socket,
+            serde_json::json!({"t": "input", "id": field, "v": name}),
+        )
+        .await;
+        (socket, save)
+    };
+    let click = async |socket: &mut Socket, id: u64| {
+        send_event(socket, serde_json::json!({"t": "click", "id": id})).await;
+        read_until_quiet(socket).await
+    };
+    // The tools screen, drawn for the administrator, with its one tool
+    // switched to run on its own.
+    let switch_tool = async || {
+        let mut socket = open_socket(&app, address, &admin, &tools).await;
+        let said = read_until_quiet(&mut socket).await;
+        let switch = node_with_attribute(&said, "data-mode", "ask");
+        let save = node_with_attribute(&said, "data-action", "save-tools");
+        click(&mut socket, switch).await;
+        (socket, save)
+    };
+
+    // Demoted once the screens were drawn: the MCP is unchanged.
+    let (mut renaming, save_name) = rename(&admin, "Taken over").await;
+    let (mut switching, save_tools) = switch_tool().await;
+    set_role("member").await;
+    click(&mut renaming, save_name).await;
+    click(&mut switching, save_tools).await;
+    assert_eq!(
+        saved_mcp(&app, id).await,
+        (VAULT_MCP.to_string(), saved_choices.clone())
+    );
+
+    // An administrator still is one: the same steps save.
+    set_role("admin").await;
+    let (mut renaming, save_name) = rename(&admin, "Vault renamed").await;
+    click(&mut renaming, save_name).await;
+    let (mut switching, save_tools) = switch_tool().await;
+    click(&mut switching, save_tools).await;
+    assert_eq!(
+        saved_mcp(&app, id).await,
+        ("Vault renamed".to_string(), None)
+    );
+
+    // Signed out elsewhere: nothing saved, and the page of the path answers.
+    let (mut socket, save) = rename(&admin, "Signed out").await;
+    run_sql(&app, END_SESSIONS, admin.id).await;
+    let said = click(&mut socket, save).await;
+    assert_eq!(saved_mcp(&app, id).await.0, "Vault renamed");
+    assert!(opens(&said, &edit), "{said}");
+    // The screens the same socket opens since then show nothing of the MCP.
+    for path in [tools.as_str(), "/mcps/new", edit.as_str()] {
+        send_event(&mut socket, serde_json::json!({"t": "link", "path": path})).await;
+        let said = read_until_quiet(&mut socket).await;
+        for secret in ["Vault renamed", VAULT_DESCRIPTION, VAULT_TOOL] {
+            assert!(!said.contains(secret), "{path} shows {secret}: {said}");
+        }
+        assert!(!has_attribute(&said, "data-action", "custom-mcp"), "{path}");
+        assert!(reloads(&said), "{path}: {said}");
+    }
+
+    // Removed from the team: nothing saved, and nothing more shown.
+    let admin = User::find(&*app.core.db, admin.id).await.unwrap().unwrap();
+    let (mut socket, save) = rename(&admin, "Removed").await;
+    run_sql(
+        &app,
+        "delete from `team_user` where `user_id` = ?",
+        admin.id,
+    )
+    .await;
+    click(&mut socket, save).await;
+    assert_eq!(saved_mcp(&app, id).await.0, "Vault renamed");
+    send_event(
+        &mut socket,
+        serde_json::json!({"t": "link", "path": tools.as_str()}),
+    )
+    .await;
+    let said = read_until_quiet(&mut socket).await;
+    assert!(!said.contains(VAULT_TOOL), "{said}");
+    assert!(!said.contains("Vault renamed"), "{said}");
+    assert!(reloads(&said), "{said}");
+}
+
+// ----------------------------------------------------- the backup import
+
+/// The socket of the screen of `path` for a browser signed in as nobody.
+async fn open_guest_socket(address: std::net::SocketAddr, path: &str) -> Socket {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let path: String = url::form_urlencoded::byte_serialize(path.as_bytes()).collect();
+    let mut request = format!("ws://{address}/ws?path={path}&tz=0&w=1440&h=900&dpr=1")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("origin", "http://localhost:3333".parse().unwrap());
+    tokio_tungstenite::connect_async(request)
+        .await
+        .expect("the socket opens")
+        .0
+}
+
+/// The import of a backup sets up an instance that has no account yet.
+/// Once it has one, the screen shows nobody its form, signed in or not,
+/// whatever their role, and a form drawn before imports nothing.
+#[tokio::test]
+async fn imports_a_backup_over_the_socket_only_into_an_instance_without_accounts() {
+    const IMPORT: &str = "/onboarding/import";
+    let app = TestApp::new().await;
+    let address = app.listen().await;
+
+    // Drawn for a visitor while the instance has no account.
+    let mut socket = open_guest_socket(address, IMPORT).await;
+    let said = read_until_quiet(&mut socket).await;
+    let password = node_labelled(&said, "text_input", "Backup password");
+    let import = node_with_attribute(&said, "data-action", "import-backup");
+    assert!(
+        has_attribute(&said, "data-action", "choose-backup"),
+        "{said}"
+    );
+    // A second one, whose file picker is opened once the instance is set up.
+    let mut picker = open_guest_socket(address, IMPORT).await;
+    let said = read_until_quiet(&mut picker).await;
+    let choose = node_with_attribute(&said, "data-action", "choose-backup");
+
+    // Someone sets the instance up meanwhile: the form drawn before takes
+    // nothing, and the page of the path answers.
+    let super_admin = create_super_admin(&app).await;
+    let admin = create_admin(&app).await;
+    let member = create_member(&app).await;
+    send_event(
+        &mut socket,
+        serde_json::json!({"t": "input", "id": password, "v": "a password"}),
+    )
+    .await;
+    send_event(&mut socket, serde_json::json!({"t": "click", "id": import})).await;
+    let said = read_until_quiet(&mut socket).await;
+    // The session takes the answer, as the guard of the route gives it,
+    // before the browser is sent on to the page of the path.
+    assert!(
+        said.contains("\"call\":\"set_cookie\"") || opens(&said, IMPORT),
+        "{said}"
+    );
+    assert!(!said.contains("Choose a backup file"), "{said}");
+
+    // The picker drawn before asks the browser for no file: the setup is
+    // read again, and the browser is sent on to the page of the path.
+    send_event(&mut picker, serde_json::json!({"t": "click", "id": choose})).await;
+    let said = read_until_quiet(&mut picker).await;
+    assert!(!said.contains("\"call\":\"pick_files\""), "{said}");
+    assert!(opens(&said, IMPORT), "{said}");
+
+    // Nobody is shown the form now.
+    for user in [Some(&super_admin), Some(&admin), Some(&member), None] {
+        let said = match user {
+            Some(user) => over_the_socket(&app, address, user, IMPORT).await,
+            None => read_until_quiet(&mut open_guest_socket(address, IMPORT).await).await,
+        };
+        for action in ["import-backup", "choose-backup"] {
+            assert!(
+                !has_attribute(&said, "data-action", action),
+                "{action}: {said}"
+            );
+        }
+        assert!(!said.contains("Backup password"), "{said}");
+        assert!(opens(&said, IMPORT), "{said}");
+    }
+    let accounts: i64 = sqlx::query_scalar("select count(*) from `users`")
+        .fetch_one(&*app.core.db)
+        .await
+        .unwrap();
+    assert_eq!(accounts, 3);
 }
 
 /// The id of the alert the session last showed (`{"t":"alert","a":{…}}`).

@@ -18,12 +18,12 @@ use mymcps_net::CannedResponse;
 use mymcps_node::{NodeError, NodeRunner, NodeRuntime};
 use mymcps_upstream::Upstream;
 use mymcps_web::AppState;
+use mymcps_web::mcp_view::McpView;
 use mymcps_web::routes::mcps::{AssignError, assign_mcp_from_payload};
 use mymcps_web::state::builtins;
 use mymcps_web::testing::TestApp;
 use mymcps_web::testing::factories::{create_admin, create_mcp};
 use mymcps_web::validators::mcp::{CREATE_MCP_VALIDATOR, McpPayload};
-use mymcps_web::views::mcps::McpView;
 use serde_json::{Value, json};
 use url::Url;
 
@@ -852,10 +852,9 @@ async fn never_starts_another_package_with_the_saved_environment_values() {
         .send()
         .await;
     assert_eq!(scripted.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(
-        scripted
-            .text()
-            .contains("id=\"edit-mcp-env-0-value-error\">Enter this value again")
+    assert_eq!(
+        scripted.json()["errors"]["npmEnv.0.value"],
+        json!("Enter this value again: saved values are not passed on to a different package")
     );
 
     assert_eq!(sandbox.starts(), 0);
@@ -911,13 +910,19 @@ async fn refuses_variables_that_would_reconfigure_the_sandbox_with_a_reason() {
         .send()
         .await;
     assert_eq!(scripted.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let dialog = scripted.text();
-    assert!(dialog.contains(
-        "id=\"edit-mcp-env-1-name-error\">&quot;PATH&quot; is set by MyMCPs for the sandbox and cannot be changed</p>"
-    ));
-    assert!(dialog.contains(
-        "id=\"edit-mcp-env-2-name-error\">&quot;LD_PRELOAD&quot; changes how the sandbox process itself is loaded"
-    ));
+    let errors = scripted.json()["errors"].clone();
+    assert_eq!(
+        errors["npmEnv.1.name"],
+        json!("\"PATH\" is set by MyMCPs for the sandbox and cannot be changed")
+    );
+    assert!(
+        errors["npmEnv.2.name"]
+            .as_str()
+            .unwrap()
+            .starts_with("\"LD_PRELOAD\" changes how the sandbox process itself is loaded")
+    );
+    // What was typed is never sent back.
+    assert!(!scripted.text().contains("/tmp/member"));
 
     assert_eq!(sandbox.starts(), 0);
     let saved = find_mcp(&sandbox.app, sandbox.mcp.id).await;

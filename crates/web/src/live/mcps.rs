@@ -26,6 +26,7 @@ use crate::live::chrome::{
     switch, table_heading as heading, tile,
 };
 use crate::live::viewer;
+use crate::mcp_view::{McpView, NO_APP_URL, ROWS_PER_PAGE, auth_display, href};
 use crate::redirect::redirect_to;
 use crate::routes::mcps::{EDITING_KEY, Registry, find_mcp};
 use crate::session::Session;
@@ -33,7 +34,6 @@ use crate::state::AppState;
 use crate::validators::mcp::{AUTH_LABELS, McpListQuery};
 use crate::validators::session::FLASHED_RECORD_ID_VALIDATOR;
 use crate::views::charts::number;
-use crate::views::mcps::{McpView, NO_APP_URL, ROWS_PER_PAGE, auth_display, href};
 
 /// How often an open list reads the MCPs again: their status changes as
 /// the gateway reaches them.
@@ -77,6 +77,37 @@ pub async fn reopen_editing(
         }
     }
     next.run(request).await
+}
+
+/// `GET /mcps/{id}/edit` or `/mcps/{id}/tools` of an MCP the team does
+/// not have goes back to the list with a message, as the pages did.
+pub async fn find_guard(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let session = request
+        .extensions()
+        .get::<Session>()
+        .cloned()
+        .unwrap_or_default();
+    let team = request
+        .extensions()
+        .get::<Auth>()
+        .and_then(|auth| auth.team.clone());
+    let found = match team {
+        Some(team) => find_mcp(&state, &CurrentTeam(team), &id).await,
+        None => Ok(None),
+    };
+    match found {
+        Ok(Some(_)) => next.run(request).await,
+        Ok(None) => {
+            session.flash("error", "MCP not found");
+            redirect_to(&crate::redirect::with_query("/mcps", request.uri().query()))
+        }
+        Err(error) => crate::error::AppError::from(error).into_response(),
+    }
 }
 
 pub struct McpsScreen {

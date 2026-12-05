@@ -1449,26 +1449,29 @@ async fn offers_the_tailnets_of_the_team_on_an_http_mcp() {
 
     // No tailnet in the team: no field.
     let form = get(&lab.app, &admin, "/mcps/new?template=custom").await;
-    assert!(!form.contains("tailnetId"));
+    assert!(!has_field(&form, "tailnetId"));
 
     let pro = lab.row(Team::ROOT_ID, admin.id, "pro").await;
     lab.row(Team::ROOT_ID, admin.id, "Lab").await;
     let form = get(&lab.app, &admin, "/mcps/new?template=custom").await;
-    let network = between(&form, "for=\"new-mcp-tailnet\"", "</select>");
-    assert!(network.contains(">Network</label>"));
-    assert!(network.contains("<option value=\"\" selected>Internet</option>"));
+    assert!(field_text(&form, "tailnetId").starts_with("Network Internet"));
+    assert!(form.contains("aria-label=\"Network: Internet\""));
     // By name, and no tailnet of another team.
-    assert!(network.find("Tailnet: Lab").unwrap() < network.find("Tailnet: pro").unwrap());
-    assert!(!network.contains("theirs"));
-    assert!(form.contains("data-show-when=\"transport=http\""));
+    let choices = mymcps_web::routes::mcps::tailnet_choices(&lab.app.core.db, Team::ROOT_ID)
+        .await
+        .unwrap();
+    let names: Vec<&str> = choices.iter().map(|choice| choice.name.as_str()).collect();
+    assert_eq!(names, ["Lab", "pro"]);
+    assert!(!form.contains("theirs"));
+    // Only an HTTP MCP goes through a network.
+    let package = create_mcp(&lab.app, admin.id, |mcp| mcp.transport = McpTransport::Npm).await;
+    let package = get(&lab.app, &admin, &format!("/mcps/{}/edit", package.id)).await;
+    assert!(!has_field(&package, "tailnetId"));
 
-    // An MCP that has one is shown with it selected, and in the list.
+    // An MCP that has one is shown with it chosen, and in the list.
     let mcp = create_mcp(&lab.app, admin.id, |mcp| mcp.tailnet_id = Some(pro.id)).await;
     let edit = get(&lab.app, &admin, &format!("/mcps/{}/edit", mcp.id)).await;
-    assert!(edit.contains(&format!(
-        "<option value=\"{}\" selected>Tailnet: pro</option>",
-        pro.id
-    )));
+    assert!(edit.contains("aria-label=\"Network: Tailnet: pro\""));
     let list = get(&lab.app, &admin, "/mcps").await;
     assert!(list.contains("via tailnet pro"));
     assert!(!between(&list, "<tbody>", "</tbody>").contains("theirs"));
@@ -1527,11 +1530,12 @@ async fn refuses_the_tailnet_of_another_team_or_one_that_does_not_exist() {
             .send()
             .await;
         assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{id}");
-        let text = refused.text();
-        assert!(text.contains("Choose a tailnet of this team, or the internet"));
-        assert!(text.contains("id=\"new-mcp-tailnet-error\""));
-        // The field comes back with the choices of the team only.
-        assert!(!text.contains("theirs"));
+        assert_eq!(
+            refused.json()["errors"]["tailnetId"],
+            json!("Choose a tailnet of this team, or the internet")
+        );
+        // Nothing of the other team comes back.
+        assert!(!refused.text().contains("theirs"));
     }
     assert_eq!(count_mcps(&lab.app).await, 0);
 
@@ -1957,15 +1961,24 @@ async fn the_form_stops_offering_to_keep_the_saved_secrets_for_another_network()
     let internet = mcp_with_secrets(&lab, &admin, "Online", McpAuthType::Bearer, None).await;
     let tailnet = mcp_with_secrets(&lab, &admin, "Inside", McpAuthType::Bearer, Some(pro.id)).await;
 
-    // The page script follows the Network field with this condition.
-    let page = get(&lab.app, &admin, &format!("/mcps/{}/edit", internet.id)).await;
-    assert!(
-        page.contains("data-show-when=\"transport=http&amp;httpUrl:origin=https://grafana.tail1234.ts.net&amp;tailnetId=\""),
-        "{page}"
-    );
-    let page = get(&lab.app, &admin, &format!("/mcps/{}/edit", tailnet.id)).await;
-    assert!(
-        page.contains(&format!("&amp;tailnetId={}\"", pro.id)),
-        "{page}"
-    );
+    // Both offer to keep their token while the form keeps their network.
+    for mcp in [&internet, &tailnet] {
+        let page = get(&lab.app, &admin, &format!("/mcps/{}/edit", mcp.id)).await;
+        assert!(field_text(&page, "authBearer").starts_with("Bearer token (leave blank to keep)"));
+    }
+    // Another network is another server: the form follows the Network field.
+    let tailnets = mymcps_web::routes::mcps::tailnet_choices(&lab.app.core.db, Team::ROOT_ID)
+        .await
+        .unwrap();
+    let keeps = |mcp: &Mcp, network: Option<i64>| {
+        let saved = mymcps_web::mcp_view::McpView::of(&lab.app.state.upstream, mcp, None)
+            .through(&tailnets);
+        let mut values = mymcps_web::mcp_view::FormValues::from_mcp(&saved);
+        values.tailnet_id = network.map(|id| id.to_string()).unwrap_or_default();
+        mymcps_web::mcp_view::keeps_saved_credentials(&saved, &values)
+    };
+    assert!(keeps(&internet, None));
+    assert!(!keeps(&internet, Some(pro.id)));
+    assert!(keeps(&tailnet, Some(pro.id)));
+    assert!(!keeps(&tailnet, None));
 }

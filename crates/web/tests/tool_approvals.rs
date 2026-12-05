@@ -1102,30 +1102,84 @@ async fn tools_page(gateway: &TestGateway, mcp: &Mcp, user: &User) -> String {
     response.text()
 }
 
-/// The rows of the page: each tool with the mode its radios show, and the
-/// markers under its name.
+/// The rows of the page: each tool with what its switch shows (`ask` or
+/// `auto`, or `fixed` for a tool no choice can be saved for, which has
+/// none and says why), and the markers under its name.
 fn tool_rows(html: &str) -> Vec<(String, &'static str, Vec<&'static str>)> {
-    let body = between(html, "<tbody>", "</tbody>");
-    body.split("<tr ")
+    let table = screens::element(html, "data-table", "tools");
+    between(table, "<tbody>", "</tbody>")
+        .split("<tr ")
         .skip(1)
         .map(|row| {
-            let name = between(row, "<span class=\"cell-code\">", "</span>").to_string();
-            let asks = row.contains("value=\"ask\" checked");
-            let runs = row.contains("value=\"auto\" checked");
-            assert!(asks != runs, "{row}");
+            let (_, cell) = screens::all(row, "data-tool")
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("no tool in {row}"));
+            // The first text of the cell is the name of the tool.
+            let name = screens::all(cell, "data-kind")
+                .into_iter()
+                .find(|(kind, _)| kind == "text")
+                .map(|(_, name)| screens::text(name))
+                .unwrap_or_else(|| panic!("no name in {cell}"));
+            let mode = match screens::find(row, "role", "switch") {
+                None => {
+                    assert!(
+                        screens::find(row, "data-note", "").is_some_and(|note| screens::text(note)
+                            .starts_with("Always asks: no choice can be saved for a name")),
+                        "{row}"
+                    );
+                    "fixed"
+                }
+                Some(switch) => {
+                    let asks = screens::attribute(switch, "aria-checked") == Some("true");
+                    let mode = if asks { "ask" } else { "auto" };
+                    assert_eq!(screens::attribute(switch, "data-mode"), Some(mode), "{row}");
+                    assert!(
+                        screens::attribute(switch, "aria-label")
+                            .is_some_and(|label| label.starts_with("Ask for approval before ")),
+                        "{row}"
+                    );
+                    mode
+                }
+            };
+            let said = screens::text(row);
             let mut markers = Vec::new();
-            if row.contains("<span><span class=\"badge\">No longer listed by the MCP</span></span>")
-            {
+            if said.contains("No longer listed by the MCP") {
                 markers.push("unlisted");
             }
-            if row.contains(
-                "<span><span class=\"badge badge--warning\">Asks by default</span></span>",
-            ) {
+            if said.contains("Asks by default") {
                 markers.push("asks by default");
             }
-            (name, if asks { "ask" } else { "auto" }, markers)
+            (name, mode, markers)
         })
         .collect()
+}
+
+/// What each row of the page says its tool does, when it says anything.
+fn tool_descriptions(html: &str) -> Vec<Option<String>> {
+    let table = screens::element(html, "data-table", "tools");
+    between(table, "<tbody>", "</tbody>")
+        .split("<tr ")
+        .skip(1)
+        .map(|row| screens::find(row, "data-description", "").map(screens::text))
+        .collect()
+}
+
+/// A save as the live screen sends it: the handler answers where to stay
+/// (`x-location`), and the screen reads back what is saved.
+fn assert_stays(response: &TestResponse, mcp: &Mcp) {
+    assert_eq!(
+        response.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        response.text()
+    );
+    assert_eq!(
+        response.header("x-location"),
+        Some(tools_path(mcp).as_str())
+    );
+    // The screen says it was saved itself: no message waits for the next page.
+    assert_eq!(response.flashed("success"), None);
 }
 
 fn saved_choices(mcp: &Mcp) -> serde_json::Value {
@@ -1140,6 +1194,7 @@ async fn lists_the_tools_of_a_connected_mcp_with_what_is_saved_for_them() {
 
     let html = tools_page(&gateway, &mcp, &admin).await;
 
+    assert!(screens::is_live(&html));
     assert!(html.contains("<title>Tool approvals · CRM · MyMCPs</title>"));
     assert_eq!(
         tool_rows(&html),
@@ -1148,31 +1203,44 @@ async fn lists_the_tools_of_a_connected_mcp_with_what_is_saved_for_them() {
             ("delete_contact".to_string(), "ask", vec![]),
         ]
     );
+    assert_eq!(
+        tool_descriptions(&html),
+        [
+            Some("List the contacts of the account.".to_string()),
+            Some("Delete a contact for good.".to_string()),
+        ]
+    );
     let page = text_of(&html);
     assert!(page.contains("MCPs CRM Tool approvals Tool approvals Choose what happens when an agent calls a tool of CRM."));
-    assert!(html.contains(&format!("<a href=\"/mcps/{}\">CRM</a>", mcp.id)));
+    let trail = screens::element(&html, "data-section", "breadcrumb");
+    assert!(trail.contains(&format!(
+        "aria-label=\"CRM\" href=\"/mcps/{}/edit\"",
+        mcp.id
+    )));
     assert!(page.contains("1 of 2 tools ask for approval"));
-    assert!(html.contains("<span class=\"cell-sub clamp-3\">Delete a contact for good.</span>"));
-    assert!(html.contains("data-filter-text=\"list_contacts List the contacts of the account.\""));
     assert!(!html.contains("did not list its tools"));
     assert!(!html.contains("The saved choices could not be read"));
 
-    // The form sends every tool, with the choice shown for it.
-    assert!(html.contains(&format!(
-        "<form class=\"page__body\" id=\"mcp-tools-form\" method=\"post\" action=\"/mcps/{}/tools?_method=PUT\" data-async data-dirty data-filter>",
-        mcp.id
-    )));
-    assert!(html.contains("<input type=\"hidden\" name=\"toolCount\" value=\"2\">"));
-    assert!(
-        html.contains("<input type=\"hidden\" name=\"tools[1][name]\" value=\"delete_contact\">")
+    // One switch a tool, named for it, the bulk buttons, the search, and
+    // Save, with nothing changed yet.
+    let switch = screens::element(
+        &html,
+        "aria-label",
+        "Ask for approval before delete_contact runs",
     );
-    assert!(html.contains(
-        "<input type=\"radio\" class=\"visually-hidden\" name=\"tools[1][mode]\" value=\"ask\" checked data-select-item>"
-    ));
-    assert!(html.contains(
-        "<input type=\"radio\" class=\"visually-hidden\" name=\"tools[0][mode]\" value=\"auto\" checked>"
-    ));
-    assert!(html.contains("role=\"radiogroup\" aria-label=\"When an agent calls delete_contact\""));
+    assert_eq!(screens::attribute(switch, "role"), Some("switch"));
+    assert_eq!(screens::attribute(switch, "aria-checked"), Some("true"));
+    assert_eq!(
+        text_of(screens::element(&html, "data-testid", "unsaved")),
+        "No unsaved changes"
+    );
+    for action in ["all-run", "all-ask", "save-tools"] {
+        assert!(
+            screens::find(&html, "data-action", action).is_some(),
+            "{action}"
+        );
+    }
+    assert!(screens::input(&html, "Find a tool").contains("placeholder=\"Name or description\""));
 }
 
 #[tokio::test]
@@ -1270,43 +1338,42 @@ async fn saves_what_the_form_of_the_page_sends_with_and_without_its_script() {
         json!({ "list_contacts": "ask", "delete_contact": "ask" })
     );
 
-    // With it: the saved form again, in place, and the message with it.
+    // As the live screen sends it: where to stay, and the page reads back
+    // what is saved.
     let scripted = form("auto", "ask")
         .header("x-requested-with", "fetch")
-        .header("accept", "text/html")
         .send()
         .await;
-    assert_eq!(scripted.status, StatusCode::OK);
-    assert_eq!(scripted.flashed("success"), None);
-    let fragment = scripted.text();
-    assert!(!fragment.contains("<html"));
-    assert!(fragment.starts_with("<form class=\"page__body\" id=\"mcp-tools-form\""));
-    assert!(text_of(&fragment).contains("1 of 2 tools ask for approval"));
-    assert!(fragment.contains("<div class=\"toast\" data-toast role=\"status\">"));
-    assert!(fragment.contains("<p class=\"toast__message\">Tool approvals saved</p>"));
+    assert_stays(&scripted, &mcp);
     assert_eq!(
-        tool_rows(&fragment),
+        saved_choices(&find_mcp(&gateway, mcp.id).await),
+        json!({ "delete_contact": "ask" })
+    );
+    let html = tools_page(&gateway, &mcp, &admin).await;
+    assert!(text_of(&html).contains("1 of 2 tools ask for approval"));
+    assert_eq!(
+        tool_rows(&html),
         [
             ("list_contacts".to_string(), "auto", vec![]),
             ("delete_contact".to_string(), "ask", vec![]),
         ]
     );
+
+    // A choice that is none: why, for the screen to say, and nothing saved.
+    let refused = form("sometimes", "auto")
+        .header("x-requested-with", "fetch")
+        .send()
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(refused.json()["message"], "tools must be one of: auto, ask");
+    assert_eq!(
+        refused.json()["errors"],
+        json!({ "tools.0.mode": "tools must be one of: auto, ask" })
+    );
     assert_eq!(
         saved_choices(&find_mcp(&gateway, mcp.id).await),
         json!({ "delete_contact": "ask" })
     );
-
-    // A choice that is none: the form again as it is saved, and why.
-    let refused = form("sometimes", "auto")
-        .header("x-requested-with", "fetch")
-        .header("accept", "text/html")
-        .send()
-        .await;
-    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let fragment = refused.text();
-    assert!(fragment.contains("<div class=\"toast toast--error\" data-toast role=\"alert\">"));
-    assert!(fragment.contains("<p class=\"toast__message\">tools must be one of: auto, ask</p>"));
-    assert_eq!(tool_rows(&fragment)[1].1, "ask");
 
     // Nothing is saved without the token of the page.
     let forged = gateway
@@ -1348,27 +1415,27 @@ async fn stays_saveable_and_makes_a_tool_ask_when_its_name_cannot_be_sent() {
     })
     .await;
 
-    // Only the tool a choice can be saved for is in the form.
+    // Only the tool a choice can be saved for has a switch: the others say
+    // why they always ask. The long name is shown, cut.
     let html = tools_page(&gateway, &mcp, &admin).await;
-    assert!(html.contains("<input type=\"hidden\" name=\"toolCount\" value=\"1\">"));
-    assert!(
-        html.contains("<input type=\"hidden\" name=\"tools[0][name]\" value=\"list_contacts\">")
-    );
-    assert!(!html.contains("tools[1]"));
-    assert!(text_of(&html).contains("0 of 1 tools ask for approval"));
     assert_eq!(
-        html.matches("Always asks: no choice can be saved for a name")
-            .count(),
-        2
+        tool_rows(&html),
+        [
+            ("list_contacts".to_string(), "auto", vec![]),
+            ("x".repeat(254), "fixed", vec![]),
+            (String::new(), "fixed", vec![]),
+        ]
     );
-    assert!(html.contains(
-        "<span class=\"cell-sub cell-sub--warning\">Always asks: no choice can be saved for a name"
-    ));
-    // The long name is shown, cut.
-    assert!(html.contains(&format!(
-        "<span class=\"cell-code\">{}</span>",
-        "x".repeat(254)
-    )));
+    assert_eq!(html.matches("role=\"switch\"").count(), 1);
+    assert!(text_of(&html).contains("0 of 1 tools ask for approval"));
+    let notes = screens::all(&html, "data-note");
+    assert_eq!(notes.len(), 2);
+    for (_, note) in notes {
+        assert_eq!(
+            screens::text(note),
+            "Always asks: no choice can be saved for a name that is blank or this long"
+        );
+    }
 
     // So the page can be saved, whatever the MCP named its other tools.
     let saved = gateway
@@ -1435,12 +1502,17 @@ async fn keeps_the_saved_choices_in_view_when_the_mcp_cannot_be_reached() {
             ("zeta".to_string(), "auto", vec!["unlisted"]),
         ]
     );
-    assert!(!html.contains("cell-sub clamp-3"));
+    assert!(tool_descriptions(&html).iter().all(Option::is_none));
     let page = text_of(&html);
     assert!(page.contains("CRM did not list its tools"));
-    assert!(page.contains("connect ECONNREFUSED"));
-    assert!(html.contains("<p>Only the tools with a saved choice are shown.</p><pre class=\"code-block__body banner__code\">"));
-    assert!(html.contains("<div class=\"banner banner--critical\" role=\"alert\">"));
+    let banner = screens::element(&html, "data-section", "list-error");
+    assert_eq!(screens::attribute(banner, "data-banner"), Some("critical"));
+    assert_eq!(screens::attribute(banner, "role"), Some("alert"));
+    // What the MCP answered is shown, without the secret it repeated.
+    assert_eq!(
+        text_of(banner),
+        "CRM did not list its tools Only the tools with a saved choice are shown. MCP error -32000: connect ECONNREFUSED with Bearer [REDACTED]"
+    );
     assert!(!html.contains("crm-secret-token"));
 
     // They can still be changed while the MCP is away.
@@ -1470,10 +1542,17 @@ async fn says_there_is_nothing_to_set_up_when_no_tool_is_known() {
     assert!(page.contains(
         "No tools to set up Fix the connection from the MCPs page, then come back. Back to MCPs"
     ));
-    assert!(html.contains("<a class=\"button button--secondary\" href=\"/mcps\">Back to MCPs</a>"));
-    // Without tools there is no search, no bulk button and no save bar.
-    assert!(!html.contains("<form class=\"page__body\""));
-    assert!(!html.contains("data-check-all"));
+    let back = screens::button(&html, "Back to MCPs").expect("a way back");
+    assert_eq!(screens::attribute(back, "href"), Some("/mcps"));
+    // Without tools there is no table, no search, no bulk button and no save bar.
+    assert!(screens::find(&html, "data-table", "tools").is_none());
+    assert!(!html.contains("Find a tool"));
+    for action in ["all-run", "all-ask", "save-tools"] {
+        assert!(
+            screens::find(&html, "data-action", action).is_none(),
+            "{action}"
+        );
+    }
 
     let empty = TestGateway::new(listing(&[])).await;
     let admin = create_admin(&empty).await;
@@ -1514,7 +1593,6 @@ async fn makes_every_tool_ask_while_the_saved_choices_cannot_be_read() {
         .login_as(&admin)
         .csrf()
         .header("x-requested-with", "fetch")
-        .header("accept", "text/html")
         .form(&[
             ("toolCount", "2"),
             ("tools[0][name]", "list_contacts"),
@@ -1524,8 +1602,10 @@ async fn makes_every_tool_ask_while_the_saved_choices_cannot_be_read() {
         ])
         .send()
         .await;
-    assert_eq!(saved.status, StatusCode::OK);
-    assert!(!text_of(&saved.text()).contains(warning));
+    assert_stays(&saved, &mcp);
+    let html = tools_page(&gateway, &mcp, &admin).await;
+    assert!(!text_of(&html).contains(warning));
+    assert!(text_of(&html).contains("1 of 2 tools ask for approval"));
     assert_eq!(
         saved_choices(&find_mcp(&gateway, mcp.id).await),
         json!({ "delete_contact": "ask" })
@@ -1611,15 +1691,14 @@ async fn asks_by_default_before_the_tools_that_commit_money_and_saves_a_long_lis
             .login_as(&admin)
             .csrf()
             .header("x-requested-with", "fetch")
-            .header("accept", "text/html")
             .form(fields)
             .send()
     };
     let saved = send(&borrowed).await;
 
-    assert_eq!(saved.status, StatusCode::OK, "{}", saved.text());
-    assert!(text_of(&saved.text()).contains("5 of 28 tools ask for approval"));
-    assert!(saved.text().contains("Tool approvals saved"));
+    assert_stays(&saved, &mcp);
+    let html = tools_page(&gateway, &mcp, &admin).await;
+    assert!(text_of(&html).contains("5 of 28 tools ask for approval"));
     assert_eq!(
         saved_choices(&find_mcp(&gateway, mcp.id).await),
         json!({ "add_keywords": "ask" })
@@ -1629,10 +1708,15 @@ async fn asks_by_default_before_the_tools_that_commit_money_and_saves_a_long_lis
     // would run without asking.
     let cut = send(&borrowed[..41]).await;
     assert_eq!(cut.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let message = cut.json()["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
     assert!(
-        cut.text().contains(
+        message.starts_with(
             "Only 20 of the 28 tools of this page reached the server, so nothing was saved"
-        )
+        ),
+        "{message}"
     );
     assert_eq!(
         saved_choices(&find_mcp(&gateway, mcp.id).await),
@@ -1677,17 +1761,27 @@ async fn cuts_a_long_description_and_shows_what_a_tool_says_of_itself_as_text() 
 
     let html = tools_page(&gateway, &mcp, &admin).await;
 
-    assert!(html.contains(&format!(
-        "<span class=\"cell-sub clamp-3\">{}</span>",
-        "é".repeat(600)
-    )));
+    let names: Vec<String> = tool_rows(&html)
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect();
+    assert_eq!(names, ["long", "silent", "blank", "<b>bold</b>"]);
+    assert_eq!(
+        tool_descriptions(&html),
+        [
+            Some("é".repeat(600)),
+            None,
+            None,
+            Some("<script>alert(1)</script>".to_string()),
+        ]
+    );
     assert!(!html.contains(&"é".repeat(601)));
-    assert_eq!(html.matches("cell-sub clamp-3").count(), 2);
-    assert!(html.contains("data-filter-text=\"silent\""));
-    assert!(html.contains("<span class=\"cell-code\">&lt;b&gt;bold&lt;/b&gt;</span>"));
-    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;</span>"));
+    // What a tool says of itself is text, never markup.
+    assert!(html.contains(">&lt;b&gt;bold&lt;/b&gt;</div>"));
+    assert!(html.contains(">&lt;script&gt;alert(1)&lt;/script&gt;</div>"));
     assert!(!html.contains("<script>alert(1)</script>"));
-    assert!(html.contains("name=\"tools[3][name]\" value=\"&lt;b&gt;bold&lt;/b&gt;\""));
+    assert!(!html.contains("<b>bold</b>"));
+    assert!(html.contains("aria-label=\"Ask for approval before &lt;b&gt;bold&lt;/b&gt; runs\""));
 }
 
 #[tokio::test]

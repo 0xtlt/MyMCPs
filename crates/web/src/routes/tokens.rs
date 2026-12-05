@@ -36,7 +36,7 @@ use crate::validators::access_token::{
     ACCESS_TOKEN_PARAMS_VALIDATOR, CREATE_ACCESS_TOKEN_VALIDATOR, DELETE_ACCESS_TOKENS_VALIDATOR,
     TOKEN_PAGE_VALIDATOR, TOKEN_STATUS_VALIDATOR, UPDATE_ACCESS_TOKEN_VALIDATOR,
 };
-use crate::views::shell::PageContext;
+use crate::views::PageContext;
 
 /// How many tokens one page of the list shows.
 pub const ROWS_PER_PAGE: usize = 25;
