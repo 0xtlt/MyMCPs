@@ -16,12 +16,17 @@
 //! no other site can drive a screen: that is the CSRF check of the socket.
 //!
 //! The other pages are still drawn by `crate::views` (maud): their links
-//! load them as pages.
+//! load them as pages. The screens are `/`, `/login`, `/mcps`,
+//! `/credentials`, `/approvals`, `/logs` and `/analytics` (see [`is_screen`]).
 
+pub mod analytics;
+pub mod approvals;
 pub mod bridge;
 pub mod chrome;
+pub mod credentials;
 pub mod home;
 pub mod login;
+pub mod logs;
 pub mod mcps;
 
 use std::sync::Arc;
@@ -47,14 +52,34 @@ use crate::views::shell::PageContext;
 
 pub use bridge::Viewer;
 
-/// The paths Prism draws. Every other path of a page is a page of its own,
-/// which a link loads in full.
-pub const SCREENS: &[&str] = &["/", "/login", "/mcps"];
+/// The paths Prism draws, besides those of one credential or one approval
+/// request ([`is_screen`]). Every other path of a page is a page of its
+/// own, which a link loads in full.
+pub const SCREENS: &[&str] = &[
+    "/",
+    "/login",
+    "/mcps",
+    "/credentials",
+    "/credentials/new",
+    "/approvals",
+    "/logs",
+    "/analytics",
+];
 
-/// Whether `path` (without its query string) is one of [`SCREENS`].
+/// Whether `path` (without its query string) is one of [`SCREENS`], the
+/// form of a credential (`/credentials/{id}/edit`) or the page of an
+/// approval request (`/approvals/{id}`).
 pub fn is_screen(path: &str) -> bool {
     let path = path.split(['?', '#']).next().unwrap_or(path);
-    SCREENS.contains(&path)
+    if SCREENS.contains(&path) {
+        return true;
+    }
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match segments.as_slice() {
+        ["credentials", id, "edit"] => !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
+        ["approvals", id] => !id.is_empty(),
+        _ => false,
+    }
 }
 
 /// How long a screen that hears nothing from its page is kept: past it, the
@@ -72,6 +97,13 @@ pub fn web_app(state: &AppState) -> WebApp {
             .route("/", home::build)
             .route("/login", login::build)
             .route("/mcps", mcps::build)
+            .route("/credentials", credentials::build)
+            .route("/credentials/new", credentials::build_new)
+            .route("/credentials/:id/edit", credentials::build_edit)
+            .route("/approvals", approvals::build)
+            .route("/approvals/:id", approvals::build_one)
+            .route("/logs", logs::build)
+            .route("/analytics", analytics::build)
             .not_found(chrome::elsewhere)
             .build(cx)
     });
@@ -136,12 +168,43 @@ pub fn routes(state: &AppState) -> FeatureRoutes {
         machine: axum::Router::new().route_service("/_prism/{*path}", prism),
         // Anyone may open the socket once the instance is set up: each
         // screen checks who is looking, as the guards of its page do.
-        open: axum::Router::new().route("/ws", prism_route(state)),
-        guest: axum::Router::new().route("/login", prism_route(state)),
-        signed_in: axum::Router::new().route("/", prism_route(state)).route(
-            "/mcps",
-            prism_route(state).layer(from_fn_with_state(state.clone(), mcps::reopen_editing)),
+        open: axum::Router::new().route("/ws", prism_route(state)).route(
+            "/approvals/{id}",
+            prism_route(state).layer(from_fn_with_state(
+                state.clone(),
+                crate::routes::approvals::open_link,
+            )),
         ),
+        guest: axum::Router::new().route("/login", prism_route(state)),
+        signed_in: axum::Router::new()
+            .route("/", prism_route(state))
+            .route(
+                "/mcps",
+                prism_route(state).layer(from_fn_with_state(state.clone(), mcps::reopen_editing)),
+            )
+            .route("/approvals", prism_route(state)),
+        admin: axum::Router::new()
+            .route("/credentials", prism_route(state))
+            .route("/credentials/new", prism_route(state))
+            .route(
+                "/credentials/{id}/edit",
+                prism_route(state)
+                    .layer(from_fn_with_state(state.clone(), credentials::edit_guard)),
+            )
+            .route(
+                "/logs",
+                prism_route(state).layer(from_fn_with_state(
+                    state.clone(),
+                    crate::routes::logs::guard,
+                )),
+            )
+            .route(
+                "/analytics",
+                prism_route(state).layer(from_fn_with_state(
+                    state.clone(),
+                    crate::routes::analytics::guard,
+                )),
+            ),
         ..Default::default()
     }
 }
@@ -245,6 +308,14 @@ mod tests {
         assert!(is_screen("/"));
         assert!(is_screen("/mcps?status=error"));
         assert!(is_screen("/login#x"));
+        assert!(is_screen("/credentials/new"));
+        assert!(is_screen("/credentials/12/edit"));
+        assert!(is_screen("/approvals?x=1"));
+        assert!(is_screen("/approvals/AbCdEf123"));
+        assert!(is_screen("/logs?range=7d&logId=3"));
+        assert!(is_screen("/analytics"));
+        assert!(!is_screen("/credentials/x/edit"));
+        assert!(!is_screen("/approvals/a/b"));
         assert!(!is_screen("/mcps/new"));
         assert!(!is_screen("/settings"));
     }

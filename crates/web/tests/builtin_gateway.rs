@@ -25,6 +25,7 @@ use mymcps_google_ads::testing::{
 use mymcps_icloud_mail::testing::{ATTACHMENT, FakeIcloud, FakeOptions, PASSWORD, USERNAME};
 use mymcps_net::{CannedResponse, Fetcher};
 use mymcps_web::testing::factories::{create_admin, create_admin_with, create_mcp};
+use mymcps_web::testing::screens;
 use serde_json::{Value, json};
 
 use support::*;
@@ -311,7 +312,7 @@ async fn strava_checks_the_call_before_asking_anyone_to_approve_it() {
         .text();
     let page = text_of(&html);
     assert!(page.contains("Run the tool \"update_athlete_weight\" of Strava"));
-    assert!(html.contains("<dt>weight</dt><dd class=\"preserve-lines\">71.5</dd>"));
+    assert_eq!(approval_detail(&html, "weight"), ("71.5".into(), None));
     assert!(page.contains("Strava describes the tool as: Set the connected athlete's weight"));
 }
 
@@ -903,29 +904,37 @@ async fn google_ads_takes_a_person_from_the_link_an_agent_was_given_to_an_approv
     assert_eq!(response.status, StatusCode::OK);
     let html = response.text();
     let page = text_of(&html);
-    assert!(html.contains(
-        "<h1 class=\"page-header__title break-anywhere\">Change the daily budget of the campaign &quot;Spring sale&quot; from €2.50 to €250.00</h1>"
-    ));
+    assert_eq!(
+        screens::heading(&html, 1),
+        "Change the daily budget of the campaign \"Spring sale\" from €2.50 to €250.00"
+    );
     assert!(
         page.contains("An agent using the access token “Claude” wants to do this on Google Ads.")
     );
     // What Google says of the campaign, not what the agent says.
-    assert!(html.contains("<h2 class=\"card__title\">What it changes</h2>"));
+    assert!(screens::headings(&html, 2).contains(&"What it changes".to_string()));
     assert!(page.contains("Account Acme Shoes (123-456-7890)"));
     assert!(page.contains("Campaign Spring sale (enabled)"));
-    assert!(html.contains(
-        "<dt>Daily budget</dt><dd class=\"preserve-lines\">€250.00 a day</dd><dd class=\"key-value__before preserve-lines\">Now: €2.50 a day</dd>"
-    ));
+    assert_eq!(
+        approval_detail(&html, "Daily budget"),
+        ("€250.00 a day".into(), Some("Now: €2.50 a day".into()))
+    );
     assert!(page.contains("Most it can cost in a month €7,600.00 Now: €76.00"));
     for warning in [
         "The new budget is 100 times the current one.",
         "The campaign is live: the new budget applies at once.",
     ] {
-        assert!(html.contains(&format!("<p class=\"banner__title\">{warning}</p>")));
+        assert!(
+            banner_titles(&html).contains(&warning.to_string()),
+            "{warning}"
+        );
     }
     // MyMCPs knows this tool: nothing says it only lists arguments.
     assert!(!page.contains("MyMCPs does not know what this tool does"));
-    assert!(html.contains("&quot;daily_budget&quot;: 250"));
+    assert!(
+        screens::text(screens::element(&html, "data-arguments", ""))
+            .contains("\"daily_budget\": 250")
+    );
 
     let approved = gateway
         .post(path_of(&link))
@@ -937,7 +946,7 @@ async fn google_ads_takes_a_person_from_the_link_an_agent_was_given_to_an_approv
     assert_eq!(approved.location(), Some(path_of(&link)));
     let page = follow_page(&gateway, &link, Some(&admin)).await.text();
     assert!(text_of(&page).contains("Approved by Test User on "));
-    assert!(!page.contains(">Approve</button>"));
+    assert!(screens::find(&page, "data-decision", "approve").is_none());
     // The warnings stay on a decided request.
     assert!(page.contains("The new budget is 100 times the current one."));
     assert!(google.mutations().is_empty());
@@ -962,8 +971,11 @@ async fn google_ads_takes_a_person_from_the_link_an_agent_was_given_to_an_approv
         .send()
         .await
         .text();
-    assert!(list.contains("<h2 class=\"card__title\">Decided or expired</h2>"));
-    assert!(list.contains("<span class=\"badge badge--success\">Approved and run</span>"));
+    let past = screens::element(&list, "data-section", "past");
+    assert_eq!(screens::heading(past, 2), "Decided or expired");
+    let badge = screens::element(past, "data-state", "used");
+    assert_eq!(screens::text(badge), "Approved and run");
+    assert_eq!(screens::attribute(badge, "data-badge"), Some("success"));
     // The row carries the icon of its MCP's template.
     assert!(text_of(&list).contains("update_campaign_budget · Google Ads · token Claude"));
     assert_eq!(
@@ -1060,14 +1072,14 @@ async fn google_ads_describes_enabling_a_campaign_by_the_budget_it_frees() {
     )
     .await
     .text();
-    assert!(
-        html.contains(
-            "Enable the campaign &quot;Spring sale&quot;, which can spend €2.50 a day</h1>"
-        )
+    assert_eq!(
+        screens::heading(&html, 1),
+        "Enable the campaign \"Spring sale\", which can spend €2.50 a day"
     );
-    assert!(html.contains(
-        "<dt>Status</dt><dd class=\"preserve-lines\">Enabled</dd><dd class=\"key-value__before preserve-lines\">Now: Paused</dd>"
-    ));
+    assert_eq!(
+        approval_detail(&html, "Status"),
+        ("Enabled".into(), Some("Now: Paused".into()))
+    );
 }
 
 #[tokio::test]

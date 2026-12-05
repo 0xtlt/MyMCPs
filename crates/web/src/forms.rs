@@ -55,6 +55,27 @@ impl FormState {
         Self::new(&ValidationError::single(field, "invalid", message), input)
     }
 
+    /// A refusal a handler wrote itself: its messages by field, and what
+    /// may be shown again of what was sent (never a secret).
+    pub fn from_errors(errors: Vec<(String, String)>, old: Map<String, Value>) -> Self {
+        let mut first: Vec<(String, String)> = Vec::new();
+        for (field, message) in errors {
+            if !first.iter().any(|(seen, _)| *seen == field) {
+                first.push((field, message));
+            }
+        }
+        let old = old
+            .into_iter()
+            .filter(|(field, _)| !holds_a_password(field))
+            .collect();
+        Self { errors: first, old }
+    }
+
+    /// Every message, field by field.
+    pub fn errors(&self) -> &[(String, String)] {
+        &self.errors
+    }
+
     /// Keep the state for the page the browser is sent back to.
     pub fn flash(&self, session: &Session) {
         let errors: Map<String, Value> = self

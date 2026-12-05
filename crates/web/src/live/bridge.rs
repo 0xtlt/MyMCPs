@@ -54,6 +54,17 @@ impl Viewer {
         self.page.is_team_admin()
     }
 
+    /// The UTC offset of the browser (`+02:00`), from the cookie Prism's
+    /// client keeps: the zone times are shown in until a page names one.
+    pub fn browser_zone(&self) -> Option<String> {
+        crate::live::home::browser_offset(self.cookie_header.as_deref())
+    }
+
+    /// The zone of [`browser_zone`](Self::browser_zone), UTC when unknown.
+    pub fn zone(&self) -> crate::routes::analytics::Zone {
+        crate::routes::analytics::resolve_time_zone(self.browser_zone().as_deref()).1
+    }
+
     /// Runs the server's async code from a screen's thread. Never from a
     /// thread of the runtime itself: screens are not.
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {

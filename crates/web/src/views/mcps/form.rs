@@ -12,8 +12,8 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::mcp_templates::McpTemplate;
+use crate::routes::credentials::provider_label;
 use crate::validators::mcp::McpListQuery;
-use crate::views::credentials::provider_label;
 use crate::views::icon::icon;
 use crate::views::mcps::builtin::{BuiltinFields, builtin_choices, builtin_fields, copy_field};
 use crate::views::mcps::{McpView, PublicApp, builtin_provider_name, builtin_setup_guide, href};
