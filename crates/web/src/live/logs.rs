@@ -36,8 +36,14 @@ pub struct LogsScreen {
     live: bool,
 }
 
+/// What a member who does not administer the team is told.
+const ADMIN_REQUIRED: &str = "Admin access required";
+
 fn read(viewer: &Viewer, request: &LogsRequest) -> Result<Logs, String> {
-    let team = viewer.team().ok_or("Sign in to see this page")?;
+    if viewer.user().is_none() {
+        return Err("Sign in to see this page".into());
+    }
+    let team = viewer.admin_team().ok_or(ADMIN_REQUIRED)?;
     viewer
         .block_on(load(&viewer.state, team.team.id, request))
         .map_err(|error| error.to_string())

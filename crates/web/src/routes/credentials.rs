@@ -208,6 +208,17 @@ fn taken(error: &sqlx::Error) -> Option<(String, String)> {
 }
 
 /// `POST /credentials`
+/// Signed in and administering the team, or refused: the routes sit behind
+/// the admin layer, and the live screen calls them directly.
+fn require_admin(context: &PageContext) -> Result<(), AppError> {
+    context.current_team()?;
+    if context.is_team_admin() {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden)
+    }
+}
+
 pub async fn store(
     State(state): State<AppState>,
     context: PageContext,
@@ -216,6 +227,7 @@ pub async fn store(
     headers: HeaderMap,
     Input(input): Input,
 ) -> Result<Response, AppError> {
+    require_admin(&context)?;
     let team = context.current_team()?;
     let refuse = |errors: Vec<(String, String)>| refused(&session, &headers, &input, None, errors);
     let payload = match validated(&CREATE_CREDENTIAL_VALIDATOR, &input)? {
@@ -261,6 +273,7 @@ pub async fn update(
     Path(id): Path<String>,
     Input(input): Input,
 ) -> Result<Response, AppError> {
+    require_admin(&context)?;
     let Some(mut credential) = find(&state, &context, &id).await? else {
         session.flash("error", NOT_FOUND);
         return Ok(navigate(&headers, "/credentials"));
@@ -324,6 +337,7 @@ pub async fn destroy(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
+    require_admin(&context)?;
     let back = |kind: &str, message: &str| {
         session.flash(kind, message);
         navigate(&headers, "/credentials")

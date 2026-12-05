@@ -14,6 +14,9 @@ pub enum AppError {
     /// Nobody is signed in.
     #[error("Unauthorized access")]
     Unauthorized,
+    /// Signed in, but the team role does not allow it.
+    #[error("Forbidden")]
+    Forbidden,
     #[error(transparent)]
     Database(#[from] sqlx::Error),
     #[error(transparent)]
@@ -32,6 +35,7 @@ impl AppError {
         match self {
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::Forbidden => StatusCode::FORBIDDEN,
             Self::Database(sqlx::Error::RowNotFound) => StatusCode::NOT_FOUND,
             Self::Database(_) | Self::Core(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR

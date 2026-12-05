@@ -5,9 +5,18 @@
 
 use base64::Engine;
 use http::StatusCode;
-use mymcps_web::testing::TestApp;
+mod support;
+
+use mymcps_core::models::{ProviderCredential, Team, User};
+use mymcps_web::auth::CurrentUser;
+use mymcps_web::input::Input;
+use mymcps_web::session::{SESSION_COOKIE, Session};
 use mymcps_web::testing::factories::{create_admin, create_mcp, create_member};
 use mymcps_web::testing::screens::{attribute, element, is_live, text};
+use mymcps_web::testing::{TestApp, session_for};
+use mymcps_web::views::shell::PageContext;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use support::{create_mcp_call_log, create_stored_access_token};
 
 /// The nonce of the page's scripts and styles, as its policy gives it.
 fn style_nonce(policy: &str) -> &str {
@@ -353,4 +362,227 @@ async fn scrolls_the_wide_tables_sideways() {
     for ranking in ["top-mcps", "top-tools", "top-tokens"] {
         assert!(scrolls_sideways(&analytics, ranking), "{ranking}");
     }
+}
+
+/// What `/ws` sends a browser signed in as `user` that opens `path`, as
+/// text: the instance served on a real port, a socket opened with the
+/// session cookie (and no `Origin`, as a client outside a browser sends it),
+/// every frame read until it goes quiet.
+async fn socket_frames(app: &TestApp, user: &User, path: &str) -> String {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tower::ServiceExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = mymcps_web::app::service(app.state.clone()).map_request(
+        move |mut request: axum::extract::Request| {
+            request
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo(address));
+            request
+        },
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, tower::make::Shared::new(service))
+            .await
+            .unwrap();
+    });
+
+    let sealed = Session::seal_values(&app.core, session_for(user)).unwrap();
+    let cookie = format!(
+        "{SESSION_COOKIE}={}",
+        utf8_percent_encode(&sealed, NON_ALPHANUMERIC)
+    );
+    let path = utf8_percent_encode(path, NON_ALPHANUMERIC);
+    let mut request = format!("ws://{address}/ws?path={path}")
+        .into_client_request()
+        .unwrap();
+    let headers = request.headers_mut();
+    headers.insert("cookie", cookie.parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("the socket opens");
+
+    let mut frames = String::new();
+    while let Ok(Some(Ok(message))) =
+        tokio::time::timeout(std::time::Duration::from_millis(1500), socket.next()).await
+    {
+        match message {
+            Message::Text(text) => frames.push_str(text.as_str()),
+            Message::Binary(bytes) => frames.push_str(&String::from_utf8_lossy(&bytes)),
+            Message::Close(_) => break,
+            _ => {}
+        }
+        frames.push('\n');
+    }
+    let _ = socket.close(None).await;
+    server.abort();
+    frames
+}
+
+const LEAKY_CLIENT: &str = "Leaky Agency Client";
+const LEAKY_TOOL: &str = "leaky__private_tool";
+const LEAKY_MCP: &str = "Leaky Search MCP";
+
+/// An OAuth client and a logged call of the team, which only its
+/// administrators may see.
+async fn seed_admin_only_data(app: &TestApp, admin: &User) -> ProviderCredential {
+    let saved = app
+        .post("/credentials")
+        .login_as(admin)
+        .csrf()
+        .form(&[
+            ("provider", "google"),
+            ("name", LEAKY_CLIENT),
+            ("clientId", "1234567890-leaky.apps.googleusercontent.com"),
+            ("clientSecret", "leaky-client-secret"),
+        ])
+        .send()
+        .await;
+    assert_eq!(saved.status, StatusCode::FOUND);
+    let token = create_stored_access_token(app, admin.id, |_| {}).await;
+    let mcp = create_mcp(app, admin.id, |mcp| {
+        mcp.name = LEAKY_MCP.into();
+        mcp.slug = "leaky".into();
+    })
+    .await;
+    create_mcp_call_log(app, &token, Some(&mcp), |log| {
+        log.requested_tool_name = LEAKY_TOOL.into();
+        log.tool_name = Some(LEAKY_TOOL.into());
+    })
+    .await;
+    credentials_of_team(app).await.pop().unwrap()
+}
+
+async fn credentials_of_team(app: &TestApp) -> Vec<ProviderCredential> {
+    ProviderCredential::of_team(&*app.core.db, 1, None)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn shows_the_admin_screens_over_the_socket_to_administrators_only() {
+    let app = TestApp::new().await;
+    let admin = create_admin(&app).await;
+    let member = create_member(&app).await;
+    seed_admin_only_data(&app, &admin).await;
+
+    // An administrator reads them over the socket: what the member must
+    // not see is there to be seen.
+    let credentials = socket_frames(&app, &admin, "/credentials").await;
+    assert!(credentials.contains(LEAKY_CLIENT), "{credentials}");
+    let logs = socket_frames(&app, &admin, "/logs?range=all").await;
+    assert!(logs.contains(LEAKY_TOOL), "{logs}");
+    let analytics = socket_frames(&app, &admin, "/analytics").await;
+    assert!(analytics.contains(LEAKY_MCP), "{analytics}");
+
+    // The socket is open to every member, and the screen comes from its
+    // address: a member who opens it on these screens is refused there,
+    // and loads nothing.
+    for path in [
+        "/credentials",
+        "/credentials/new",
+        "/credentials/1/edit",
+        "/logs?range=all",
+        "/analytics",
+    ] {
+        let frames = socket_frames(&app, &member, path).await;
+        assert!(frames.contains("Admin access required"), "{path}: {frames}");
+        for secret in [LEAKY_CLIENT, LEAKY_TOOL, LEAKY_MCP, "leaky-client-secret"] {
+            assert!(!frames.contains(secret), "{path} shows {secret}");
+        }
+        // No form to add or change an OAuth client.
+        assert!(!frames.contains("Client secret"), "{path}: {frames}");
+    }
+}
+
+/// The page context of a request of `user`, in the first team they joined.
+async fn context_of(app: &TestApp, user: &User) -> PageContext {
+    let teams = Team::memberships(&*app.core.db, user.id).await.unwrap();
+    PageContext {
+        user: Some(user.clone()),
+        team: teams.first().cloned(),
+        teams,
+        super_admin: false,
+        registration_open: false,
+        path: "/credentials".into(),
+        csrf: String::new(),
+        nonce: String::new(),
+        flash_success: None,
+        flash_error: None,
+        pending_approvals: 0,
+        app_url: None,
+        app_url_configured: false,
+        sidebar_collapsed: false,
+        is_fetch: true,
+    }
+}
+
+#[tokio::test]
+async fn refuses_a_member_the_handlers_the_credentials_screen_calls() {
+    use axum::extract::{Path, State};
+    use axum::response::IntoResponse;
+    use mymcps_web::routes::credentials::{destroy, store, update};
+
+    let app = TestApp::new().await;
+    let admin = create_admin(&app).await;
+    let member = create_member(&app).await;
+    let credential = seed_admin_only_data(&app, &admin).await;
+    let context = context_of(&app, &member).await;
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-requested-with", "fetch".parse().unwrap());
+    let input = |name: &str| {
+        let mut input = serde_json::Map::new();
+        input.insert("provider".into(), "google".into());
+        input.insert("name".into(), name.into());
+        input.insert(
+            "clientId".into(),
+            "999-evil.apps.googleusercontent.com".into(),
+        );
+        input.insert("clientSecret".into(), "evil-secret".into());
+        Input(input)
+    };
+
+    // The screen calls these handlers itself, past the layer of the admin
+    // routes: they refuse a member on their own.
+    let created = store(
+        State(app.state.clone()),
+        context.clone(),
+        Session::default(),
+        CurrentUser(member.clone()),
+        headers.clone(),
+        input("Evil"),
+    )
+    .await
+    .into_response();
+    assert_eq!(created.status(), StatusCode::FORBIDDEN);
+    let updated = update(
+        State(app.state.clone()),
+        context.clone(),
+        Session::default(),
+        headers.clone(),
+        Path(credential.id.to_string()),
+        input("Renamed"),
+    )
+    .await
+    .into_response();
+    assert_eq!(updated.status(), StatusCode::FORBIDDEN);
+    let deleted = destroy(
+        State(app.state.clone()),
+        context,
+        Session::default(),
+        headers,
+        Path(credential.id.to_string()),
+    )
+    .await
+    .into_response();
+    assert_eq!(deleted.status(), StatusCode::FORBIDDEN);
+
+    let after = credentials_of_team(&app).await;
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, credential.id);
+    assert_eq!(after[0].name, LEAKY_CLIENT);
+    assert_eq!(after[0].client_id, credential.client_id);
 }

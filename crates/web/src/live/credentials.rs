@@ -106,8 +106,14 @@ pub struct CredentialsScreen {
     redirect_uri: Option<String>,
 }
 
+/// What a member who does not administer the team is told.
+const ADMIN_REQUIRED: &str = "Admin access required";
+
 fn read(viewer: &Viewer) -> Result<Vec<CredentialRow>, String> {
-    let team = viewer.team().ok_or("Sign in to see this page")?;
+    if viewer.user().is_none() {
+        return Err("Sign in to see this page".into());
+    }
+    let team = viewer.admin_team().ok_or(ADMIN_REQUIRED)?;
     viewer
         .block_on(crate::routes::credentials::rows(
             &viewer.state,
@@ -132,9 +138,9 @@ fn build_with(cx: &mut App, opening: Opening) -> Entity<CredentialsScreen> {
     };
     let mut form = match (&opening, &viewer) {
         (Opening::None, _) | (_, None) => None,
-        (Opening::New, Some(_)) => Some(Form::default()),
+        (Opening::New, Some(viewer)) => viewer.admin_team().map(|_| Form::default()),
         (Opening::Edit(id), Some(viewer)) => viewer
-            .team()
+            .admin_team()
             .and_then(|team| {
                 viewer
                     .block_on(find_in_team(&viewer.state, team.team.id, id))
@@ -159,7 +165,12 @@ fn build_with(cx: &mut App, opening: Opening) -> Entity<CredentialsScreen> {
         form.client_id = viewer.form.old("clientId");
         form.errors = viewer.form.errors().to_vec();
     }
-    if matches!(opening, Opening::Edit(_)) && form.is_none() {
+    if matches!(opening, Opening::Edit(_))
+        && form.is_none()
+        && viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.admin_team().is_some())
+    {
         ui::show_toast(cx, ui::toast(NOT_FOUND).tone(ui::Variant::Danger));
     }
     show_flashes(cx);
@@ -232,6 +243,9 @@ fn outcome(browser: &crate::live::bridge::Browser, answer: Answer) -> Outcome {
 /// Sends the form through `POST /credentials` or `PUT /credentials/{id}`.
 fn save(viewer: &Viewer, form: &Form) -> Option<Outcome> {
     let user = viewer.user()?.clone();
+    if viewer.admin_team_now().is_none() {
+        return Some(Outcome::Done(ADMIN_REQUIRED.into(), true));
+    }
     let browser = viewer.browser();
     let mut input = Map::new();
     input.insert("name".into(), json!(form.name));
@@ -274,6 +288,9 @@ fn save(viewer: &Viewer, form: &Form) -> Option<Outcome> {
 
 /// Sends `DELETE /credentials/{id}`.
 fn delete(viewer: &Viewer, id: i64) -> Option<Outcome> {
+    if viewer.admin_team_now().is_none() {
+        return Some(Outcome::Done(ADMIN_REQUIRED.into(), true));
+    }
     let browser = viewer.browser();
     let response = viewer.block_on(async {
         crate::routes::credentials::destroy(
