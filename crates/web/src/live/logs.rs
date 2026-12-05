@@ -43,7 +43,7 @@ fn read(viewer: &Viewer, request: &LogsRequest) -> Result<Logs, String> {
     if viewer.user().is_none() {
         return Err("Sign in to see this page".into());
     }
-    let team = viewer.admin_team().ok_or(ADMIN_REQUIRED)?;
+    let team = viewer.admin_team_now().ok_or(ADMIN_REQUIRED)?;
     viewer
         .block_on(load(&viewer.state, team.team.id, request))
         .map_err(|error| error.to_string())
@@ -156,7 +156,10 @@ impl LogsScreen {
                     screen.logs = Some(logs);
                     screen.error = None;
                 }
-                Err(error) => screen.error = Some(error),
+                Err(error) => {
+                    screen.logs = None;
+                    screen.error = Some(error);
+                }
             });
         });
     }

@@ -56,7 +56,7 @@ fn read(viewer: &Viewer, request: &AnalyticsRequest) -> Result<Analytics, String
     if viewer.user().is_none() {
         return Err("Sign in to see this page".into());
     }
-    let team = viewer.admin_team().ok_or(ADMIN_REQUIRED)?;
+    let team = viewer.admin_team_now().ok_or(ADMIN_REQUIRED)?;
     viewer
         .block_on(load(&viewer.state, team.team.id, request))
         .map_err(|error| error.to_string())
@@ -142,7 +142,10 @@ impl AnalyticsScreen {
                     screen.analytics = Some(analytics);
                     screen.error = None;
                 }
-                Err(error) => screen.error = Some(error),
+                Err(error) => {
+                    screen.analytics = None;
+                    screen.error = Some(error);
+                }
             });
         });
     }

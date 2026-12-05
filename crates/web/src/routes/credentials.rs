@@ -207,7 +207,6 @@ fn taken(error: &sqlx::Error) -> Option<(String, String)> {
     })
 }
 
-/// `POST /credentials`
 /// Signed in and administering the team, or refused: the routes sit behind
 /// the admin layer, and the live screen calls them directly.
 fn require_admin(context: &PageContext) -> Result<(), AppError> {
@@ -219,6 +218,7 @@ fn require_admin(context: &PageContext) -> Result<(), AppError> {
     }
 }
 
+/// `POST /credentials`
 pub async fn store(
     State(state): State<AppState>,
     context: PageContext,

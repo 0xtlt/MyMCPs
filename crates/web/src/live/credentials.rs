@@ -113,7 +113,7 @@ fn read(viewer: &Viewer) -> Result<Vec<CredentialRow>, String> {
     if viewer.user().is_none() {
         return Err("Sign in to see this page".into());
     }
-    let team = viewer.admin_team().ok_or(ADMIN_REQUIRED)?;
+    let team = viewer.admin_team_now().ok_or(ADMIN_REQUIRED)?;
     viewer
         .block_on(crate::routes::credentials::rows(
             &viewer.state,
@@ -138,9 +138,9 @@ fn build_with(cx: &mut App, opening: Opening) -> Entity<CredentialsScreen> {
     };
     let mut form = match (&opening, &viewer) {
         (Opening::None, _) | (_, None) => None,
-        (Opening::New, Some(viewer)) => viewer.admin_team().map(|_| Form::default()),
+        (Opening::New, Some(viewer)) => viewer.admin_team_now().map(|_| Form::default()),
         (Opening::Edit(id), Some(viewer)) => viewer
-            .admin_team()
+            .admin_team_now()
             .and_then(|team| {
                 viewer
                     .block_on(find_in_team(&viewer.state, team.team.id, id))
@@ -169,7 +169,7 @@ fn build_with(cx: &mut App, opening: Opening) -> Entity<CredentialsScreen> {
         && form.is_none()
         && viewer
             .as_ref()
-            .is_some_and(|viewer| viewer.admin_team().is_some())
+            .is_some_and(|viewer| viewer.admin_team_now().is_some())
     {
         ui::show_toast(cx, ui::toast(NOT_FOUND).tone(ui::Variant::Danger));
     }
@@ -715,7 +715,8 @@ impl Render for CredentialsScreen {
             "Credentials",
             "OAuth clients your MCPs sign in with, saved once for the team.",
         );
-        if self.form.as_ref().is_none_or(|form| form.editing.is_some()) {
+        let denied = self.error.as_deref() == Some(ADMIN_REQUIRED);
+        if !denied && self.form.as_ref().is_none_or(|form| form.editing.is_some()) {
             header = header.child(
                 pill("Add OAuth client", Look::Primary, Some("plus"))
                     .attr("data-action", "add-credential")
@@ -726,6 +727,9 @@ impl Render for CredentialsScreen {
         let mut content = div().flex_col().gap(24.).child(header);
         if let Some(error) = &self.error {
             content = content.child(banner(Tone::Critical, error.clone(), None));
+        }
+        if denied {
+            return app_screen(&viewer, "/credentials", title, content);
         }
         let list = if self.rows.is_empty() {
             card().attr("data-section", "credentials").child(
