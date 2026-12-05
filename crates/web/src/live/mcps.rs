@@ -926,7 +926,7 @@ impl Render for McpsScreen {
                 .attr("data-section", "registry")
                 // Fixed columns, as `.table` lays them out: the name and the
                 // endpoint share the rest and cut what does not fit.
-                .child(div().attr("data-table", "mcps").w_full().child(table))
+                .child(scroll_x().child(div().attr("data-table", "mcps").w_full().child(table)))
                 .child(footer),
         );
         app_screen(&viewer, "/mcps", "MCPs", content)
