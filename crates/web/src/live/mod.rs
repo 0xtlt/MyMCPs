@@ -17,7 +17,8 @@
 //!
 //! The other pages are still drawn by `crate::views` (maud): their links
 //! load them as pages. The screens are `/`, `/login`, `/mcps`,
-//! `/credentials`, `/approvals`, `/logs` and `/analytics` (see [`is_screen`]).
+//! `/tokens`, `/credentials`, `/tailnets`, `/approvals`, `/logs` and
+//! `/analytics` (see [`is_screen`]).
 
 pub mod analytics;
 pub mod approvals;
@@ -28,6 +29,8 @@ pub mod home;
 pub mod login;
 pub mod logs;
 pub mod mcps;
+pub mod tailnets;
+pub mod tokens;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,8 +55,8 @@ use crate::views::shell::PageContext;
 
 pub use bridge::Viewer;
 
-/// The paths Prism draws, besides those of one credential or one approval
-/// request ([`is_screen`]). Every other path of a page is a page of its
+/// The paths Prism draws, besides those of one credential, one access token
+/// or one approval request ([`is_screen`]). Every other path of a page is a page of its
 /// own, which a link loads in full.
 pub const SCREENS: &[&str] = &[
     "/",
@@ -64,11 +67,17 @@ pub const SCREENS: &[&str] = &[
     "/approvals",
     "/logs",
     "/analytics",
+    "/tokens",
+    "/tokens/new",
+    "/tokens/install",
+    "/tailnets",
+    "/tailnets/new",
 ];
 
 /// Whether `path` (without its query string) is one of [`SCREENS`], the
-/// form of a credential (`/credentials/{id}/edit`) or the page of an
-/// approval request (`/approvals/{id}`).
+/// form of a credential (`/credentials/{id}/edit`) or of an access token
+/// (`/tokens/{id}/edit`), or the page of an approval request
+/// (`/approvals/{id}`).
 pub fn is_screen(path: &str) -> bool {
     let path = path.split(['?', '#']).next().unwrap_or(path);
     if SCREENS.contains(&path) {
@@ -78,6 +87,7 @@ pub fn is_screen(path: &str) -> bool {
     match segments.as_slice() {
         ["credentials", id, "edit"] => !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
         ["approvals", id] => !id.is_empty(),
+        ["tokens", id, "edit"] => !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
         _ => false,
     }
 }
@@ -104,6 +114,12 @@ pub fn web_app(state: &AppState) -> WebApp {
             .route("/approvals/:id", approvals::build_one)
             .route("/logs", logs::build)
             .route("/analytics", analytics::build)
+            .route("/tokens", tokens::build)
+            .route("/tokens/new", tokens::build_new)
+            .route("/tokens/install", tokens::build_install)
+            .route("/tokens/:id/edit", tokens::build_edit)
+            .route("/tailnets", tailnets::build)
+            .route("/tailnets/new", tailnets::build_new)
             .not_found(chrome::elsewhere)
             .build(cx)
     });
@@ -182,8 +198,20 @@ pub fn routes(state: &AppState) -> FeatureRoutes {
                 "/mcps",
                 prism_route(state).layer(from_fn_with_state(state.clone(), mcps::reopen_editing)),
             )
-            .route("/approvals", prism_route(state)),
+            .route("/approvals", prism_route(state))
+            .route("/tokens", prism_route(state))
+            .route("/tokens/new", prism_route(state))
+            .route("/tokens/install", prism_route(state))
+            .route(
+                "/tokens/{id}/edit",
+                prism_route(state).layer(from_fn_with_state(
+                    state.clone(),
+                    crate::routes::tokens::edit_guard,
+                )),
+            ),
         admin: axum::Router::new()
+            .route("/tailnets", prism_route(state))
+            .route("/tailnets/new", prism_route(state))
             .route("/credentials", prism_route(state))
             .route("/credentials/new", prism_route(state))
             .route(
@@ -248,6 +276,7 @@ pub async fn context_layer(
         page,
         form: FormState::from_session(&session),
         session: session.snapshot(),
+        flashed: session.flashed_values(),
         cookie_header: parts
             .headers
             .get(COOKIE)
@@ -314,6 +343,14 @@ mod tests {
         assert!(is_screen("/approvals/AbCdEf123"));
         assert!(is_screen("/logs?range=7d&logId=3"));
         assert!(is_screen("/analytics"));
+        assert!(is_screen("/tokens?status=inactive&page=2"));
+        assert!(is_screen("/tokens/new"));
+        assert!(is_screen("/tokens/install?client=codex"));
+        assert!(is_screen("/tokens/7/edit"));
+        assert!(is_screen("/tailnets"));
+        assert!(is_screen("/tailnets/new"));
+        assert!(!is_screen("/tokens/x/edit"));
+        assert!(!is_screen("/tokens/7"));
         assert!(!is_screen("/credentials/x/edit"));
         assert!(!is_screen("/approvals/a/b"));
         assert!(!is_screen("/mcps/new"));

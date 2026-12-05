@@ -35,6 +35,9 @@ pub struct Viewer {
     pub form: FormState,
     /// The browser's session as the request carried it.
     pub session: Map<String, Value>,
+    /// What the previous request flashed: read once, by the page request
+    /// (the handshake no longer carries it), such as a token shown once.
+    pub flashed: Map<String, Value>,
     pub cookie_header: Option<String>,
     pub client_ip: String,
     /// Whether the cookies the server sets are `Secure`.
@@ -80,6 +83,32 @@ impl Viewer {
         .ok()
         .flatten()
         .filter(|membership| membership.role.is_admin())
+    }
+
+    /// The person's membership of the team they work in, read again from
+    /// the database, whatever their role: the handshake may be older than a
+    /// change of role or a removal from the team. For what reads or writes
+    /// what a member may see.
+    pub fn team_now(&self) -> Option<Membership> {
+        let user_id = self.user()?.id;
+        let team_id = self.team()?.team.id;
+        self.block_on(mymcps_core::models::Team::membership(
+            &*self.state.core.db,
+            team_id,
+            user_id,
+        ))
+        .ok()
+        .flatten()
+    }
+
+    /// [`page`](Self::page) with the membership of [`team_now`](Self::team_now):
+    /// what a handler the screen calls checks the role against. `None` once
+    /// the person is no longer in the team.
+    pub fn page_now(&self) -> Option<PageContext> {
+        let team = self.team_now()?;
+        let mut page = self.page.clone();
+        page.team = Some(team);
+        Some(page)
     }
 
     /// The UTC offset of the browser (`+02:00`), from the cookie Prism's

@@ -11,6 +11,12 @@ Notable project changes are recorded here in English. Sections are organized by 
   - An OAuth client is added or edited in a panel beside the list. The details of a call open beside the logs.
   - Wide tables scroll sideways instead of squeezing their columns.
   - Addresses, filters and permissions are unchanged: only administrators see Credentials, Logs and Analytics.
+- **Dashboard**: Access tokens and Tailnets are now drawn live too.
+  - A token is created or edited in a panel above the list. A new token is shown once, in a banner with a copy button, and pre-filled in the install panel.
+  - The install panel keeps its choices of client, sign-in method and lazy tool mode in the address, never the token.
+  - Each row's actions are in its ⋯ menu, and revoking or deleting asks first.
+  - The Tailnets list refreshes itself while a tailnet is starting or waits for its sign-in, without reloading the page or emptying the form.
+  - Addresses and permissions are unchanged: every member sees their own tokens, administrators see the team's, and only administrators see Tailnets. Both screens check the role again on every read and every change, so someone who loses it stops seeing what it gave.
 
 ### Fixed
 

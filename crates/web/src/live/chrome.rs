@@ -1519,3 +1519,240 @@ pub fn second(at: mymcps_core::Timestamp, zone: crate::routes::analytics::Zone) 
     crate::routes::analytics::ZonedTime::at(at.as_datetime().timestamp(), zone)
         .format("%d/%m/%Y, %H:%M:%S")
 }
+
+/// One choice of a [`segmented`] control: its label, whether it is the one
+/// chosen, and what choosing it does.
+pub struct Segment {
+    pub key: String,
+    pub label: String,
+    pub chosen: bool,
+    pub on_click: Handler<ClickEvent>,
+}
+
+/// A row of choices on a track, the chosen one raised (`.segmented`): the
+/// views of a list, the way to install a client.
+pub fn segmented(name: &str, label_: &str, segments: Vec<Segment>) -> Div {
+    let mut track = div()
+        .attr("data-segmented", name)
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .self_start()
+        .gap(2.)
+        .h(32.)
+        .p(2.)
+        .rounded(999.)
+        .bg(color::fill_secondary())
+        .accessibility_role(prism::Role::RadioGroup)
+        .accessibility_label(label_.to_string());
+    for segment in segments {
+        let chosen = segment.chosen;
+        track = track.child(
+            div()
+                .attr("data-segment", segment.key)
+                .attr("data-chosen", if chosen { "true" } else { "false" })
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .h(28.)
+                .px(12.)
+                .rounded(999.)
+                .cursor(prism::Cursor::Pointer)
+                .accessibility_role(prism::Role::Radio)
+                .accessibility_checked(chosen)
+                .accessibility_label(segment.label.clone())
+                .when(chosen, |segment| {
+                    segment.bg(color::surface()).shadow(prism::Shadow::new(
+                        0.,
+                        1.,
+                        2.,
+                        rgba(0x0b0f12, 0.12),
+                    ))
+                })
+                .when(!chosen, |segment| {
+                    segment.hover(|s| s.bg(color::fill_secondary_hover()))
+                })
+                .child(
+                    text(segment.label)
+                        .text_size(13.)
+                        .line_height(20.)
+                        .medium()
+                        .nowrap()
+                        .text_color(if chosen {
+                            color::text()
+                        } else {
+                            color::text_secondary()
+                        })
+                        .accessibility_hidden(),
+                )
+                .on_click(segment.on_click),
+        );
+    }
+    track
+}
+
+/// A choice of a form that carries a sentence (`.option-card`): a radio
+/// dot, its title and what it means.
+pub fn option_card(
+    key: &str,
+    title: &str,
+    description: Option<&str>,
+    chosen: bool,
+    on_click: Handler<ClickEvent>,
+) -> Div {
+    div()
+        .attr("data-option", key.to_string())
+        .attr("data-chosen", if chosen { "true" } else { "false" })
+        .flex_row()
+        .items_start()
+        .gap(10.)
+        .flex_1()
+        .min_w(0.)
+        .px(12.)
+        .py(10.)
+        .rounded(12.)
+        .border(1.)
+        .border_color(if chosen {
+            color::border_focus()
+        } else {
+            color::border_control()
+        })
+        .bg(if chosen {
+            color::chip_active()
+        } else {
+            color::surface()
+        })
+        .cursor(prism::Cursor::Pointer)
+        .accessibility_role(prism::Role::Radio)
+        .accessibility_checked(chosen)
+        .accessibility_label(title.to_string())
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .mt(2.)
+                .size(16.)
+                .rounded(999.)
+                .border(1.)
+                .border_color(if chosen {
+                    color::brand()
+                } else {
+                    color::border_control()
+                })
+                .bg(color::input())
+                .accessibility_hidden()
+                .when(chosen, |dot| {
+                    dot.child(div().size(8.).rounded(999.).bg(color::brand()))
+                }),
+        )
+        .child(
+            div()
+                .flex_col()
+                .gap(2.)
+                .flex_1()
+                .min_w(0.)
+                .accessibility_hidden()
+                .child(
+                    text(title.to_string())
+                        .text_size(13.)
+                        .line_height(20.)
+                        .medium()
+                        .text_color(color::text()),
+                )
+                .when_some(description, |card, description| {
+                    card.child(
+                        text(description.to_string())
+                            .text_size(12.)
+                            .line_height(16.)
+                            .text_color(color::text_secondary()),
+                    )
+                }),
+        )
+        .on_click(on_click)
+}
+
+/// A box that is checked or not (`.checkbox`), named for screen readers by
+/// `label_`: the text beside it, when there is one, is its own element.
+pub fn check_box(label_: impl Into<String>, checked: bool, on_click: Handler<ClickEvent>) -> Div {
+    div()
+        .attr("data-checkbox", if checked { "on" } else { "off" })
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(16.)
+        .rounded(4.)
+        .border(1.)
+        .border_color(if checked {
+            color::brand()
+        } else {
+            color::border_control()
+        })
+        .bg(if checked {
+            color::brand()
+        } else {
+            color::input()
+        })
+        .cursor(prism::Cursor::Pointer)
+        .accessibility_role(prism::Role::Checkbox)
+        .accessibility_checked(checked)
+        .accessibility_label(label_.into())
+        .when(checked, |box_| {
+            box_.child(
+                icon("check", 12.)
+                    .text_color(color::on_brand())
+                    .accessibility_hidden(),
+            )
+        })
+        .on_click(on_click)
+}
+
+/// A value to copy, in a mono field with its copy button (`.copy-field`).
+/// `None` for `value` shows `empty` instead, and nothing to copy.
+pub fn copy_field(name: &str, value: Option<&str>, empty: &str, copy_label: &str) -> Div {
+    div()
+        .attr("data-copy-field", name.to_string())
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .min_w(0.)
+        .min_h(40.)
+        .pl(12.)
+        .pr(4.)
+        .py(4.)
+        .rounded(10.)
+        .bg(color::surface_tertiary())
+        .child(match value {
+            Some(value) => text(value.to_string())
+                .attr("data-copy-value", name.to_string())
+                .flex_1()
+                .min_w(0.)
+                .text_size(13.)
+                .line_height(20.)
+                .font_mono()
+                .text_color(color::text()),
+            None => text(empty.to_string())
+                .flex_1()
+                .min_w(0.)
+                .text_size(13.)
+                .line_height(20.)
+                .text_color(color::text_tertiary()),
+        })
+        .child(match value {
+            Some(value) => icon_button("copy", copy_label.to_string())
+                .tooltip(copy_label.to_string())
+                .copy_on_click(value.to_string()),
+            None => icon_button("copy", copy_label.to_string())
+                .accessibility_disabled(true)
+                .opacity(0.5)
+                .tooltip("Set APP_URL to enable public links"),
+        })
+}
+
+/// A sentence whose `backticked` words are identifiers, as plain text.
+pub fn plain_sentence(sentence: &str) -> String {
+    sentence.replace('`', "")
+}

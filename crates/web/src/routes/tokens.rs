@@ -1,17 +1,22 @@
-//! The Access tokens page: the tokens made by hand and the OAuth connections
-//! of MCP clients. (`access_tokens_controller.ts`)
+//! The Access tokens: the tokens made by hand and the OAuth connections of
+//! MCP clients. (`access_tokens_controller.ts`)
+//!
+//! `GET /tokens`, `/tokens/new`, `/tokens/install` and `/tokens/{id}/edit`
+//! are a live screen, `crate::live::tokens`: these are what its forms and
+//! its rows send, and what it reads.
 
 use std::collections::HashMap;
 
 use axum::Router;
-use axum::extract::{FromRequestParts, OriginalUri, Path, State};
-use axum::response::Response;
-use axum::routing::{get, post, put};
+use axum::extract::{FromRequestParts, OriginalUri, Path, Request, State};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{post, put};
 use chrono::{DateTime, Utc};
-use http::header::CACHE_CONTROL;
+use http::header::CONTENT_TYPE;
 use http::request::Parts;
-use http::{HeaderMap, HeaderValue, StatusCode, Uri};
-use mymcps_core::models::{AccessToken, Mcp, ScopeMode, TokenSource};
+use http::{HeaderMap, StatusCode, Uri};
+use mymcps_core::models::{AccessToken, Mcp, ScopeMode, TokenSource, TokenStatus};
 use mymcps_core::{Db, Timestamp};
 use mymcps_gateway::access_token::{self, AccessTokenUpdate, NewAccessToken};
 use serde::Deserialize;
@@ -23,7 +28,7 @@ use crate::error::{AppError, is_fetch};
 use crate::forms::{FormState, refusal};
 use crate::input::Input;
 use crate::redirect::{redirect_back, with_query};
-use crate::respond::{fragment, invalid_form, navigate, page};
+use crate::respond::navigate;
 use crate::routes::FeatureRoutes;
 use crate::session::Session;
 use crate::state::AppState;
@@ -31,27 +36,184 @@ use crate::validators::access_token::{
     ACCESS_TOKEN_PARAMS_VALIDATOR, CREATE_ACCESS_TOKEN_VALIDATOR, DELETE_ACCESS_TOKENS_VALIDATOR,
     TOKEN_PAGE_VALIDATOR, TOKEN_STATUS_VALIDATOR, UPDATE_ACCESS_TOKEN_VALIDATOR,
 };
-use crate::validators::session::FLASHED_TEXT_VALIDATOR;
 use crate::views::shell::PageContext;
-use crate::views::tokens::{
-    Counts, ListView, OpenDialog, ROWS_PER_PAGE, StatusFilter, TokenRow, TokensPage, create_form,
-    edit_form, tokens_page,
-};
+
+/// How many tokens one page of the list shows.
+pub const ROWS_PER_PAGE: usize = 25;
+
+/// Which tokens the list shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatusFilter {
+    #[default]
+    All,
+    Active,
+    /// Expired and revoked: the tokens that can be deleted.
+    Inactive,
+}
+
+impl StatusFilter {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("active") => Self::Active,
+            Some("inactive") => Self::Inactive,
+            _ => Self::All,
+        }
+    }
+
+    /// Its value in the query string, `None` for the default.
+    pub fn key(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Active => Some("active"),
+            Self::Inactive => Some("inactive"),
+        }
+    }
+
+    pub fn shows(self, row: &TokenRow) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active => row.is_active(),
+            Self::Inactive => !row.is_active(),
+        }
+    }
+}
+
+/// The part of the list a request asks for. Its query string travels with
+/// the addresses of the screen, so that an action comes back to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ListView {
+    pub status: StatusFilter,
+    /// From 1.
+    pub page: usize,
+}
+
+impl ListView {
+    /// The pairs of its query string, without what is the default.
+    pub fn pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        if let Some(status) = self.status.key() {
+            pairs.push(("status", status.to_string()));
+        }
+        if self.page > 1 {
+            pairs.push(("page", self.page.to_string()));
+        }
+        pairs
+    }
+
+    /// `status=inactive&page=2`, without what is the default.
+    pub fn query(&self) -> String {
+        self.pairs()
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
+    /// `path` with the view's query string after it.
+    pub fn url(&self, path: &str) -> String {
+        let query = self.query();
+        let separator = if path.contains('?') { '&' } else { '?' };
+        if query.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}{separator}{query}")
+        }
+    }
+}
+
+/// A token of the list with the MCPs it is limited to, and where it stands
+/// at the time it is read.
+#[derive(Debug, Clone)]
+pub struct TokenRow {
+    pub token: AccessToken,
+    pub mcp_ids: Vec<i64>,
+    pub status: TokenStatus,
+    /// The status as its badge says it: an active token that ends within a
+    /// week is "Expiring", as on Home.
+    pub state: crate::routes::home::TokenState,
+}
+
+impl TokenRow {
+    pub fn new(token: AccessToken, mcp_ids: Vec<i64>, now: Timestamp) -> Self {
+        Self {
+            status: token.status_at(now),
+            state: crate::routes::home::token_state(&token, now),
+            token,
+            mcp_ids,
+        }
+    }
+
+    pub fn is_manual(&self) -> bool {
+        self.token.source == TokenSource::Manual
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.status.is_active()
+    }
+
+    /// A token, or an OAuth connection, can be revoked while it works.
+    pub fn can_revoke(&self) -> bool {
+        self.is_active()
+    }
+
+    /// An OAuth connection that was allowed to manage MCPs, while it works.
+    pub fn manages_mcps(&self) -> bool {
+        access_token::grants_mcp_management(&self.token)
+    }
+
+    /// The permission to manage MCPs can be taken off while the connection works.
+    pub fn can_remove_mcp_management(&self) -> bool {
+        self.manages_mcps() && self.is_active()
+    }
+
+    /// Expired and revoked tokens: the ones nothing can use any more.
+    pub fn can_delete(&self) -> bool {
+        !self.is_active()
+    }
+
+    /// Only manual tokens that are not revoked: the secret is never rotated.
+    pub fn can_edit(&self) -> bool {
+        self.is_manual() && self.status != TokenStatus::Revoked
+    }
+
+    /// When the token, or the OAuth connection, stops working: the date its
+    /// badge goes by.
+    pub fn display_expires_at(&self) -> Option<Timestamp> {
+        self.token.connection_expires_at()
+    }
+
+    pub fn scope_label(&self) -> String {
+        if self.token.scope_mode == ScopeMode::All {
+            return "All MCPs".to_string();
+        }
+        let count = self.mcp_ids.len();
+        format!("{count} MCP{}", if count == 1 { "" } else { "s" })
+    }
+
+    pub fn source_label(&self) -> &'static str {
+        if self.is_manual() { "Manual" } else { "OAuth" }
+    }
+
+    /// The prefix of the token: what tells it apart, never the secret.
+    pub fn identifier(&self) -> String {
+        format!("{}…", self.token.token_prefix)
+    }
+}
 
 /// Session key of the token the previous request created, shown once.
-const CREATED_PLAINTEXT_KEY: &str = "createdPlaintext";
+pub const CREATED_PLAINTEXT_KEY: &str = "createdPlaintext";
 
 const TOKEN_NOT_FOUND: &str = "Token not found";
 const UNKNOWN_MCPS: &str = "One or more selected MCPs do not exist";
 
+/// The fields of the token form, in the order it shows them.
+pub const FIELDS: [&str; 4] = ["name", "scopeMode", "mcpIds", "expiresAt"];
+
 pub fn routes() -> FeatureRoutes {
     FeatureRoutes {
         signed_in: Router::new()
-            .route("/tokens", get(index).post(store).delete(destroy))
-            .route("/tokens/new", get(new))
-            .route("/tokens/install", get(install))
+            .route("/tokens", post(store).delete(destroy))
             .route("/tokens/{id}", put(update))
-            .route("/tokens/{id}/edit", get(edit))
             .route("/tokens/{id}/revoke", post(revoke))
             .route(
                 "/tokens/{id}/remove-mcp-management",
@@ -75,18 +237,9 @@ fn forwarded_index(uri: &Uri) -> String {
     with_query("/tokens", Some(&kept.join("&")))
 }
 
-/// The page lists identifiers and, once, shows a token in full: the browser
-/// keeps no copy of it, neither on disk nor for its back button.
-fn no_store(mut response: Response) -> Response {
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-}
-
 /// The part of the list the query string asks for. A value that is not one
 /// of the choices asks for the default.
-fn list_view(input: &Map<String, Value>) -> ListView {
+pub fn list_view(input: &Map<String, Value>) -> ListView {
     let status = TOKEN_STATUS_VALIDATOR.validate(input.get("status")).ok();
     let page = TOKEN_PAGE_VALIDATOR
         .validate(input.get("page"))
@@ -121,7 +274,7 @@ pub struct TokenScope {
 
 impl TokenScope {
     /// The scope of the person a page is drawn for.
-    fn of(context: &PageContext) -> Result<Self, AppError> {
+    pub fn of(context: &PageContext) -> Result<Self, AppError> {
         match (&context.user, &context.team) {
             (Some(user), Some(team)) => Ok(Self {
                 team_id: team.team.id,
@@ -132,7 +285,11 @@ impl TokenScope {
         }
     }
 
-    fn holds(&self, token: &AccessToken) -> bool {
+    pub fn team_id(&self) -> i64 {
+        self.team_id
+    }
+
+    pub fn holds(&self, token: &AccessToken) -> bool {
         token.team_id == self.team_id && (self.admin || token.created_by == self.user_id)
     }
 
@@ -166,7 +323,7 @@ impl<S: Send + Sync> FromRequestParts<S> for TokenScope {
 }
 
 /// The token a route names, when this scope holds it.
-async fn find_token(
+pub async fn find_token(
     db: &Db,
     scope: TokenScope,
     id: Option<i64>,
@@ -179,26 +336,15 @@ async fn find_token(
 }
 
 /// The MCPs of the team, which a token can be limited to.
-async fn load_mcps(db: &Db, scope: TokenScope) -> Result<Vec<Mcp>, sqlx::Error> {
+pub async fn load_mcps(db: &Db, scope: TokenScope) -> Result<Vec<Mcp>, sqlx::Error> {
     sqlx::query_as("select * from `mcps` where `team_id` = ? order by `name` asc")
         .bind(scope.team_id)
         .fetch_all(&**db)
         .await
 }
 
-async fn mcp_ids_of(db: &Db, token_id: i64) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar(
-        "select `mcps`.`id` from `mcps` \
-         inner join `access_token_mcps` on `mcps`.`id` = `access_token_mcps`.`mcp_id` \
-         where `access_token_mcps`.`access_token_id` = ? order by `mcps`.`id` asc",
-    )
-    .bind(token_id)
-    .fetch_all(&**db)
-    .await
-}
-
 /// Every token of the scope, newest first, with the MCPs it is limited to.
-async fn load_rows(
+pub async fn load_rows(
     db: &Db,
     scope: TokenScope,
     now: Timestamp,
@@ -247,126 +393,8 @@ async fn all_mcps_exist(db: &Db, scope: TokenScope, mcp_ids: &[i64]) -> Result<b
     Ok(usize::try_from(existing).is_ok_and(|existing| existing == mcp_ids.len()))
 }
 
-/// The dialog a URL of the page names.
-enum Open {
-    None,
-    Create,
-    Install,
-    Edit(i64),
-}
-
-async fn render(
-    state: &AppState,
-    mut context: PageContext,
-    session: &Session,
-    scope: TokenScope,
-    input: &Map<String, Value>,
-    open: Open,
-) -> Result<Response, AppError> {
-    let db = &state.core.db;
-    let rows = load_rows(db, scope, Timestamp::now()).await?;
-    let mcps = load_mcps(db, scope).await?;
-
-    let counts = Counts {
-        all: rows.len(),
-        active: rows.iter().filter(|row| row.is_active()).count(),
-        inactive: rows.iter().filter(|row| !row.is_active()).count(),
-    };
-    let deletable_ids: Vec<i64> = rows
-        .iter()
-        .filter(|row| row.can_delete())
-        .map(|row| row.token.id)
-        .collect();
-
-    let mut view = list_view(input);
-    let in_view: Vec<&TokenRow> = rows.iter().filter(|row| view.status.shows(row)).collect();
-    let total = in_view.len();
-    // A page past the end, such as the last one after its tokens were deleted.
-    view.page = view.page.min(total.div_ceil(ROWS_PER_PAGE).max(1));
-    let shown: Vec<TokenRow> = in_view
-        .into_iter()
-        .skip((view.page - 1) * ROWS_PER_PAGE)
-        .take(ROWS_PER_PAGE)
-        .cloned()
-        .collect();
-
-    let created_plaintext = FLASHED_TEXT_VALIDATOR
-        .validate_as::<String>(session.flashed(CREATED_PLAINTEXT_KEY).as_ref())
-        .ok();
-    // The sentence that announces the token stays next to it, in a banner:
-    // it is not shown a second time as a toast.
-    let created_message = match created_plaintext {
-        Some(_) => context.flash_success.take(),
-        None => None,
-    };
-    let gateway_url = state
-        .core
-        .config
-        .public_oauth_app_url()
-        .map(|app_url| format!("{app_url}/mcp"));
-    let editing = match open {
-        Open::Edit(id) => rows.iter().find(|row| row.token.id == id),
-        _ => None,
-    };
-
-    let markup = tokens_page(
-        &context,
-        &TokensPage {
-            view,
-            rows: &shown,
-            total,
-            counts,
-            deletable_ids: &deletable_ids,
-            mcps: &mcps,
-            gateway_url: gateway_url.as_deref(),
-            created_plaintext: created_plaintext.as_deref(),
-            created_message: created_message.as_deref(),
-            open: match (open, editing) {
-                (Open::Create, _) => OpenDialog::Create,
-                (Open::Install, _) => OpenDialog::Install,
-                (Open::Edit(_), Some(row)) => OpenDialog::Edit(row),
-                _ => OpenDialog::None,
-            },
-        },
-    );
-    Ok(no_store(page(markup)))
-}
-
-/// `GET /tokens`
-pub async fn index(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    scope: TokenScope,
-    Input(input): Input,
-) -> Result<Response, AppError> {
-    render(&state, context, &session, scope, &input, Open::None).await
-}
-
-/// `GET /tokens/new`: the page with the create dialog open.
-pub async fn new(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    scope: TokenScope,
-    Input(input): Input,
-) -> Result<Response, AppError> {
-    render(&state, context, &session, scope, &input, Open::Create).await
-}
-
-/// `GET /tokens/install`: the page with the install dialog open.
-pub async fn install(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    scope: TokenScope,
-    Input(input): Input,
-) -> Result<Response, AppError> {
-    render(&state, context, &session, scope, &input, Open::Install).await
-}
-
 /// Why a token cannot be edited, if it cannot.
-fn edit_refusal(token: &AccessToken) -> Option<&'static str> {
+pub fn edit_refusal(token: &AccessToken) -> Option<&'static str> {
     if token.is_revoked() {
         return Some("Revoked tokens cannot be edited");
     }
@@ -376,47 +404,73 @@ fn edit_refusal(token: &AccessToken) -> Option<&'static str> {
     None
 }
 
-/// `GET /tokens/{id}/edit`: the form of the edit dialog for the page's
-/// script, and the page with that dialog open for a plain request.
-pub async fn edit(
+/// `GET /tokens/{id}/edit` of a token the person may not edit (another's,
+/// one that does not exist, a revoked one, an OAuth connection) goes back to
+/// the list with why, as the page did.
+pub async fn edit_guard(
     State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    scope: TokenScope,
-    headers: HeaderMap,
     Path(id): Path<String>,
-    Input(input): Input,
-) -> Result<Response, AppError> {
-    let db = &state.core.db;
-    let view = list_view(&input);
-    let token = find_token(db, scope, token_id(&id)).await?;
+    request: Request,
+    next: Next,
+) -> Response {
+    let (mut parts, body) = request.into_parts();
+    let headers = parts.headers.clone();
+    let session = parts
+        .extensions
+        .get::<Session>()
+        .cloned()
+        .unwrap_or_default();
+    let input: Map<String, Value> = parts
+        .uri
+        .query()
+        .map(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .map(|(name, value)| (name.into_owned(), Value::String(value.into_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let scope = match TokenScope::from_request_parts(&mut parts, &()).await {
+        Ok(scope) => scope,
+        Err(error) => return error.into_response(),
+    };
+    let token = match find_token(&state.core.db, scope, token_id(&id)).await {
+        Ok(token) => token,
+        Err(error) => return AppError::from(error).into_response(),
+    };
     let reason = match &token {
         Some(token) => edit_refusal(token),
         None => Some(TOKEN_NOT_FOUND),
     };
-    let (Some(token), None) = (token, reason) else {
-        session.flash("error", reason.unwrap_or(TOKEN_NOT_FOUND));
-        return Ok(navigate(&headers, &view.url("/tokens")));
-    };
-
-    if !is_fetch(&headers) {
-        return render(
-            &state,
-            context,
-            &session,
-            scope,
-            &input,
-            Open::Edit(token.id),
-        )
-        .await;
+    match reason {
+        None => next.run(Request::from_parts(parts, body)).await,
+        Some(reason) => {
+            session.flash("error", reason);
+            navigate(&headers, &list_view(&input).url("/tokens"))
+        }
     }
-    let ids = mcp_ids_of(db, token.id).await?;
-    let row = TokenRow::new(token, ids, Timestamp::now());
-    let mcps = load_mcps(db, scope).await?;
-    Ok(no_store(fragment(
-        StatusCode::OK,
-        edit_form(&context, &view, &row, &FormState::default(), &mcps),
-    )))
+}
+
+/// A refused form. The live screen asks as a script does, and gets the
+/// messages by field; a plain post goes back where it came from with the
+/// first one.
+fn refused(session: &Session, headers: &HeaderMap, form: &FormState) -> Response {
+    let first = form.first_error().unwrap_or_default().to_string();
+    if is_fetch(headers) {
+        let by_field: Map<String, Value> = form
+            .errors()
+            .iter()
+            .rev()
+            .map(|(field, message)| (field.clone(), Value::String(message.clone())))
+            .collect();
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            [(CONTENT_TYPE, "application/json; charset=utf-8")],
+            json!({ "message": first, "errors": by_field }).to_string(),
+        )
+            .into_response();
+    }
+    session.flash("error", &first);
+    redirect_back(headers, "/tokens")
 }
 
 #[derive(Deserialize)]
@@ -446,14 +500,7 @@ pub async fn store(
             Ok(payload) => payload,
             Err(error) => {
                 let form = FormState::new(&refusal(error)?, &input);
-                let mcps = load_mcps(db, scope).await?;
-                return Ok(invalid_form(
-                    &headers,
-                    &session,
-                    create_form(&context, &form, &mcps),
-                    form.first_error().unwrap_or_default(),
-                    "/tokens",
-                ));
+                return Ok(refused(&session, &headers, &form));
             }
         };
     let mcp_ids = payload.mcp_ids.unwrap_or_default();
@@ -531,16 +578,7 @@ pub async fn update(
             Ok(payload) => payload,
             Err(error) => {
                 let form = FormState::new(&refusal(error)?, &input);
-                let ids = mcp_ids_of(db, token.id).await?;
-                let row = TokenRow::new(token, ids, Timestamp::now());
-                let mcps = load_mcps(db, scope).await?;
-                return Ok(invalid_form(
-                    &headers,
-                    &session,
-                    edit_form(&context, &list_view(&input), &row, &form, &mcps),
-                    form.first_error().unwrap_or_default(),
-                    "/tokens",
-                ));
+                return Ok(refused(&session, &headers, &form));
             }
         };
     let mcp_ids = payload.mcp_ids.unwrap_or_default();
@@ -743,6 +781,29 @@ mod tests {
             index("/tokens/4/revoke?status=active"),
             "/tokens?status=active"
         );
+    }
+
+    #[test]
+    fn a_view_names_itself_in_links() {
+        let all = ListView {
+            status: StatusFilter::All,
+            page: 1,
+        };
+        assert_eq!(all.url("/tokens"), "/tokens");
+        assert_eq!(all.url("/tokens?_method=DELETE"), "/tokens?_method=DELETE");
+
+        let inactive = ListView {
+            status: StatusFilter::Inactive,
+            page: 3,
+        };
+        assert_eq!(inactive.query(), "status=inactive&page=3");
+        assert_eq!(
+            inactive.url("/tokens/4/edit"),
+            "/tokens/4/edit?status=inactive&page=3"
+        );
+        assert_eq!(StatusFilter::parse(Some("active")), StatusFilter::Active);
+        assert_eq!(StatusFilter::parse(Some("other")), StatusFilter::All);
+        assert_eq!(StatusFilter::parse(None), StatusFilter::All);
     }
 
     #[test]

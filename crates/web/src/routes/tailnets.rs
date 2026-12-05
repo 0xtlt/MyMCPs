@@ -1,28 +1,34 @@
-//! The Tailnets page: the Tailscale networks a team connects, for its HTTP
-//! MCPs to reach devices that only answer inside them. For the owners and
+//! The Tailnets: the Tailscale networks a team connects, for its HTTP MCPs
+//! to reach devices that only answer inside them. For the owners and
 //! administrators of the team, as the MCPs they are chosen on.
+//!
+//! `GET /tailnets` and `/tailnets/new` are a live screen,
+//! `crate::live::tailnets`: these are what its form and its rows send, and
+//! what it reads.
 
 use std::collections::{BTreeMap, HashMap};
 
 use axum::Router;
 use axum::extract::{OriginalUri, Path, State};
-use axum::response::Response;
-use axum::routing::{delete, get, post};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, post};
 use futures::future::join_all;
-use http::HeaderMap;
+use http::header::CONTENT_TYPE;
+use http::{HeaderMap, StatusCode};
+use mymcps_core::config::TailnetControl;
 use mymcps_core::models::{Mcp, Tailnet};
 use mymcps_core::redaction::sanitize_diagnostic_with;
 use mymcps_net::parse_http_url;
 use mymcps_tailnet::{ConnectOptions, TailnetState};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::auth::CurrentUser;
-use crate::error::AppError;
+use crate::error::{AppError, is_fetch};
 use crate::forms::refusal;
 use crate::input::Input;
-use crate::redirect::with_query;
-use crate::respond::{invalid_form, navigate, page};
+use crate::redirect::{redirect_back, with_query};
+use crate::respond::navigate;
 use crate::routes::FeatureRoutes;
 use crate::session::Session;
 use crate::state::AppState;
@@ -30,10 +36,59 @@ use crate::validators::tailnet::{
     SignInMethod, TailnetPayload, create_tailnet_validator, tailnet_id,
 };
 use crate::views::shell::PageContext;
-use crate::views::tailnets::{
-    ConnectForm, ControlField, FORM_ERROR, TailnetRow, TailnetsPage, can_sign_in_again,
-    connect_fragment, tailnets_page,
-};
+
+/// What the list shows of a tailnet.
+#[derive(Debug, Clone)]
+pub struct TailnetRow {
+    pub id: i64,
+    pub name: String,
+    /// The control server of a Headscale. `None` for Tailscale's own.
+    pub control_url: Option<String>,
+    /// Where it stands. `None` when the server runs no tailnets.
+    pub state: Option<TailnetState>,
+    /// The MCPs that reach their upstream through it, by name.
+    pub mcps: Vec<String>,
+}
+
+/// Whether a tailnet in this state may be signed in again: any that is not
+/// connected and does not wait for an admin. A link that is shown may have
+/// expired, which nothing tells from here: it does not hide the action.
+pub fn can_sign_in_again(state: &TailnetState) -> bool {
+    !matches!(
+        state,
+        TailnetState::Running { .. } | TailnetState::NeedsMachineAuth
+    )
+}
+
+/// What the form offers for the control server, which the operator decides
+/// (`TAILNET_CONTROL_URLS`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ControlField {
+    /// Tailscale's own is the only one: no field.
+    #[default]
+    Hidden,
+    /// Any `http(s)` address: a text field.
+    Free,
+    /// The origins the operator named: a choice, Tailscale first.
+    Choice(Vec<String>),
+}
+
+impl ControlField {
+    pub fn of(control: &TailnetControl) -> Self {
+        match control {
+            TailnetControl::Official => Self::Hidden,
+            TailnetControl::Any => Self::Free,
+            TailnetControl::Origins(origins) => Self::Choice(origins.clone()),
+        }
+    }
+
+    pub fn is_shown(&self) -> bool {
+        *self != Self::Hidden
+    }
+}
+
+/// The name of the "field" that holds what is wrong with the form as a whole.
+pub const FORM_ERROR: &str = "form";
 
 /// How many tailnets a team connects. Each one is a `tailscaled` process.
 pub const MAX_TAILNETS_PER_TEAM: usize = 5;
@@ -53,8 +108,7 @@ pub fn routes() -> FeatureRoutes {
         // team. The sign-in link of a node is a way to put a device in the
         // tailnet, which no member needs.
         admin: Router::new()
-            .route("/tailnets", get(index).post(store))
-            .route("/tailnets/new", get(new))
+            .route("/tailnets", post(store))
             .route("/tailnets/{id}", delete(destroy))
             .route("/tailnets/{id}/sign-in", post(sign_in_again)),
         ..Default::default()
@@ -85,7 +139,7 @@ async fn state_of(state: &AppState, tailnet: &Tailnet) -> Option<TailnetState> {
 }
 
 /// The tailnets of a team as the list shows them.
-async fn rows(state: &AppState, team_id: i64) -> Result<Vec<TailnetRow>, sqlx::Error> {
+pub async fn rows(state: &AppState, team_id: i64) -> Result<Vec<TailnetRow>, sqlx::Error> {
     let tailnets = Tailnet::of_team(&*state.core.db, team_id).await?;
     let used: Vec<(i64, String)> = sqlx::query_as(
         "select `tailnet_id`, `name` from `mcps` \
@@ -112,47 +166,20 @@ async fn rows(state: &AppState, team_id: i64) -> Result<Vec<TailnetRow>, sqlx::E
         .collect())
 }
 
-async fn tailnets_response(
-    state: &AppState,
-    context: &PageContext,
-    open: Option<&ConnectForm>,
-) -> Result<Response, AppError> {
-    let team = context.current_team()?;
-    let rows = rows(state, team.id()).await?;
-    let markup = tailnets_page(
-        context,
-        &TailnetsPage {
-            at_limit: rows.len() >= MAX_TAILNETS_PER_TEAM,
-            limit: MAX_TAILNETS_PER_TEAM,
-            enabled: state.upstream.tailnets().is_some(),
-            rows: &rows,
-            open,
-            control: ControlField::of(&state.core.config.tailnet_control),
-        },
-    );
-    Ok(page(markup))
-}
-
-/// `GET /tailnets`
-pub async fn index(
-    State(state): State<AppState>,
-    context: PageContext,
-) -> Result<Response, AppError> {
-    tailnets_response(&state, &context, None).await
-}
-
-/// `GET /tailnets/new`: the list with the dialog that connects a tailnet open.
-pub async fn new(
-    State(state): State<AppState>,
-    context: PageContext,
-) -> Result<Response, AppError> {
-    let form = ConnectForm::default().with_control(control_field(&state));
-    tailnets_response(&state, &context, Some(&form)).await
-}
-
-/// What the Connect dialog offers for the control server.
-fn control_field(state: &AppState) -> ControlField {
+/// What the form offers for the control server.
+pub fn control_field(state: &AppState) -> ControlField {
     ControlField::of(&state.core.config.tailnet_control)
+}
+
+/// Signed in and administering the team, or refused: the routes sit behind
+/// the admin layer, and the live screen calls them directly.
+fn require_admin(context: &PageContext) -> Result<(), AppError> {
+    context.current_team()?;
+    if context.is_team_admin() {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden)
+    }
 }
 
 /// The name this server has in a tailnet: the same for the same name, and
@@ -163,67 +190,52 @@ pub fn hostname_for(name: &str) -> String {
     hostname.trim_end_matches('-').to_string()
 }
 
-/// A refused form: the dialog again for the page's script, the first error
-/// as a message for a plain post.
+/// A refused form. The live screen asks as a script does, and gets the
+/// messages by field and what may be shown again of what was sent (never
+/// the key, nor a secret typed into the address); a plain post goes back
+/// where it came from with the first message.
 fn refused(
-    context: &PageContext,
     session: &Session,
     headers: &HeaderMap,
-    form: ConnectForm,
-) -> Response {
-    let message = form.first_error().unwrap_or_default().to_string();
-    invalid_form(
-        headers,
-        session,
-        connect_fragment(context, &form),
-        &message,
-        "/tailnets",
-    )
-}
-
-/// A refusal that belongs to no field.
-fn refused_form(
-    state: &AppState,
-    context: &PageContext,
-    session: &Session,
-    headers: &HeaderMap,
-    input: &serde_json::Map<String, Value>,
-    message: &str,
-) -> Response {
-    refused(
-        context,
-        session,
-        headers,
-        form_of(
-            state,
-            input,
-            vec![(FORM_ERROR.to_string(), message.to_string())],
-        ),
-    )
-}
-
-/// The form as it was sent, without its key.
-fn form_of(
-    state: &AppState,
-    input: &serde_json::Map<String, Value>,
+    input: &Map<String, Value>,
     errors: Vec<(String, String)>,
-) -> ConnectForm {
+) -> Response {
+    let first = errors
+        .first()
+        .map(|(_, message)| message.clone())
+        .unwrap_or_default();
+    if !is_fetch(headers) {
+        session.flash("error", &first);
+        return redirect_back(headers, "/tailnets");
+    }
+    let mut by_field = Map::new();
+    for (field, message) in errors {
+        by_field.entry(field).or_insert(Value::String(message));
+    }
     let text = |field: &str| match input.get(field) {
         Some(Value::String(text)) => text.clone(),
         _ => String::new(),
     };
-    let method = match text("method").as_str() {
-        "key" => SignInMethod::Key,
-        _ => SignInMethod::Link,
-    };
-    // A secret typed into the address is not sent back to the page.
     let control_url = text("controlUrl");
     let control_url = match Url::parse(&control_url) {
         Ok(url) if !url.username().is_empty() || url.password().is_some() => String::new(),
         _ => control_url,
     };
-    ConnectForm::refused(&text("name"), method, &control_url, errors)
-        .with_control(control_field(state))
+    let method = match text("method").as_str() {
+        "key" => "key",
+        _ => "link",
+    };
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        [(CONTENT_TYPE, "application/json; charset=utf-8")],
+        json!({
+            "message": first,
+            "errors": by_field,
+            "old": { "name": text("name"), "method": method, "controlUrl": control_url },
+        })
+        .to_string(),
+    )
+        .into_response()
 }
 
 /// What a person is told of tailscaled failing: its words, without the key
@@ -259,16 +271,18 @@ pub async fn store(
     headers: HeaderMap,
     Input(input): Input,
 ) -> Result<Response, AppError> {
+    require_admin(&context)?;
     let team = context.current_team()?;
-    let Some(tailnets) = state.upstream.tailnets() else {
-        return Ok(refused_form(
-            &state,
-            &context,
+    let refuse = |field: &str, message: &str| {
+        refused(
             &session,
             &headers,
             &input,
-            TAILSCALE_OFF,
-        ));
+            vec![(field.to_string(), message.to_string())],
+        )
+    };
+    let Some(tailnets) = state.upstream.tailnets() else {
+        return Ok(refuse(FORM_ERROR, TAILSCALE_OFF));
     };
     let validator = create_tailnet_validator(&state.core.config.tailnet_control);
     let payload: TailnetPayload = match validator.validate_as(&Value::Object(input.clone())) {
@@ -280,12 +294,7 @@ pub async fn store(
                 .iter()
                 .map(|message| (message.field.clone(), message.message.clone()))
                 .collect();
-            return Ok(refused(
-                &context,
-                &session,
-                &headers,
-                form_of(&state, &input, errors),
-            ));
+            return Ok(refused(&session, &headers, &input, errors));
         }
     };
     // The key is only read for the method that uses it.
@@ -297,28 +306,12 @@ pub async fn store(
         .control_url
         .as_deref()
         .and_then(|url| parse_http_url(url, "Control server URL").ok());
-    let field_error = |field: &str, message: &str| {
-        refused(
-            &context,
-            &session,
-            &headers,
-            form_of(
-                &state,
-                &input,
-                vec![(field.to_string(), message.to_string())],
-            ),
-        )
-    };
 
     let db = &*state.core.db;
     let existing = Tailnet::of_team(db, team.id()).await?;
     if existing.len() >= MAX_TAILNETS_PER_TEAM {
-        return Ok(refused_form(
-            &state,
-            &context,
-            &session,
-            &headers,
-            &input,
+        return Ok(refuse(
+            FORM_ERROR,
             &format!("A team can connect up to {MAX_TAILNETS_PER_TEAM} tailnets"),
         ));
     }
@@ -326,7 +319,7 @@ pub async fn store(
         .iter()
         .any(|tailnet| tailnet.name.eq_ignore_ascii_case(&payload.name))
     {
-        return Ok(field_error(
+        return Ok(refuse(
             "name",
             "This team already has a tailnet with this name",
         ));
@@ -345,7 +338,7 @@ pub async fn store(
             .as_database_error()
             .is_some_and(|error| error.is_unique_violation())
         {
-            return Ok(field_error(
+            return Ok(refuse(
                 "name",
                 "This team already has a tailnet with this name",
             ));
@@ -357,12 +350,8 @@ pub async fn store(
     // holds more than its limit.
     if Tailnet::count_in_team(db, team.id()).await? > MAX_TAILNETS_PER_TEAM as i64 {
         abandon(&state, &tailnet).await;
-        return Ok(refused_form(
-            &state,
-            &context,
-            &session,
-            &headers,
-            &input,
+        return Ok(refuse(
+            FORM_ERROR,
             &format!("A team can connect up to {MAX_TAILNETS_PER_TEAM} tailnets"),
         ));
     }
@@ -391,14 +380,7 @@ pub async fn store(
             "could not connect a tailnet: {message}"
         );
         abandon(&state, &tailnet).await;
-        return Ok(refused_form(
-            &state,
-            &context,
-            &session,
-            &headers,
-            &input,
-            &format!("Could not connect: {message}"),
-        ));
+        return Ok(refuse(FORM_ERROR, &format!("Could not connect: {message}")));
     }
 
     session.flash(
@@ -434,6 +416,7 @@ pub async fn destroy(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
+    require_admin(&context)?;
     let team = context.current_team()?;
     let refuse = |message: &str| {
         session.flash("error", message);
@@ -502,6 +485,7 @@ pub async fn sign_in_again(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
+    require_admin(&context)?;
     let team = context.current_team()?;
     let back = |kind: &str, message: &str| {
         session.flash(kind, message);
