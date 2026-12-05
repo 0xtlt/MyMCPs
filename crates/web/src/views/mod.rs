@@ -1,13 +1,9 @@
 //! Server-rendered HTML. Each feature has a module here; they share the
 //! page shell and the icons. The markup follows `docs/design-system.md`.
 
-pub mod analytics;
-pub mod approvals;
 pub mod backup;
 pub mod charts;
-pub mod credentials;
 pub mod icon;
-pub mod logs;
 pub mod mcp_tools;
 pub mod mcps;
 pub mod shell;

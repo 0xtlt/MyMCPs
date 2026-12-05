@@ -8,43 +8,34 @@
 
 use std::sync::LazyLock;
 
-use axum::Router;
-use axum::extract::State;
-use axum::response::Response;
-use axum::routing::get;
+use axum::extract::{Request, State};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use chrono::{
     DateTime, Duration, NaiveDate, NaiveDateTime, Offset, TimeZone, Timelike, Utc, Weekday,
 };
 use chrono_tz::Tz;
-use http::{HeaderMap, StatusCode};
+use http::HeaderMap;
 use mymcps_core::Timestamp;
 use mymcps_core::models::McpLogLevel;
 use mymcps_gateway::validators::mcp_call_log::ANALYTICS_QUERY;
 use mymcps_vine as vine;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sqlx::sqlite::SqliteExecutor;
 
-use crate::auth::CurrentTeam;
 use crate::error::AppError;
 use crate::forms::{FormState, refusal};
-use crate::input::Input;
+use crate::input::parse_query;
 use crate::redirect::redirect_back;
-use crate::respond::{fragment, navigate, page, page_with_status};
-use crate::routes::FeatureRoutes;
+use crate::respond::navigate;
 use crate::routes::logs::link;
 use crate::session::Session;
 use crate::state::AppState;
-use crate::views::analytics::{analytics_page, custom_range_form};
 use crate::views::charts::LinePoint;
-use crate::views::shell::PageContext;
 
-pub fn routes() -> FeatureRoutes {
-    FeatureRoutes {
-        admin: Router::new().route("/analytics", get(index)),
-        ..Default::default()
-    }
-}
+// `GET /analytics` is a live screen, `crate::live::analytics`, drawn from
+// [`load`] once [`guard`] has read its address.
 
 // ------------------------------------------------------------- time zones
 
@@ -784,7 +775,7 @@ pub struct CustomRangeFields {
 
 impl CustomRangeFields {
     /// The fields showing a period.
-    fn of(start: &ZonedTime, end: &ZonedTime) -> Self {
+    pub fn of(start: &ZonedTime, end: &ZonedTime) -> Self {
         Self {
             start_date: Some(start.format("%Y-%m-%d")),
             start_time: Some(start.format("%H:%M")),
@@ -877,7 +868,7 @@ fn custom_range(
 
 // --------------------------------------------------------------- the page
 
-/// What the Analytics page shows.
+/// What the Analytics screen (`crate::live::analytics`) shows.
 #[derive(Debug, Clone)]
 pub struct Analytics {
     pub config: RangeConfig,
@@ -892,10 +883,10 @@ pub struct Analytics {
     pub top_mcps: Vec<Breakdown>,
     pub top_tools: Vec<Breakdown>,
     pub top_tokens: Vec<Breakdown>,
-    /// The custom range dialog: its fields, and why they were refused.
+    /// The custom range form: its fields, and why they were refused.
     pub custom: CustomRangeFields,
     pub custom_error: Option<&'static str>,
-    /// Whether the page opens on the dialog: a custom range was asked for
+    /// Whether the page opens on the form: a custom range was asked for
     /// and there is none yet, or the one that was typed is refused.
     pub custom_open: bool,
 }
@@ -910,7 +901,7 @@ struct AnalyticsQuery {
 }
 
 /// The address of a custom range: its two instants, in UTC.
-fn custom_range_address(time_zone: &str, start: &ZonedTime, end: &ZonedTime) -> String {
+pub fn custom_range_address(time_zone: &str, start: &ZonedTime, end: &ZonedTime) -> String {
     link(
         "/analytics",
         &[
@@ -922,105 +913,123 @@ fn custom_range_address(time_zone: &str, start: &ZonedTime, end: &ZonedTime) -> 
     )
 }
 
-/// `GET /analytics`
-pub async fn index(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    team: CurrentTeam,
-    headers: HeaderMap,
-    Input(input): Input,
-) -> Result<Response, AppError> {
-    state.gateway.call_log.prune_expired(false).await;
+/// The address of a preset range, in a zone.
+pub fn preset_range_address(range: Range, time_zone: &str) -> String {
+    link(
+        "/analytics",
+        &[("range", range.as_str()), ("timeZone", time_zone)],
+    )
+}
 
-    let filters: AnalyticsQuery = match ANALYTICS_QUERY.validate_as(&Value::Object(input.clone())) {
-        Ok(filters) => filters,
-        Err(error) => {
-            let error = refusal(error)?;
-            FormState::new(&error, &input).flash(&session);
-            return Ok(redirect_back(&headers, "/"));
-        }
-    };
-    let requested = filters
-        .range
-        .as_deref()
-        .and_then(Range::parse)
-        .unwrap_or(Range::Days7);
-    let (time_zone, zone) = resolve_time_zone(filters.time_zone.as_deref());
-    let now = Utc::now();
-    let config = range_config(
-        requested,
-        zone,
-        filters.start.as_deref(),
-        filters.end.as_deref(),
-        now,
-    );
-    let time_zone_label = time_zone_label(&time_zone, zone, now);
+/// What an address of the Analytics page asks for, as its validator read it.
+#[derive(Debug, Clone)]
+pub struct AnalyticsRequest {
+    pub requested: Range,
+    pub start: Option<String>,
+    pub end: Option<String>,
+    /// The name of the zone the period is cut in.
+    pub time_zone: String,
+    pub zone: Zone,
+    /// The dates and times of the custom range form, when it was sent.
+    pub custom: Option<CustomRangeFields>,
+}
 
-    // The dialog sends the dates and times of its fields: they become the
-    // two instants of the address, or come back with what is wrong.
-    let mut custom = CustomRangeFields::of(&config.start, &config.end);
-    let mut custom_error = None;
-    if CUSTOM_RANGE_FIELDS
-        .iter()
-        .any(|field| input.contains_key(*field))
-    {
+impl AnalyticsRequest {
+    /// Reads an address. `fallback_zone` is the zone of the browser, for
+    /// an address that names none.
+    pub fn read(
+        input: &Map<String, Value>,
+        fallback_zone: Option<&str>,
+    ) -> Result<Self, vine::Error> {
+        let filters: AnalyticsQuery = ANALYTICS_QUERY.validate_as(&Value::Object(input.clone()))?;
+        let (time_zone, zone) = resolve_time_zone(filters.time_zone.as_deref().or(fallback_zone));
         // Fields that are not text are read as missing.
-        custom = CUSTOM_RANGE_FORM
-            .validate_as(&Value::Object(input.clone()))
-            .unwrap_or_default();
-        // The range the dialog was opened on, to keep what was not changed.
-        let source = (config.range == Range::Custom).then_some((config.start, config.end));
-        match custom_range(&custom, zone, source) {
-            Ok((start, end)) => {
-                return Ok(navigate(
-                    &headers,
-                    &custom_range_address(&time_zone, &start, &end),
-                ));
-            }
-            Err(message) if context.is_fetch => {
-                return Ok(fragment(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    custom_range_form(
-                        &config,
-                        &time_zone,
-                        &time_zone_label,
-                        &custom,
-                        Some(message),
-                    ),
-                ));
-            }
-            Err(message) => custom_error = Some(message),
-        }
+        let custom = CUSTOM_RANGE_FIELDS
+            .iter()
+            .any(|field| input.contains_key(*field))
+            .then(|| {
+                CUSTOM_RANGE_FORM
+                    .validate_as(&Value::Object(input.clone()))
+                    .unwrap_or_default()
+            });
+        Ok(Self {
+            requested: filters
+                .range
+                .as_deref()
+                .and_then(Range::parse)
+                .unwrap_or(Range::Days7),
+            start: filters.start,
+            end: filters.end,
+            time_zone,
+            zone,
+            custom,
+        })
     }
+
+    pub fn config(&self, now: DateTime<Utc>) -> RangeConfig {
+        range_config(
+            self.requested,
+            self.zone,
+            self.start.as_deref(),
+            self.end.as_deref(),
+            now,
+        )
+    }
+
+    /// The address of the custom range the form asks for, or what to tell
+    /// the person. `None` when the form was not sent.
+    pub fn applied(&self, now: DateTime<Utc>) -> Option<Result<String, &'static str>> {
+        let custom = self.custom.as_ref()?;
+        let config = self.config(now);
+        // The range the form was opened on, to keep what was not changed.
+        let source = (config.range == Range::Custom).then_some((config.start, config.end));
+        Some(
+            custom_range(custom, self.zone, source)
+                .map(|(start, end)| custom_range_address(&self.time_zone, &start, &end)),
+        )
+    }
+}
+
+/// The figures, the timeline and the rankings of the period an address asks for.
+pub async fn load(
+    state: &AppState,
+    team_id: i64,
+    request: &AnalyticsRequest,
+) -> Result<Analytics, AppError> {
+    state.gateway.call_log.prune_expired(false).await;
+    let now = Utc::now();
+    let config = request.config(now);
+    let time_zone = request.time_zone.clone();
+    let time_zone_label = time_zone_label(&time_zone, request.zone, now);
+    let (custom, custom_error) = match (&request.custom, request.applied(now)) {
+        (Some(fields), Some(Err(message))) => (fields.clone(), Some(message)),
+        _ => (CustomRangeFields::of(&config.start, &config.end), None),
+    };
 
     let db = &*state.core.db;
     let buckets = buckets(&config);
     let settings = state.gateway.call_log.settings().await?;
-    let analytics = Analytics {
-        metrics: metrics(db, team.id(), &config.start, &config.end).await?,
-        timeline: timeline(db, team.id(), &config, &buckets).await?,
+    Ok(Analytics {
+        metrics: metrics(db, team_id, &config.start, &config.end).await?,
+        timeline: timeline(db, team_id, &config, &buckets).await?,
         top_mcps: breakdown(
             db,
-            team.id(),
+            team_id,
             "coalesce(`mcp_name`, `mcp_slug`, 'Unknown MCP')",
             &config,
         )
         .await?,
         top_tools: breakdown(
             db,
-            team.id(),
+            team_id,
             "coalesce(`tool_name`, `requested_tool_name`)",
             &config,
         )
         .await?,
-        top_tokens: breakdown(db, team.id(), "`access_token_name`", &config).await?,
+        top_tokens: breakdown(db, team_id, "`access_token_name`", &config).await?,
         address: match config.range {
             Range::Custom => custom_range_address(&time_zone, &config.start, &config.end),
-            preset => link(
-                "/analytics",
-                &[("range", preset.as_str()), ("timeZone", &time_zone)],
-            ),
+            preset => preset_range_address(preset, &time_zone),
         },
         config,
         time_zone,
@@ -1029,15 +1038,35 @@ pub async fn index(
         custom,
         custom_error,
         custom_open: custom_error.is_some()
-            || (requested == Range::Custom && config.range != Range::Custom),
-    };
-
-    let markup = analytics_page(&context, &analytics);
-    Ok(if custom_error.is_some() {
-        page_with_status(StatusCode::UNPROCESSABLE_ENTITY, markup)
-    } else {
-        page(markup)
+            || (request.requested == Range::Custom && config.range != Range::Custom),
     })
+}
+
+/// What `GET /analytics` checks before its screen draws it: an address its
+/// validator refuses goes back with what is wrong, and the form of a custom
+/// range goes on to the address of the range it asks for. A range it
+/// refuses is drawn by the screen, with the reason.
+pub async fn guard(
+    State(_): State<AppState>,
+    session: Session,
+    headers: HeaderMap,
+    request: Request,
+    next: Next,
+) -> Response {
+    let input = request.uri().query().map(parse_query).unwrap_or_default();
+    match AnalyticsRequest::read(&input, None) {
+        Err(error) => match refusal(error) {
+            Ok(error) => {
+                FormState::new(&error, &input).flash(&session);
+                redirect_back(&headers, "/")
+            }
+            Err(error) => error.into_response(),
+        },
+        Ok(asked) => match asked.applied(Utc::now()) {
+            Some(Ok(address)) => navigate(&headers, &address),
+            _ => next.run(request).await,
+        },
+    }
 }
 
 #[cfg(test)]

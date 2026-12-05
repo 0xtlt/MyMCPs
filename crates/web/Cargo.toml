@@ -68,5 +68,5 @@ tempfile.workspace = true
 # A paused clock, for the tests of what a slow client is given up on.
 tokio = { workspace = true, features = ["test-util"] }
 base64.workspace = true
-# A client of the WebSocket of the live screens.
-tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
+# A real browser socket, for the tests of what `/ws` shows each member.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }

@@ -23,7 +23,7 @@ use mymcps_net::{AddressGuard, CannedResponse, Fetcher, Resolver, SentRequest};
 use mymcps_upstream::Upstream;
 use mymcps_web::AppState;
 use mymcps_web::testing::factories::{create_mcp, next_value};
-use mymcps_web::testing::{TestApp, TestRequest, TestResponse};
+use mymcps_web::testing::{TestApp, TestRequest, TestResponse, screens};
 use serde_json::{Map, Value, json};
 
 /// One request an MCP behind the gateway received.
@@ -674,4 +674,43 @@ pub async fn send_unread(
         .oneshot(request)
         .await
         .unwrap_or_else(|never| match never {})
+}
+
+/// A row of what an approval page read in the call (`data-detail`): its
+/// value, and what it is now when the call changes it.
+pub fn approval_detail(html: &str, label: &str) -> (String, Option<String>) {
+    let details = screens::element(html, "data-section", "details");
+    let pair = screens::element(details, "data-key", label);
+    (
+        screens::inner_text(screens::element(pair, "data-detail-value", "")),
+        screens::find(pair, "data-detail-before", "").map(screens::text),
+    )
+}
+
+/// The titles of the banners of a page, in order.
+pub fn banner_titles(html: &str) -> Vec<String> {
+    screens::all(html, "data-banner-title")
+        .into_iter()
+        .map(|(_, title)| screens::text(title))
+        .collect()
+}
+
+/// The exact arguments an approval page shows (`data-arguments`), with
+/// their lines.
+pub fn approval_arguments(html: &str) -> String {
+    let block = screens::element(html, "data-arguments", "");
+    screens::inner_text(screens::element(block, "data-code", ""))
+}
+
+/// Where a request stands on its page or in a list: the `data-state` of
+/// its badge, the tone of the badge, and its text.
+pub fn approval_state(markup: &str) -> (String, String, String) {
+    let (state, badge) = screens::all(markup, "data-state")
+        .into_iter()
+        .next()
+        .expect("a badge with a state");
+    let tone = screens::attribute(badge, "data-badge")
+        .unwrap_or_default()
+        .to_string();
+    (state, tone, screens::text(badge))
 }

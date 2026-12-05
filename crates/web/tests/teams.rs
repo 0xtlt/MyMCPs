@@ -286,7 +286,7 @@ async fn a_new_account_gets_a_team_of_its_own_and_nothing_of_the_others() {
         .send()
         .await
         .text();
-    assert_eq!(heading(&team), "Nina New's Team");
+    assert_eq!(heading(&team, 1), "Nina New's Team");
     assert!(team.contains("You own this team"));
     let mcps = app
         .get("/mcps")
@@ -421,7 +421,7 @@ async fn anyone_creates_a_team_and_goes_from_one_of_theirs_to_another() {
     let stored = User::find(&*app.core.db, member.id).await.unwrap().unwrap();
     assert_eq!(stored.current_team_id, Some(research.id));
     let elsewhere = app.get("/team").login_as(&stored).send().await.text();
-    assert_eq!(heading(&elsewhere), "Research");
+    assert_eq!(heading(&elsewhere, 1), "Research");
     assert!(elsewhere.contains("You own this team"));
     assert!(nav_user(&elsewhere).ends_with(" Owner"));
     // The switcher names the team they work in now; its menu, which the
@@ -446,7 +446,7 @@ async fn anyone_creates_a_team_and_goes_from_one_of_theirs_to_another() {
         .send()
         .await
         .text();
-    assert_eq!(heading(&root), "Root Team");
+    assert_eq!(heading(&root, 1), "Root Team");
     assert!(nav_user(&root).ends_with(" Member"));
     assert!(find(&root, "data-team-switcher", "1").is_some());
 
@@ -1093,7 +1093,7 @@ async fn an_owner_renames_a_team_and_deletes_it_once_it_has_no_mcp() {
         .send()
         .await
         .text();
-    assert_eq!(heading(&next), "Test User's Team");
+    assert_eq!(heading(&next, 1), "Test User's Team");
     let stranded = app.get("/team").login_as(&admin).send().await;
     assert_eq!(stranded.status, StatusCode::OK);
     assert_eq!(
@@ -1258,7 +1258,7 @@ async fn an_invite_carries_a_role_and_nobody_invites_above_their_own() {
         .send()
         .await
         .text();
-    assert_eq!(heading(&home), "Root Team");
+    assert_eq!(heading(&home, 1), "Root Team");
     // An administrator of the Root Team runs that team, not the instance.
     assert!(!ada.is_super_admin);
     let users = app.get("/users").session(accepted.session()).send().await;
@@ -1447,7 +1447,7 @@ async fn those_who_run_the_instance_see_its_accounts_and_delete_them() {
 
     let listed = page(&app, &owner, Team::ROOT_ID, "/users").await;
     assert!(is_live(&listed));
-    assert_eq!(heading(&listed), "Users");
+    assert_eq!(heading(&listed, 1), "Users");
     assert!(listed.contains("4 accounts can sign in to this instance"));
     let users = element(&listed, "data-section", "users");
     assert_eq!(all(users, "data-user").len(), 4);
@@ -1819,7 +1819,7 @@ async fn a_super_admin_decides_who_else_runs_the_instance() {
     let response = app.get("/users").login_as(&owner).send().await;
     assert_eq!(flash(&response, "error").as_deref(), Some(SUPER_ADMIN_ONLY));
     let team_page = page(&app, &owner, Team::ROOT_ID, "/team").await;
-    assert_eq!(heading(&team_page), "Root Team");
+    assert_eq!(heading(&team_page, 1), "Root Team");
     // The only super admin left stays one: they cannot take it from
     // themselves, and nobody else can.
     let response = change(&outsider, &outsider, "false").await;

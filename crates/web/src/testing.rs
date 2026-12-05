@@ -723,6 +723,26 @@ pub mod screens {
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
+    /// The text of some markup with its line breaks and blanks kept, as a
+    /// block of code shows it: tags dropped, entities decoded.
+    pub fn inner_text(markup: &str) -> String {
+        let mut text = String::with_capacity(markup.len());
+        let mut in_tag = false;
+        for c in markup.chars() {
+            match c {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                c if !in_tag => text.push(c),
+                _ => {}
+            }
+        }
+        text.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&")
+    }
+
     /// The value of attribute `name` on the first tag that has it in `markup`.
     pub fn attribute<'a>(markup: &'a str, name: &str) -> Option<&'a str> {
         let mark = format!(" {name}=\"");
@@ -766,12 +786,6 @@ pub mod screens {
         })
     }
 
-    /// The text of the title of the page (`aria-level="1"`).
-    pub fn heading(page: &str) -> String {
-        let at = page.find(" aria-level=\"1\"").expect("a page with a title");
-        element_around(page, at).map(text).unwrap_or_default()
-    }
-
     /// The row of a table (`<tr>`) that holds the element whose opening tag
     /// carries `name="value"`, whole. Panics when there is none.
     pub fn row<'a>(page: &'a str, name: &str, value: &str) -> &'a str {
@@ -789,6 +803,37 @@ pub mod screens {
         find(page, "id", "prism-layers")
             .map(text)
             .unwrap_or_default()
+    }
+
+    /// The text of every heading of `level` (`role="heading"`), in the
+    /// order of the page: the title of a screen is its first heading of
+    /// level 1.
+    pub fn headings(page: &str, level: u8) -> Vec<String> {
+        all(page, "aria-level")
+            .into_iter()
+            .filter(|(value, element)| {
+                *value == level.to_string() && element.contains("role=\"heading\"")
+            })
+            .map(|(_, element)| text(element))
+            .collect()
+    }
+
+    /// The text of the first heading of `level`. Panics when there is none.
+    pub fn heading(page: &str, level: u8) -> String {
+        headings(page, level)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("no heading of level {level}"))
+    }
+
+    /// A pair of a screen's key-value list (`data-key="label"`): the text
+    /// of its value, without the label.
+    pub fn key_value(page: &str, label: &str) -> String {
+        let pair = text(element(page, "data-key", label));
+        pair.strip_prefix(&text(label))
+            .unwrap_or(&pair)
+            .trim()
+            .to_string()
     }
 
     /// Whether the page is one PrismSDK drew, with its client.
