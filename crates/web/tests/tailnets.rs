@@ -20,6 +20,7 @@ use mymcps_web::testing::factories::{
     PASSWORD, create_account, create_admin, create_mcp, create_member, create_super_admin,
     create_team, join_team,
 };
+use mymcps_web::testing::screens::{all, attribute, element, find, heading, is_live, text};
 use mymcps_web::testing::{TestApp, TestRequest, TestResponse};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -189,10 +190,43 @@ fn assert_joined(api: &FakeLocalApi, hostname: &str, control: &str, key: Option<
 
 /// The rows of the table, one piece of the page for each.
 fn table_rows(page: &str) -> Vec<&str> {
-    between(page, "<tbody>", "</tbody>")
-        .split("<tr>")
+    let table = element(page, "data-table", "tailnets");
+    table[table.find("<tbody>").expect("a table body")..]
+        .split("<tr")
         .skip(1)
         .collect()
+}
+
+/// The text of each cell of a row.
+fn cells(row: &str) -> Vec<String> {
+    row.split("<td")
+        .skip(1)
+        .map(|cell| text(&format!("<td{cell}")))
+        .collect()
+}
+
+/// Where a row says its tailnet stands: the tone and the text of its status.
+fn standing(row: &str) -> (String, String) {
+    let (tone, status) = all(row, "data-standing").pop().expect("a status");
+    (tone, text(status))
+}
+
+/// The tag of the input a screen names with `data-testid`.
+fn input<'a>(page: &'a str, testid: &str) -> &'a str {
+    let at = page
+        .find(&format!(" data-testid=\"{testid}\""))
+        .unwrap_or_else(|| panic!("no input {testid}"));
+    let start = page[..at].rfind('<').unwrap();
+    &page[start..at + page[at..].find('>').unwrap() + 1]
+}
+
+/// The option of a group of cards (`data-option`) that is chosen.
+fn chosen_option(markup: &str) -> String {
+    all(markup, "data-option")
+        .into_iter()
+        .find(|(_, card)| card.contains("data-chosen=\"true\""))
+        .map(|(key, _)| key)
+        .expect("a chosen option")
 }
 
 fn flash(response: &TestResponse, key: &str) -> Option<String> {
@@ -283,6 +317,7 @@ async fn is_for_the_admins_of_a_team() {
     for path in ["/tailnets", "/tailnets/new"] {
         let refused = lab.app.get(path).login_as(&member).send().await;
         assert_redirect(&refused, "/");
+        assert!(!refused.text().contains("pro"));
     }
     assert_redirect(&connect(&lab.app, &member, LINK).send().await, "/");
     assert_redirect(&delete_tailnet(&lab.app, &member, pro.id).await, "/");
@@ -299,7 +334,11 @@ async fn is_for_the_admins_of_a_team() {
     assert!(get(&lab.app, &admin, "/mcps").await.contains(nav));
     assert!(!get(&lab.app, &member, "/mcps").await.contains(nav));
     let page = get(&lab.app, &admin, "/tailnets").await;
-    assert!(page.contains(r#"aria-current="page"><svg"#));
+    assert!(is_live(&page));
+    assert_eq!(
+        attribute(element(&page, "data-nav", "tailnets"), "data-current"),
+        Some("page")
+    );
 }
 
 // --- listing ---
@@ -309,25 +348,33 @@ async fn invites_to_connect_a_first_tailnet() {
     let (lab, admin) = Lab::with_admin().await;
 
     let page = get(&lab.app, &admin, "/tailnets").await;
-    assert!(page.contains("<h1 class=\"page-header__title\">Tailnets</h1>"));
+    assert_eq!(heading(&page, 1), "Tailnets");
     assert!(page.contains("No tailnets yet"));
     assert!(page.contains(
         "Connect a Tailscale network, then choose it on an HTTP MCP to reach its devices."
     ));
-    assert!(!page.contains("<table"));
-    assert!(!page.contains("http-equiv=\"refresh\""));
+    assert!(find(&page, "data-table", "tailnets").is_none());
+    assert!(!page.contains("http-equiv"));
     assert!(!page.contains("Tailscale is off"));
-    // The button, and the dialog it opens.
-    assert!(page.contains(r#"href="/tailnets/new" data-dialog-open="#));
-    assert!(page.contains(r#"<dialog class="dialog" id="connect-tailnet""#));
-    assert!(!page.contains("id=\"connect-tailnet\" aria-labelledby=\"connect-tailnet-title\" data-dialog-static data-dialog-reset data-dialog-return=\"/tailnets\" data-open"));
+    // The button, and no form until it opens one.
+    let button = element(&page, "data-action", "connect");
+    assert_eq!(attribute(button, "href"), Some("/tailnets/new"));
+    assert!(!button.contains("data-disabled"));
+    assert!(find(&page, "data-section", "tailnet-form").is_none());
 
-    // The address that opens the dialog has it open on load, and no refresh.
+    // The address of the form has it open, with nothing of a secret in it.
     let opened = get(&lab.app, &admin, "/tailnets/new").await;
-    assert!(opened.contains("data-dialog-return=\"/tailnets\" data-open>"));
-    assert!(opened.contains("name=\"method\" value=\"link\" checked"));
-    assert!(opened.contains("name=\"authKey\" type=\"password\""));
+    let form = element(&opened, "data-section", "tailnet-form");
+    assert_eq!(heading(form, 2), "Connect a tailnet");
+    assert_eq!(
+        attribute(input(form, "tailnet-name"), "value").unwrap_or_default(),
+        ""
+    );
+    assert_eq!(chosen_option(form), "link");
+    // The key is asked for only once its method is chosen, and never filled in.
+    assert!(!form.contains("data-testid=\"tailnet-auth-key\""));
     assert!(!opened.contains("value=\"tskey"));
+    assert!(!opened.contains("http-equiv"));
 }
 
 #[tokio::test]
@@ -338,8 +385,13 @@ async fn warns_that_tailscale_is_off_and_connects_nothing() {
     let page = get(&app, &admin, "/tailnets").await;
     assert!(page.contains("Tailscale is off on this server"));
     assert!(page.contains("TAILSCALED_BINARY"));
-    assert!(page.contains("aria-disabled=\"true\""));
-    assert!(!page.contains("<dialog class=\"dialog\" id=\"connect-tailnet\""));
+    let button = element(&page, "data-action", "connect");
+    assert_eq!(attribute(button, "data-disabled"), Some("true"));
+    assert_eq!(attribute(button, "aria-disabled"), Some("true"));
+    assert!(attribute(button, "href").is_none());
+    // Nor does its address open the form.
+    let new = get(&app, &admin, "/tailnets/new").await;
+    assert!(find(&new, "data-section", "tailnet-form").is_none());
 
     let refused = connect_scripted(&app, &admin, LINK).await;
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -349,7 +401,10 @@ async fn warns_that_tailscale_is_off_and_connects_nothing() {
     // A row that exists is still listed, and can be deleted, but not signed in again.
     let tailnet = Tailnet::create_for_tests(&*app.core.db, Team::ROOT_ID, admin.id, "pro").await;
     let page = get(&app, &admin, "/tailnets").await;
-    assert!(page.contains("badge--neutral\">Unavailable"));
+    let row = table_rows(&page)[0];
+    assert_eq!(standing(row), ("neutral".into(), "Unavailable".into()));
+    assert!(find(row, "data-action", "sign-in-again").is_none());
+    assert!(find(row, "data-action", "more").is_some());
     let refused = sign_in_again(&app, &admin, tailnet.id).send().await;
     assert_redirect(&refused, "/tailnets");
     assert!(
@@ -393,64 +448,86 @@ async fn lists_the_tailnets_of_the_team_with_where_each_stands() {
     let page = get(&lab.app, &admin, "/tailnets").await;
     // Tailnets of another team are not shown.
     assert!(!page.contains("elsewhere"));
+    // A wide table: it scrolls sideways on a narrow screen.
+    let scroller = page
+        .split("class=\"prism-scroll prism-scroll-x\"")
+        .nth(1)
+        .expect("a sideways scroll");
+    assert!(
+        scroller
+            .trim_start_matches('>')
+            .contains("data-table=\"tailnets\"")
+    );
     let rows = table_rows(&page);
     assert_eq!(rows.len(), 3);
     // By name: perso, pro, script.
     let (perso_row, pro_row, script_row) = (rows[0], rows[1], rows[2]);
-    assert!(pro_row.contains("cell-title\">pro<"));
-    assert!(pro_row.contains("badge badge--success\">Connected"));
-    assert!(pro_row.contains("<td class=\"cell-code\">mymcps.tail1234.ts.net</td>"));
-    assert!(pro_row.contains("title=\"Grafana, Home\">2 MCPs"));
-    assert!(!pro_row.contains("Sign in"));
-    assert!(pro_row.contains(&format!("action=\"/tailnets/{}?_method=DELETE\"", pro.id)));
+    assert_eq!(
+        attribute(
+            element(pro_row, "data-tailnet", &pro.id.to_string()),
+            "data-tailnet"
+        ),
+        Some(pro.id.to_string().as_str())
+    );
+    let pro_cells = cells(pro_row);
+    assert_eq!(pro_cells[0], "pro");
+    assert_eq!(standing(pro_row), ("success".into(), "Connected".into()));
+    assert_eq!(pro_cells[2], "mymcps.tail1234.ts.net");
+    assert_eq!(pro_cells[3], "2 MCPs");
+    assert!(pro_row.contains("title=\"Grafana, Home\""));
+    assert!(find(pro_row, "data-action", "sign-in").is_none());
+    assert!(find(pro_row, "data-action", "sign-in-again").is_none());
+    assert_eq!(
+        attribute(element(pro_row, "data-action", "more"), "aria-label"),
+        Some("More actions for pro")
+    );
 
-    assert!(perso_row.contains("badge badge--warning\">Needs sign-in"));
-    assert!(perso_row.contains("<td class=\"cell-tertiary\">—</td>"));
-    assert!(perso_row.contains("1 MCP<"));
-    assert!(perso_row.contains(&format!(
-        "<a class=\"button button--secondary\" href=\"{LOGIN_URL}\" target=\"_blank\" rel=\"noopener noreferrer\">Sign in</a>"
-    )));
+    assert_eq!(
+        standing(perso_row),
+        ("warning".into(), "Needs sign-in".into())
+    );
+    let perso_cells = cells(perso_row);
+    assert_eq!(perso_cells[2], "—");
+    assert_eq!(perso_cells[3], "1 MCP");
+    let sign_in = element(perso_row, "data-action", "sign-in");
+    assert_eq!(attribute(sign_in, "data-href"), Some(LOGIN_URL));
+    assert_eq!(attribute(sign_in, "href"), Some(LOGIN_URL));
+    assert_eq!(text(sign_in), "Sign in");
     // Only a web address is a link to sign in.
-    assert!(script_row.contains("Needs sign-in"));
-    assert!(script_row.contains("Waiting for the sign-in link"));
+    assert!(standing(script_row).1.starts_with("Needs sign-in"));
+    assert!(text(script_row).contains("Waiting for the sign-in link"));
+    assert!(find(script_row, "data-action", "sign-in").is_none());
     assert!(!page.contains("javascript:"));
-    // A tailnet that waits for its sign-in asks for the page again.
-    assert!(page.contains("<meta http-equiv=\"refresh\" content=\"5\">"));
 }
 
 #[tokio::test]
-async fn refreshes_while_a_tailnet_is_not_settled_and_connect_stays_a_plain_link_meanwhile() {
+async fn shows_where_a_tailnet_that_is_not_settled_stands_and_keeps_the_form_its_own_address() {
     let (lab, admin) = Lab::with_admin().await;
     let pro = lab.row(Team::ROOT_ID, admin.id, "pro").await;
     let api = lab.daemon(pro.id, status_in("Starting"));
 
     let page = get(&lab.app, &admin, "/tailnets").await;
-    assert!(page.contains("badge badge--info\">Starting"));
-    assert!(page.contains("http-equiv=\"refresh\""));
-    // The script would open the dialog on a page that reloads itself every
-    // few seconds, and the reload would empty it while it is being filled.
-    let buttons: Vec<&str> = page
-        .split("<a ")
-        .filter(|link| link.contains("Connect a tailnet"))
-        .collect();
-    assert!(!buttons.is_empty());
-    for button in &buttons {
-        let link = between(button, "", "</a>");
-        assert!(link.contains("href=\"/tailnets/new\""), "{link}");
-        assert!(!link.contains("data-dialog-open"), "{link}");
-    }
-    // The page it leads to has the dialog open, and never a refresh: what is
-    // typed would be lost.
+    assert_eq!(
+        standing(table_rows(&page)[0]),
+        ("info".into(), "Starting".into())
+    );
+    // The screen reloads the list itself: never the whole page, which would
+    // lose what is being typed in the form.
+    assert!(!page.contains("http-equiv"));
+    assert_eq!(
+        attribute(element(&page, "data-action", "connect"), "href"),
+        Some("/tailnets/new")
+    );
     let new = get(&lab.app, &admin, "/tailnets/new").await;
     assert!(!new.contains("http-equiv"));
-    assert!(between(&new, "id=\"connect-tailnet\"", ">").contains("data-open"));
+    assert!(find(&new, "data-section", "tailnet-form").is_some());
 
-    // Once everything is settled the page stays, and the script opens the dialog.
     status_becomes(&api, running_status()).await;
     let page = get(&lab.app, &admin, "/tailnets").await;
-    assert!(page.contains("badge badge--success\">Connected"));
-    assert!(!page.contains("http-equiv"));
-    assert!(page.contains("href=\"/tailnets/new\" data-dialog-open=\"#connect-tailnet\""));
+    assert_eq!(
+        standing(table_rows(&page)[0]),
+        ("success".into(), "Connected".into())
+    );
 
     status_becomes(
         &api,
@@ -458,8 +535,117 @@ async fn refreshes_while_a_tailnet_is_not_settled_and_connect_stays_a_plain_link
     )
     .await;
     let page = get(&lab.app, &admin, "/tailnets").await;
-    assert!(page.contains("Needs approval"));
-    assert!(page.contains("http-equiv"));
+    assert!(
+        standing(table_rows(&page)[0])
+            .1
+            .starts_with("Needs approval")
+    );
+}
+
+/// What `/ws` sends a browser signed in as `user` that opens `path`: what
+/// the screen sends until it goes quiet, then, once `meanwhile` is done,
+/// what it sends in the `wait` that follows.
+async fn socket_around(
+    app: &TestApp,
+    user: &User,
+    path: &str,
+    meanwhile: impl std::future::Future<Output = ()>,
+    wait: std::time::Duration,
+) -> (String, String) {
+    use futures::StreamExt;
+    use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tower::ServiceExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = mymcps_web::app::service(app.state.clone()).map_request(
+        move |mut request: axum::extract::Request| {
+            request
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo(address));
+            request
+        },
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, tower::make::Shared::new(service))
+            .await
+            .unwrap();
+    });
+    let sealed = mymcps_web::session::Session::seal_values(
+        &app.core,
+        mymcps_web::testing::session_for(user),
+    )
+    .unwrap();
+    let cookie = format!(
+        "{}={}",
+        mymcps_web::session::SESSION_COOKIE,
+        utf8_percent_encode(&sealed, NON_ALPHANUMERIC)
+    );
+    let path = utf8_percent_encode(path, NON_ALPHANUMERIC);
+    let mut request = format!("ws://{address}/ws?path={path}")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("cookie", cookie.parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("the socket opens");
+    let read = |message: Message, into: &mut String| match message {
+        Message::Text(text) => into.push_str(text.as_str()),
+        Message::Binary(bytes) => into.push_str(&String::from_utf8_lossy(&bytes)),
+        _ => {}
+    };
+
+    let mut before = String::new();
+    while let Ok(Some(Ok(message))) =
+        tokio::time::timeout(std::time::Duration::from_millis(1500), socket.next()).await
+    {
+        read(message, &mut before);
+    }
+    meanwhile.await;
+    let mut after = String::new();
+    let end = tokio::time::Instant::now() + wait;
+    while let Ok(Some(Ok(message))) = tokio::time::timeout_at(end, socket.next()).await {
+        read(message, &mut after);
+    }
+    let _ = socket.close(None).await;
+    server.abort();
+    (before, after)
+}
+
+#[tokio::test]
+async fn stops_showing_the_tailnets_to_an_administrator_made_a_member_while_they_look() {
+    let (lab, admin) = Lab::with_admin().await;
+    let pro = lab.row(Team::ROOT_ID, admin.id, "secret-lab").await;
+    // Not settled: the screen reads the list again every few seconds.
+    let _api = lab.daemon(pro.id, status_in("Starting"));
+
+    let (before, after) = socket_around(
+        &lab.app,
+        &admin,
+        "/tailnets",
+        async {
+            sqlx::query(
+                "update `team_user` set `role` = 'member' where `team_id` = ? and `user_id` = ?",
+            )
+            .bind(Team::ROOT_ID)
+            .bind(admin.id)
+            .execute(&*lab.app.core.db)
+            .await
+            .unwrap();
+        },
+        std::time::Duration::from_secs(8),
+    )
+    .await;
+
+    assert!(before.contains("secret-lab"), "{before}");
+    // The next read asks the database again, not the session: it refuses,
+    // and the screen lets go of what it showed.
+    assert!(after.contains("Admin access required"), "{after}");
+    assert!(!after.contains("secret-lab"), "{after}");
 }
 
 // --- connecting ---
@@ -496,7 +682,8 @@ async fn connects_a_tailnet_with_a_sign_in_link() {
         .send()
         .await
         .text();
-    assert!(page.contains(&format!("href=\"{LOGIN_URL}\" target=\"_blank\"")));
+    let sign_in = element(table_rows(&page)[0], "data-action", "sign-in");
+    assert_eq!(attribute(sign_in, "href"), Some(LOGIN_URL));
 }
 
 #[tokio::test]
@@ -558,32 +745,33 @@ async fn gives_a_refused_form_back_with_what_is_wrong_and_never_the_key() {
     let (lab, admin) = Lab::with_admin().await;
     let long_key = "k".repeat(2000);
 
-    // The form, what the dialog that comes back says, and what it must not.
-    type Case<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str], &'a [&'a str]);
+    // The form, the field the refusal names with what it says, and what it
+    // must not hold.
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a str, &'a [&'a str]);
     let cases: [Case<'_>; 6] = [
         (
             &[("name", ""), ("method", "key"), ("authKey", KEY)],
-            &[
-                "aria-invalid=\"true\"",
-                "field__error",
-                "name=\"method\" value=\"key\" checked",
-            ],
+            "name",
+            "The name field must be defined",
             &[],
         ),
         (
             &[("name", "-pro"), ("method", "link")],
-            &["id=\"connect-tailnet-name-error\"", "value=\"-pro\""],
+            "name",
+            "The name field format is invalid",
             &[],
         ),
         (
             &[("name", "pro"), ("method", "key")],
-            &["id=\"connect-tailnet-key-error\""],
+            "authKey",
+            "The authKey field must be defined",
             &[],
         ),
-        // What no field says is said above the form.
+        // A method the form does not offer: the screen says it above the form.
         (
             &[("name", "pro"), ("method", "carrier-pigeon")],
-            &["This tailnet could not be connected"],
+            "method",
+            "The selected method is invalid",
             &[],
         ),
         (
@@ -593,10 +781,8 @@ async fn gives_a_refused_form_back_with_what_is_wrong_and_never_the_key() {
                 ("authKey", KEY),
                 ("controlUrl", "ftp://headscale.example.com"),
             ],
-            &[
-                "Control server URL must use HTTP or HTTPS",
-                "value=\"ftp://headscale.example.com\"",
-            ],
+            "controlUrl",
+            "Control server URL must use HTTP or HTTPS",
             &[],
         ),
         (
@@ -606,25 +792,53 @@ async fn gives_a_refused_form_back_with_what_is_wrong_and_never_the_key() {
                 ("authKey", KEY),
                 ("controlUrl", "https://user:pw@headscale.example.com"),
             ],
-            &["must not include a user name or a password"],
+            "controlUrl",
+            "must not include a user name or a password",
             &["pw@"],
         ),
     ];
-    for (form, contains, lacks) in cases {
+    for (form, field, says, lacks) in cases {
         let scripted = connect_scripted(&lab.app, &admin, form).await;
         assert_eq!(
             scripted.status,
             StatusCode::UNPROCESSABLE_ENTITY,
             "{form:?}"
         );
-        // The dialog comes back with what was typed, and without the key.
-        let text = scripted.text();
-        assert!(!text.contains(KEY), "{text}");
-        for expected in contains {
-            assert!(text.contains(expected), "{expected}: {text}");
-        }
+        // What was typed comes back, never the key.
+        let body = scripted.text();
+        assert!(!body.contains(KEY), "{body}");
+        assert!(
+            !body.contains("authKey\":\"") || field == "authKey",
+            "{body}"
+        );
         for unexpected in lacks {
-            assert!(!text.contains(unexpected), "{unexpected}: {text}");
+            assert!(!body.contains(unexpected), "{unexpected}: {body}");
+        }
+        let refusal = scripted.json();
+        let said = refusal["errors"][field].as_str().unwrap_or_default();
+        assert!(
+            !said.is_empty() && said.contains(says),
+            "{field}: {refusal}"
+        );
+        let typed = |name: &str| {
+            form.iter()
+                .find(|(key, _)| *key == name)
+                .map_or("", |(_, value)| value)
+        };
+        assert_eq!(refusal["old"]["name"], typed("name"), "{refusal}");
+        let method = if typed("method") == "key" {
+            "key"
+        } else {
+            "link"
+        };
+        assert_eq!(refusal["old"]["method"], method, "{refusal}");
+        assert!(refusal["old"].get("authKey").is_none(), "{refusal}");
+        if !lacks.contains(&"pw@") {
+            assert_eq!(
+                refusal["old"]["controlUrl"],
+                typed("controlUrl"),
+                "{refusal}"
+            );
         }
     }
 
@@ -833,32 +1047,45 @@ async fn offers_the_control_server_only_when_the_operator_allows_other_servers()
 
     // Unset: Tailscale's own, and no field at all.
     let page = dialog(Lab::with_control(TailnetControl::Official).await).await;
-    assert!(page.contains("id=\"connect-tailnet-name\""));
-    assert!(!page.contains("name=\"controlUrl\""), "{page}");
-    assert!(!page.contains("Control server"));
+    let form = element(&page, "data-section", "tailnet-form");
+    assert!(form.contains("data-testid=\"tailnet-name\""));
+    assert!(find(form, "data-field", "controlUrl").is_none(), "{form}");
+    assert!(!form.contains("Control server"));
 
     // `any`: a field to type the address in.
     let page = dialog(Lab::new().await).await;
-    assert!(
-        page.contains("<input class=\"input\" id=\"connect-tailnet-control\" name=\"controlUrl\"")
+    let field = element(&page, "data-field", "controlUrl");
+    let typed = input(field, "tailnet-control-url");
+    assert_eq!(
+        attribute(typed, "placeholder"),
+        Some("https://headscale.example.com")
     );
+    assert_eq!(attribute(typed, "value").unwrap_or_default(), "");
 
-    // A list: a select, Tailscale first, with the origins and nothing else.
+    // A list: a choice, Tailscale first, with the origins and nothing else.
     let page = dialog(Lab::allowing("https://hs.example.com,http://10.0.0.2:8080").await).await;
-    let select = between(
-        &page,
-        "<select class=\"input\" id=\"connect-tailnet-control\"",
-        "</select>",
+    let field = element(&page, "data-field", "controlUrl");
+    assert!(!field.contains("data-testid=\"tailnet-control-url\""));
+    let choices = element(field, "data-control-choices", "");
+    let options: Vec<(String, String)> = all(choices, "data-option")
+        .into_iter()
+        .map(|(key, card)| (key, text(card)))
+        .collect();
+    assert_eq!(
+        options,
+        [
+            ("tailscale".to_string(), "Tailscale".to_string()),
+            (
+                "https://hs.example.com".to_string(),
+                "https://hs.example.com".to_string()
+            ),
+            (
+                "http://10.0.0.2:8080".to_string(),
+                "http://10.0.0.2:8080".to_string()
+            ),
+        ]
     );
-    assert!(select.contains("name=\"controlUrl\""));
-    for option in [
-        "<option value=\"\" selected>Tailscale</option>",
-        "<option value=\"https://hs.example.com\">https://hs.example.com</option>",
-        "<option value=\"http://10.0.0.2:8080\">http://10.0.0.2:8080</option>",
-    ] {
-        assert!(select.contains(option), "{select}");
-    }
-    assert_eq!(select.matches("<option").count(), 3);
+    assert_eq!(chosen_option(choices), "tailscale");
 }
 
 #[tokio::test]
@@ -875,12 +1102,10 @@ async fn refuses_a_control_server_the_operator_does_not_allow() {
     ] {
         let refused = connect_scripted(&lab.app, &admin, &with_control("pro", url)).await;
         assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{url}");
-        let text = refused.text();
-        assert!(text.contains("TAILNET_CONTROL_URLS"), "{url}: {text}");
-        assert!(
-            text.contains("id=\"connect-tailnet-control-error\""),
-            "{url}: {text}"
-        );
+        let refusal = refused.json();
+        // Said under the field it is about.
+        let said = refusal["errors"]["controlUrl"].as_str().unwrap_or_default();
+        assert!(said.contains("TAILNET_CONTROL_URLS"), "{url}: {refusal}");
     }
     // Nothing was saved, and no daemon was started.
     assert!(tailnets_of(&lab.app, Team::ROOT_ID).await.is_empty());
@@ -904,12 +1129,11 @@ async fn refuses_a_control_server_the_operator_does_not_allow() {
     let form = with_control("pro", "https://hs.example.com");
     let refused = connect_scripted(&strict.app, &admin, &form).await;
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let text = refused.text();
-    assert!(
-        text.contains("This tailnet could not be connected"),
-        "{text}"
-    );
-    assert!(text.contains("TAILNET_CONTROL_URLS"), "{text}");
+    let refusal = refused.json();
+    // The form has no field for it: the screen says it above the form.
+    let said = refusal["errors"]["controlUrl"].as_str().unwrap_or_default();
+    assert!(said.contains("is not allowed"), "{refusal}");
+    assert!(said.contains("TAILNET_CONTROL_URLS"), "{refusal}");
     assert!(tailnets_of(&strict.app, Team::ROOT_ID).await.is_empty());
     let plain = connect(&strict.app, &admin, &form).send().await;
     assert_redirect(&plain, "/tailnets");
@@ -936,14 +1160,15 @@ async fn does_not_start_nor_sign_in_a_tailnet_whose_control_server_is_no_longer_
     let page = get(&lab.app, &admin, "/tailnets").await;
     let row = table_rows(&page)
         .into_iter()
-        .find(|row| row.contains(">pro<"))
+        .find(|row| cells(row)[0].starts_with("pro "))
         .unwrap();
-    assert!(row.contains("badge badge--critical"), "{row}");
+    let (tone, said) = standing(row);
+    assert_eq!(tone, "critical", "{row}");
     assert!(
-        row.contains("https://hs.example.com is not allowed"),
-        "{row}"
+        said.contains("https://hs.example.com is not allowed"),
+        "{said}"
     );
-    assert!(row.contains("TAILNET_CONTROL_URLS"), "{row}");
+    assert!(said.contains("TAILNET_CONTROL_URLS"), "{said}");
     assert!(lab.tailnets.handle(pro.id).is_none());
     assert!(lab.tailnets.handle(own.id).is_some());
 
@@ -1084,15 +1309,12 @@ async fn signs_a_tailnet_in_again_whatever_it_holds_and_keeps_its_headscale() {
     let pro = lab.row(Team::ROOT_ID, admin.id, "pro").await;
     let api = lab.daemon(pro.id, status_in("Stopped"));
 
-    // A tailnet that is not connected offers the way back, as a plain form.
+    // A tailnet that is not connected offers the way back.
     let page = get(&lab.app, &admin, "/tailnets").await;
     let row = table_rows(&page)[0];
-    assert!(row.contains("badge badge--neutral\">Stopped"));
-    assert!(row.contains(&format!(
-        "<form method=\"post\" action=\"/tailnets/{}/sign-in\">",
-        pro.id
-    )));
-    assert!(row.contains("Sign in again</button>"));
+    assert_eq!(standing(row), ("neutral".into(), "Stopped".into()));
+    let again = element(row, "data-action", "sign-in-again");
+    assert_eq!(attribute(again, "aria-label"), Some("Sign pro in again"));
 
     let response = sign_in_again(&lab.app, &admin, pro.id).send().await;
     assert_done(
@@ -1109,8 +1331,11 @@ async fn signs_a_tailnet_in_again_whatever_it_holds_and_keeps_its_headscale() {
     api.set_status(needs_login());
     let page = get(&lab.app, &admin, "/tailnets").await;
     let row = table_rows(&page)[0];
-    assert!(row.contains(&format!("href=\"{LOGIN_URL}\" target=\"_blank\"")));
-    assert!(row.contains("Sign in again</button>"));
+    assert_eq!(
+        attribute(element(row, "data-action", "sign-in"), "href"),
+        Some(LOGIN_URL)
+    );
+    assert!(find(row, "data-action", "sign-in-again").is_some());
     assert_eq!(tailnets_of(&lab.app, Team::ROOT_ID).await.len(), 1);
 
     // A tailnet on a Headscale keeps it.

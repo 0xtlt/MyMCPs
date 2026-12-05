@@ -4,8 +4,6 @@
 pub mod charts;
 pub mod icon;
 pub mod shell;
-pub mod tailnets;
-pub mod tokens;
 
 use maud::{Markup, html};
 use mymcps_core::Timestamp;

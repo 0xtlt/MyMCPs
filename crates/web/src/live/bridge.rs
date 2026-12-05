@@ -34,7 +34,9 @@ pub struct Viewer {
     /// The form the previous request sent back with its errors, flashed.
     pub form: FormState,
     /// Everything the previous request flashed: which dialog a refused form
-    /// belongs to, the invite just created, recovery codes shown once.
+    /// belongs to, the invite just created, recovery codes or a token shown
+    /// once. Read once, by the page request: the handshake no longer carries
+    /// it.
     pub flashed: Map<String, Value>,
     /// The browser's session as the request carried it.
     pub session: Map<String, Value>,
@@ -115,6 +117,25 @@ impl Viewer {
         fresh.page.teams = teams;
         fresh.page.team = team;
         Some(fresh)
+    }
+
+    /// The person's membership of the team they work in, as
+    /// [`current`](Self::current) reads it: `None` once the account is gone,
+    /// its sessions were ended, or it left the team. The handshake may be
+    /// older than any of these, or than a change of role. For what reads or
+    /// writes what a member may see.
+    pub fn team_now(&self) -> Option<Membership> {
+        self.current()?.team().cloned()
+    }
+
+    /// [`page`](Self::page) as [`current`](Self::current) reads it: what a
+    /// handler the screen calls checks the user and the role against.
+    /// `None` once the snapshot no longer holds or the person works in no
+    /// team.
+    pub fn page_now(&self) -> Option<PageContext> {
+        let now = self.current()?;
+        now.team()?;
+        Some(now.page)
     }
 
     /// The UTC offset of the browser (`+02:00`), from the cookie Prism's

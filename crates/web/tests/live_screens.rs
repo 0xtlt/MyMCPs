@@ -1,15 +1,15 @@
-//! The live screens: `/`, `/login`, `/mcps`, `/credentials`, `/approvals`,
-//! `/logs`, `/analytics`, the settings, the team, the users and the screens
-//! before sign-in, which PrismSDK draws on the server and then keeps current
-//! over a WebSocket. What every one of them answers, around the content the
-//! tests of each page look at, and what the socket, which no guard of the
-//! routes stands in front of, shows and lets do.
+//! The live screens: `/`, `/login`, `/mcps`, `/tokens`, `/credentials`,
+//! `/tailnets`, `/approvals`, `/logs`, `/analytics`, the settings, the team,
+//! the users and the screens before sign-in, which PrismSDK draws on the
+//! server and then keeps current over a WebSocket. What every one of them
+//! answers, around the content the tests of each page look at, and what the
+//! socket, which no guard of the routes stands in front of, shows and lets do.
 
 use base64::Engine;
 use http::StatusCode;
 mod support;
 
-use mymcps_core::models::{ProviderCredential, Team, User};
+use mymcps_core::models::{ProviderCredential, Tailnet, Team, TeamRole, User};
 use mymcps_web::auth::CurrentUser;
 use mymcps_web::input::Input;
 use mymcps_web::session::{SESSION_COOKIE, Session};
@@ -42,8 +42,13 @@ async fn draws_each_screen_on_the_server_with_its_client() {
         ("/login", false, "login"),
         ("/", true, "home"),
         ("/mcps", true, "mcps"),
+        ("/tokens", true, "tokens"),
+        ("/tokens/new", true, "tokens"),
+        ("/tokens/install", true, "tokens"),
         ("/credentials", true, "credentials"),
         ("/credentials/new", true, "credentials"),
+        ("/tailnets", true, "tailnets"),
+        ("/tailnets/new", true, "tailnets"),
         ("/approvals", true, "approvals"),
         ("/logs", true, "logs"),
         ("/analytics", true, "analytics"),
@@ -126,8 +131,14 @@ async fn keeps_the_guards_of_the_pages_it_replaced() {
     for path in [
         "/",
         "/mcps",
+        "/tokens",
+        "/tokens/new",
+        "/tokens/install",
+        "/tokens/1/edit",
         "/credentials",
         "/credentials/new",
+        "/tailnets",
+        "/tailnets/new",
         "/approvals",
         "/logs",
         "/analytics",
@@ -139,7 +150,14 @@ async fn keeps_the_guards_of_the_pages_it_replaced() {
     // The OAuth clients and what the calls did are for administrators;
     // the approvals, for every member, of their own calls.
     let member = create_member(&app).await;
-    for path in ["/credentials", "/credentials/new", "/logs", "/analytics"] {
+    for path in [
+        "/credentials",
+        "/credentials/new",
+        "/tailnets",
+        "/tailnets/new",
+        "/logs",
+        "/analytics",
+    ] {
         let response = app.get(path).login_as(&member).send().await;
         assert_eq!(response.status, StatusCode::FOUND, "{path}");
         assert_eq!(response.location(), Some("/"), "{path}");
@@ -149,9 +167,12 @@ async fn keeps_the_guards_of_the_pages_it_replaced() {
             "{path}"
         );
     }
-    let approvals = app.get("/approvals").login_as(&member).send().await;
-    assert_eq!(approvals.status, StatusCode::OK);
-    assert!(is_live(&approvals.text()));
+    // The approvals and the tokens are for every member, each of their own.
+    for path in ["/approvals", "/tokens", "/tokens/new", "/tokens/install"] {
+        let response = app.get(path).login_as(&member).send().await;
+        assert_eq!(response.status, StatusCode::OK, "{path}");
+        assert!(is_live(&response.text()), "{path}");
+    }
     // Someone signed in has no business on the login page.
     let response = app.get("/login").login_as(&admin).send().await;
     assert_eq!(response.status, StatusCode::FOUND);
@@ -568,6 +589,8 @@ async fn lays_out_the_gateway_and_observability_screens() {
 
     // Each screen is the current entry of the sidebar, under its title.
     for (path, title) in [
+        ("/tokens", "Access tokens"),
+        ("/tailnets", "Tailnets"),
         ("/credentials", "Credentials"),
         ("/approvals", "Approvals"),
         ("/logs", "Logs"),
@@ -662,6 +685,12 @@ async fn scrolls_the_wide_tables_sideways() {
 
     let credentials = app.get("/credentials").login_as(&admin).send().await.text();
     assert!(scrolls_sideways(&credentials, "credentials"));
+    create_stored_access_token(&app, admin.id, |_| {}).await;
+    let tokens = app.get("/tokens").login_as(&admin).send().await.text();
+    assert!(scrolls_sideways(&tokens, "tokens"));
+    Tailnet::create_for_tests(&*app.core.db, Team::ROOT_ID, admin.id, "pro").await;
+    let tailnets = app.get("/tailnets").login_as(&admin).send().await.text();
+    assert!(scrolls_sideways(&tailnets, "tailnets"));
     let logs = app.get("/logs").login_as(&admin).send().await.text();
     assert!(scrolls_sideways(&logs, "logs"));
     let analytics = app.get("/analytics").login_as(&admin).send().await.text();
@@ -893,6 +922,20 @@ async fn refuses_a_member_the_handlers_the_credentials_screen_calls() {
     assert_eq!(after[0].client_id, credential.client_id);
 }
 
+const LEAKY_TAILNET: &str = "leaky-tailnet";
+
+/// Gives `user` another role in the Root Team, as an owner does from the
+/// team page, while the sessions they opened go on.
+async fn set_role(app: &TestApp, user: &User, role: TeamRole) {
+    sqlx::query("update `team_user` set `role` = ? where `team_id` = ? and `user_id` = ?")
+        .bind(role)
+        .bind(Team::ROOT_ID)
+        .bind(user.id)
+        .execute(&*app.core.db)
+        .await
+        .unwrap();
+}
+
 /// Changes what the database says of an account, as another request would.
 async fn run_sql(app: &TestApp, sql: &'static str, user_id: i64) {
     sqlx::query(sql)
@@ -900,6 +943,165 @@ async fn run_sql(app: &TestApp, sql: &'static str, user_id: i64) {
         .execute(&*app.core.db)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn shows_the_tailnets_over_the_socket_to_administrators_only() {
+    // Tailscale on, so that the form opens for those who may use it. No
+    // daemon starts: the tailnet of the test never joins.
+    let dir = tempfile::tempdir().unwrap();
+    let tailnets = mymcps_tailnet::Tailnets::new(mymcps_tailnet::TailnetsConfig {
+        binary: dir.path().join("tailscaled"),
+        data_dir: dir.path().join("data"),
+    });
+    let app = TestApp::with_upstream(|upstream| upstream.tailnets(Some(tailnets))).await;
+    let admin = create_admin(&app).await;
+    let member = create_member(&app).await;
+    Tailnet::create_for_tests(&*app.core.db, Team::ROOT_ID, admin.id, LEAKY_TAILNET).await;
+
+    let tailnets = socket_frames(&app, &admin, "/tailnets").await;
+    assert!(tailnets.contains(LEAKY_TAILNET), "{tailnets}");
+    let form = socket_frames(&app, &admin, "/tailnets/new").await;
+    assert!(form.contains("tailnet-name"), "{form}");
+
+    // A member who opens the socket on it is refused there, and loads
+    // nothing: neither the list nor the form.
+    for path in ["/tailnets", "/tailnets/new"] {
+        let frames = socket_frames(&app, &member, path).await;
+        assert!(frames.contains("Admin access required"), "{path}: {frames}");
+        assert!(!frames.contains(LEAKY_TAILNET), "{path}: {frames}");
+        assert!(!frames.contains("tailnet-auth-key"), "{path}: {frames}");
+        assert!(!frames.contains("tailnet-name"), "{path}: {frames}");
+    }
+
+    // An administrator made a member keeps their session, not the screen:
+    // the role is read again from the database, not from the session.
+    let demoted = create_admin(&app).await;
+    let before = socket_frames(&app, &demoted, "/tailnets").await;
+    assert!(before.contains(LEAKY_TAILNET), "{before}");
+    set_role(&app, &demoted, TeamRole::Member).await;
+    for path in ["/tailnets", "/tailnets/new"] {
+        let frames = socket_frames(&app, &demoted, path).await;
+        assert!(frames.contains("Admin access required"), "{path}: {frames}");
+        assert!(!frames.contains(LEAKY_TAILNET), "{path}: {frames}");
+        assert!(!frames.contains("tailnet-name"), "{path}: {frames}");
+    }
+}
+
+#[tokio::test]
+async fn shows_each_member_their_own_tokens_over_the_socket() {
+    let app = TestApp::new().await;
+    let admin = create_admin(&app).await;
+    let member = create_member(&app).await;
+    let theirs = create_stored_access_token(&app, admin.id, |token| {
+        token.name = "Admin agent".into();
+        token.token_prefix = "mcp_adminonly".into();
+    })
+    .await;
+    create_stored_access_token(&app, member.id, |token| {
+        token.name = "Member agent".into();
+        token.token_prefix = "mcp_memberown".into();
+    })
+    .await;
+
+    // An administrator sees the tokens of the team.
+    let all = socket_frames(&app, &admin, "/tokens").await;
+    assert!(
+        all.contains("Admin agent") && all.contains("Member agent"),
+        "{all}"
+    );
+
+    // A member sees theirs, and nothing of anyone else's.
+    let mine = socket_frames(&app, &member, "/tokens").await;
+    assert!(mine.contains("Member agent"), "{mine}");
+    assert!(!mine.contains("Admin agent"), "{mine}");
+    assert!(!mine.contains(&theirs.token_prefix), "{mine}");
+    // Nor can they open the form of a token that is not theirs.
+    let edit = socket_frames(&app, &member, &format!("/tokens/{}/edit", theirs.id)).await;
+    assert!(!edit.contains("Admin agent"), "{edit}");
+    assert!(!edit.contains("token-form"), "{edit}");
+
+    // An administrator made a member sees only their own from then on.
+    set_role(&app, &admin, TeamRole::Member).await;
+    let demoted = socket_frames(&app, &admin, "/tokens").await;
+    assert!(demoted.contains("Admin agent"), "{demoted}");
+    assert!(!demoted.contains("Member agent"), "{demoted}");
+
+    // Someone no longer in the team sees none.
+    sqlx::query("delete from `team_user` where `team_id` = ? and `user_id` = ?")
+        .bind(Team::ROOT_ID)
+        .bind(member.id)
+        .execute(&*app.core.db)
+        .await
+        .unwrap();
+    let removed = socket_frames(&app, &member, "/tokens").await;
+    assert!(!removed.contains("Member agent"), "{removed}");
+    assert!(!removed.contains("Admin agent"), "{removed}");
+}
+
+#[tokio::test]
+async fn refuses_a_member_the_handlers_the_tailnets_screen_calls() {
+    use axum::extract::{OriginalUri, Path, State};
+    use axum::response::IntoResponse;
+    use mymcps_web::routes::tailnets::{destroy, sign_in_again, store};
+
+    let app = TestApp::new().await;
+    let admin = create_admin(&app).await;
+    let member = create_member(&app).await;
+    let tailnet =
+        Tailnet::create_for_tests(&*app.core.db, Team::ROOT_ID, admin.id, LEAKY_TAILNET).await;
+    let mut context = context_of(&app, &member).await;
+    context.path = "/tailnets".into();
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-requested-with", "fetch".parse().unwrap());
+    let uri = || OriginalUri("/tailnets".parse().unwrap());
+    let mut input = serde_json::Map::new();
+    input.insert("name".into(), "evil".into());
+    input.insert("method".into(), "key".into());
+    input.insert("authKey".into(), "tskey-auth-evil".into());
+
+    // The screen calls these handlers itself, past the layer of the admin
+    // routes: they refuse a member on their own.
+    let created = store(
+        State(app.state.clone()),
+        context.clone(),
+        Session::default(),
+        CurrentUser(member.clone()),
+        uri(),
+        headers.clone(),
+        Input(input),
+    )
+    .await
+    .into_response();
+    assert_eq!(created.status(), StatusCode::FORBIDDEN);
+    let deleted = destroy(
+        State(app.state.clone()),
+        context.clone(),
+        Session::default(),
+        uri(),
+        headers.clone(),
+        Path(tailnet.id.to_string()),
+    )
+    .await
+    .into_response();
+    assert_eq!(deleted.status(), StatusCode::FORBIDDEN);
+    let signed_in = sign_in_again(
+        State(app.state.clone()),
+        context,
+        Session::default(),
+        uri(),
+        headers,
+        Path(tailnet.id.to_string()),
+    )
+    .await
+    .into_response();
+    assert_eq!(signed_in.status(), StatusCode::FORBIDDEN);
+
+    let after = Tailnet::of_team(&*app.core.db, Team::ROOT_ID)
+        .await
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].name, LEAKY_TAILNET);
 }
 
 /// Ends every session of an account, as a sign-out elsewhere or a new
@@ -1408,4 +1610,83 @@ async fn imports_a_backup_over_the_socket_only_into_an_instance_without_accounts
         .await
         .unwrap();
     assert_eq!(accounts, 3);
+}
+
+/// The id of the alert the session last showed (`{"t":"alert","a":{…}}`).
+fn alert_shown(said: &str) -> u64 {
+    serde_json::Deserializer::from_str(said)
+        .into_iter::<serde_json::Value>()
+        .filter_map(Result::ok)
+        .filter(|frame| frame["t"] == "alert")
+        .filter_map(|frame| frame["a"]["id"].as_u64())
+        .last()
+        .unwrap_or_else(|| panic!("no alert in {said}"))
+}
+
+/// The tokens of a socket older than a sign-out elsewhere or a new
+/// password: the screens it opens since then show none, and it neither
+/// creates nor deletes any. The account is read again, not only the team.
+#[tokio::test]
+async fn a_socket_older_than_a_sign_out_shows_and_changes_no_tokens() {
+    let app = TestApp::new().await;
+    let admin = create_admin(&app).await;
+    let address = app.listen().await;
+    create_stored_access_token(&app, admin.id, |token| {
+        token.name = "Revoked agent".into();
+        token.revoked_at = Some(mymcps_core::Timestamp::now());
+    })
+    .await;
+    let count = async || -> i64 {
+        sqlx::query_scalar("select count(*) from `access_tokens`")
+            .fetch_one(&*app.core.db)
+            .await
+            .unwrap()
+    };
+
+    let mut list = open_socket(&app, address, &admin, "/tokens").await;
+    let said = read_until_quiet(&mut list).await;
+    assert!(said.contains("Revoked agent"), "{said}");
+    let delete_all = node_with_attribute(&said, "data-action", "delete-all");
+    let mut form = open_socket(&app, address, &admin, "/tokens/new").await;
+    let said = read_until_quiet(&mut form).await;
+    let name = node_labelled(&said, "text_input", "Name");
+    let save = node_with_attribute(&said, "data-action", "save");
+
+    run_sql(&app, END_SESSIONS, admin.id).await;
+
+    // Deleting refuses: the confirmation is answered, the token stays.
+    send_event(
+        &mut list,
+        serde_json::json!({"t": "click", "id": delete_all}),
+    )
+    .await;
+    let said = read_until_quiet(&mut list).await;
+    let alert = alert_shown(&said);
+    send_event(
+        &mut list,
+        serde_json::json!({"t": "alert", "id": alert, "index": 0}),
+    )
+    .await;
+    read_until_quiet(&mut list).await;
+    assert_eq!(count().await, 1);
+
+    // Saving refuses: no token is created.
+    send_event(
+        &mut form,
+        serde_json::json!({"t": "input", "id": name, "v": "Taken over"}),
+    )
+    .await;
+    send_event(&mut form, serde_json::json!({"t": "click", "id": save})).await;
+    read_until_quiet(&mut form).await;
+    assert_eq!(count().await, 1);
+
+    // A screen the same socket opens since then shows none of them.
+    send_event(
+        &mut form,
+        serde_json::json!({"t": "link", "path": "/tokens"}),
+    )
+    .await;
+    let said = read_until_quiet(&mut form).await;
+    assert!(!said.contains("Revoked agent"), "{said}");
+    assert!(!said.contains("Taken over"), "{said}");
 }

@@ -11,6 +11,9 @@ use mymcps_core::models::{AccessToken, OauthClient, ScopeMode, User};
 use mymcps_gateway::access_token::{self, NewAccessToken, NewOauthGrant};
 use mymcps_web::install_config::{McpClient, McpInstallAuthMode, create_mcp_install_config};
 use mymcps_web::testing::factories::{create_admin, create_mcp, create_member};
+use mymcps_web::testing::screens::{
+    all, attribute, element, find as locate, heading, inner_text, is_live, text,
+};
 use mymcps_web::testing::{TestApp, TestResponse};
 use serde_json::json;
 
@@ -136,78 +139,90 @@ async fn follow(app: &TestApp, response: &TestResponse) -> TestResponse {
     app.get(location).session(response.session()).send().await
 }
 
-fn unescape(html: &str) -> String {
-    html.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
+/// The new token the page shows in its banner.
+fn created_token(page: &str) -> String {
+    let banner = element(page, "data-created", "");
+    text(element(banner, "data-copy-value", "created-token"))
 }
 
-/// The text of the element that carries this id, without its markup.
-fn text_of(page: &str, id: &str) -> String {
-    let marker = format!("id=\"{id}\"");
-    let start = page.find(&marker).unwrap_or_else(|| panic!("no #{id}"));
-    let open = start + page[start..].find('>').unwrap() + 1;
-    let tag_start = page[..start].rfind('<').unwrap();
-    let tag = page[tag_start + 1..start]
-        .split_whitespace()
-        .next()
-        .unwrap();
-    let close = open + page[open..].find(&format!("</{tag}>")).unwrap();
-    let mut text = String::new();
-    let mut inside_tag = false;
-    for character in page[open..close].chars() {
-        match character {
-            '<' => inside_tag = true,
-            '>' if inside_tag => inside_tag = false,
-            _ if !inside_tag => text.push(character),
-            _ => {}
-        }
-    }
-    unescape(&text)
-}
-
-/// The opening tag of the element that carries this id.
-fn tag_of<'a>(page: &'a str, id: &str) -> &'a str {
-    let marker = format!("id=\"{id}\"");
-    let at = page.find(&marker).unwrap_or_else(|| panic!("no #{id}"));
+/// The tag of the input a screen names with `data-testid`.
+fn input<'a>(page: &'a str, testid: &str) -> &'a str {
+    let at = page
+        .find(&format!(" data-testid=\"{testid}\""))
+        .unwrap_or_else(|| panic!("no input {testid}"));
     let start = page[..at].rfind('<').unwrap();
-    let end = at + page[at..].find('>').unwrap();
-    &page[start..=end]
+    &page[start..at + page[at..].find('>').unwrap() + 1]
 }
 
-/// The opening tag of the code block that holds this snippet of the install dialog.
-fn snippet_block<'a>(page: &'a str, id: &str) -> &'a str {
-    let at = page.find(&format!("id=\"{id}\"")).unwrap();
-    let start = page[..at].rfind("<div class=\"code-block\"").unwrap();
-    let end = start + page[start..].find('>').unwrap();
-    &page[start..=end]
-}
-
-fn is_hidden(tag: &str) -> bool {
-    tag.ends_with(" hidden>")
-}
-
-/// The part of the page a table row or a list row of this token takes.
-fn row_of<'a>(page: &'a str, opening: &str, closing: &str, name: &str) -> &'a str {
-    page.split(opening)
+/// The markup of the row of the list that names this token.
+fn table_row<'a>(page: &'a str, name: &str) -> &'a str {
+    let table = element(page, "data-table", "tokens");
+    let body = &table[table.find("<tbody>").expect("a table body")..];
+    body.split("<tr")
         .skip(1)
-        .map(|rest| rest.split(closing).next().unwrap_or(rest))
-        .find(|row| row.contains(name))
+        .find(|row| row.contains(&format!(">{name}</div>")))
         .unwrap_or_else(|| panic!("no row for {name}"))
 }
 
-fn table_row<'a>(page: &'a str, name: &str) -> &'a str {
-    let body = page.split("<tbody>").nth(1).expect("a table");
-    row_of(body, "<tr>", "</tr>", name)
+/// The text of each cell of a row.
+fn cells(row: &str) -> Vec<String> {
+    row.split("<td")
+        .skip(1)
+        .map(|cell| text(&format!("<td{cell}")))
+        .collect()
 }
 
-fn mobile_row<'a>(page: &'a str, name: &str) -> &'a str {
-    let list = page
-        .split("<section class=\"card hide-desktop\"")
-        .nth(1)
-        .expect("a mobile list");
-    row_of(list, "<div class=\"list-row\">", "</div></div>", name)
+/// What the menu of a row offers, in its order.
+fn actions(row: &str) -> Vec<&str> {
+    attribute(row, "data-actions")
+        .map_or(Vec::new(), |actions| actions.split_whitespace().collect())
+}
+
+/// The status badge of a row: its tone and its text.
+fn status(row: &str) -> (String, String) {
+    let (tone, badge) = all(row, "data-badge").pop().expect("a status badge");
+    (tone, text(badge))
+}
+
+/// The names of the rows of the list, in its order.
+fn row_names(page: &str) -> Vec<String> {
+    all(page, "data-token")
+        .into_iter()
+        .map(|(_, cell)| text(cell))
+        .collect()
+}
+
+/// The segments of a segmented control: the label of each, and the key
+/// of the chosen one.
+fn segments(page: &str, name: &str) -> (Vec<String>, String) {
+    let control = element(page, "data-segmented", name);
+    let segments = all(control, "data-segment");
+    let chosen = segments
+        .iter()
+        .find(|(_, segment)| segment.contains("data-chosen=\"true\""))
+        .map(|(key, _)| key.clone())
+        .expect("a chosen segment");
+    (
+        segments.iter().map(|(_, segment)| text(segment)).collect(),
+        chosen,
+    )
+}
+
+/// The snippet the install panel shows: which one, and its code.
+fn snippet(page: &str) -> (String, String) {
+    let panel = element(page, "data-section", "install");
+    let (id, block) = all(panel, "data-snippet").pop().expect("a snippet");
+    (id, inner_text(element(block, "data-code", "")))
+}
+
+/// Whether the snippet of the install panel can be copied.
+fn copyable(page: &str) -> bool {
+    locate(
+        element(page, "data-section", "install"),
+        "data-action",
+        "copy-snippet",
+    )
+    .is_some()
 }
 
 // ------------------------------------------------------------ access tokens
@@ -239,23 +254,30 @@ async fn creates_a_token_and_flashes_plaintext_only_once() {
     assert_eq!(token.created_by, admin.id);
 
     // The page that follows shows the token, in a banner and in the install
-    // dialog, and the browser is told to keep no copy of it.
+    // panel, and the browser is told to keep no copy of it.
     let shown = follow(&app, &response).await;
     assert_eq!(shown.status, StatusCode::OK);
     assert_eq!(shown.header("cache-control"), Some("no-store"));
     let page = shown.text();
-    assert_eq!(text_of(&page, "created-token"), plaintext);
-    assert!(page.contains("<div class=\"banner banner--success\" role=\"status\">"));
+    assert!(is_live(&page));
+    assert_eq!(created_token(&page), plaintext);
+    assert_eq!(
+        attribute(element(&page, "data-created", ""), "role"),
+        Some("status")
+    );
     // The sentence is the banner's: it is not said again in a toast.
     assert_eq!(page.matches(CREATED).count(), 1);
-    assert_eq!(page.matches(&plaintext).count(), 2 + 6);
+    // The banner, the field of the install panel and the snippet it shows.
+    assert_eq!(page.matches(&plaintext).count(), 3);
 
     // The page after that one has nothing of it left.
     let later = app.get("/tokens").session(shown.session()).send().await;
     assert_eq!(later.status, StatusCode::OK);
-    assert!(!later.text().contains(&plaintext));
-    assert!(!later.text().contains(CREATED));
-    assert!(!later.text().contains("id=\"created-token\""));
+    let later = later.text();
+    assert!(!later.contains(&plaintext));
+    assert!(!later.contains(CREATED));
+    assert!(locate(&later, "data-created", "").is_none());
+    assert!(locate(&later, "data-section", "install").is_none());
 }
 
 #[tokio::test]
@@ -282,7 +304,7 @@ async fn answers_the_page_script_with_where_to_go_and_never_with_the_token() {
         }
     }
     assert_eq!(
-        text_of(&follow(&app, &response).await.text(), "created-token"),
+        created_token(&follow(&app, &response).await.text()),
         plaintext
     );
 }
@@ -373,9 +395,8 @@ async fn creates_a_token_limited_to_the_selected_mcps() {
 async fn sends_a_refused_token_form_back_with_its_errors() {
     let app = TestApp::new().await;
     let admin = create_admin(&app).await;
-    let mcp = create_mcp(&app, admin.id, |mcp| mcp.enabled = false).await;
 
-    // To the page's script: the form again, to put in place of the one it sent.
+    // To the screen: what is wrong with each field, for its form to show.
     let response = app
         .post("/tokens")
         .login_as(&admin)
@@ -385,27 +406,16 @@ async fn sends_a_refused_token_form_back_with_its_errors() {
         .send()
         .await;
     assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let form = response.text();
-    assert!(form.starts_with("<form method=\"post\" action=\"/tokens\" data-async>"));
-    assert!(form.contains("name=\"_csrf\""));
-    assert!(tag_of(&form, "create-token-name").contains("aria-invalid=\"true\""));
     assert_eq!(
-        text_of(&form, "create-token-name-error"),
-        "The name field must be defined"
+        response.json(),
+        json!({
+            "message": "The name field must be defined",
+            "errors": {
+                "name": "The name field must be defined",
+                "mcpIds": "The mcpIds field must be defined",
+            },
+        })
     );
-    assert_eq!(
-        text_of(&form, "create-token-mcps-error"),
-        "The mcpIds field must be defined"
-    );
-    // What was chosen is kept, and the list it needs is shown.
-    assert!(form.contains("name=\"scopeMode\" value=\"selected\" checked>"));
-    assert!(form.contains(
-        "<fieldset class=\"field-group\" data-show-when=\"scopeMode=selected\" aria-describedby=\"create-token-mcps-error\">"
-    ));
-    assert!(form.contains(&format!(
-        "<span class=\"text-code-sm\">{}</span> <span class=\"badge\">Disabled</span>",
-        mcp.slug
-    )));
     assert!(find_by_name(&app, " ").await.is_none());
 
     // To a browser without the script: the first error, on the page it came from.
@@ -439,9 +449,10 @@ async fn sends_a_refused_token_form_back_with_its_errors() {
         .await;
     assert_eq!(unreadable_date.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
-        text_of(&unreadable_date.text(), "create-token-expires-error"),
+        unreadable_date.json()["errors"]["expiresAt"],
         "The expiresAt field must be a datetime value"
     );
+    assert!(find_by_name(&app, "Dated agent").await.is_none());
 }
 
 #[tokio::test]
@@ -739,26 +750,21 @@ async fn removes_the_permission_to_manage_mcps_and_keeps_the_connection() {
     let page = app.get("/tokens").login_as(&admin).send().await.text();
     let managing_row = table_row(&page, "Managing agent");
     // A line under the name: the Type column keeps a single badge.
-    assert!(
-        managing_row.contains("<span class=\"cell-sub cell-sub--warning\">Manages MCPs</span>")
-    );
+    assert!(locate(managing_row, "data-manages-mcps", "").is_some());
+    assert_eq!(cells(managing_row)[0], "Managing agent Manages MCPs");
+    assert_eq!(cells(managing_row)[1], "OAuth");
     // Every action of a row is in its menu, so the column never outgrows the table.
-    assert!(managing_row.contains(&format!(
-        "popovertarget=\"token-{}-actions\"",
-        managing.token.id
-    )));
-    assert!(managing_row.contains(&format!(
-        "<button type=\"submit\" class=\"menu__item\" role=\"menuitem\" form=\"remove-mcp-management-{}\">",
-        managing.token.id
-    )));
-    assert!(page.contains(&format!(
-        "<form id=\"remove-mcp-management-{}\" method=\"post\" action=\"/tokens/{}/remove-mcp-management\"",
-        managing.token.id, managing.token.id
-    )));
-    assert!(page.contains("Remove MCP management"));
-    assert!(!table_row(&page, "Reading agent").contains("Manages MCPs"));
-    assert!(!table_row(&page, "Manual agent").contains("Manages MCPs"));
-    assert_eq!(page.matches("<form id=\"remove-mcp-management-").count(), 1);
+    assert_eq!(actions(managing_row), ["remove-mcp-management", "revoke"]);
+    assert_eq!(
+        attribute(managing_row, "aria-label"),
+        Some("Actions for Managing agent")
+    );
+    for name in ["Reading agent", "Manual agent"] {
+        let row = table_row(&page, name);
+        assert!(locate(row, "data-manages-mcps", "").is_none(), "{name}");
+        assert!(!actions(row).contains(&"remove-mcp-management"), "{name}");
+    }
+    assert_eq!(page.matches("Manages MCPs").count(), 1);
 
     // A plain post, as a form without the script sends it.
     let forged = app
@@ -801,6 +807,7 @@ async fn removes_the_permission_to_manage_mcps_and_keeps_the_connection() {
     let page = app.get("/tokens").login_as(&admin).send().await.text();
     assert!(!page.contains("Manages MCPs"));
     assert!(!page.contains("remove-mcp-management"));
+    assert_eq!(actions(table_row(&page, "Managing agent")), ["revoke"]);
 
     // Nothing is left to remove, and a manual token never had it.
     for id in [managing.token.id, manual.id] {
@@ -958,13 +965,13 @@ async fn marks_an_active_token_that_ends_within_a_week_as_expiring() {
     .await;
 
     let page = app.get("/tokens").login_as(&admin).send().await.text();
-    assert!(
-        table_row(&page, "Soon token")
-            .contains("<span class=\"badge badge--warning\">Expiring</span>")
+    assert_eq!(
+        status(table_row(&page, "Soon token")),
+        ("warning".into(), "Expiring".into())
     );
-    assert!(
-        table_row(&page, "Later token")
-            .contains("<span class=\"badge badge--success\">Active</span>")
+    assert_eq!(
+        status(table_row(&page, "Later token")),
+        ("success".into(), "Active".into())
     );
 }
 
@@ -1006,44 +1013,45 @@ async fn marks_only_expired_and_revoked_tokens_as_deletable() {
 
     assert_eq!(response.status, StatusCode::OK);
     let page = response.text();
-    for deletable in [&tokens.revoked, &tokens.expired] {
-        assert!(page.contains(&format!("<form id=\"delete-token-{}\"", deletable.id)));
-        assert!(!page.contains(&format!("<form id=\"revoke-token-{}\"", deletable.id)));
+    // What can be deleted is deleted; what is active can only be revoked.
+    for name in ["Revoked token", "Expired token"] {
+        let row = actions(table_row(&page, name));
+        assert!(
+            row.contains(&"delete") && !row.contains(&"revoke"),
+            "{name}"
+        );
     }
-    assert!(!page.contains(&format!("<form id=\"delete-token-{}\"", tokens.active.id)));
-    assert!(page.contains(&format!("<form id=\"revoke-token-{}\"", tokens.active.id)));
+    let active = actions(table_row(&page, "Active token"));
+    assert!(active.contains(&"revoke") && !active.contains(&"delete"));
 
     // Newest first, each with its status.
-    let names: Vec<usize> = ["Revoked token", "Expired token", "Active token"]
-        .iter()
-        .map(|name| {
-            page.find(&format!("<td class=\"cell-strong\">{name}</td>"))
-                .unwrap()
-        })
-        .collect();
-    assert!(names.is_sorted());
-    assert!(table_row(&page, "Revoked token").contains("<span class=\"badge\">Revoked</span>"));
-    assert!(table_row(&page, "Expired token").contains("<span class=\"badge\">Expired</span>"));
-    assert!(
-        table_row(&page, "Active token")
-            .contains("<span class=\"badge badge--success\">Active</span>")
+    assert_eq!(
+        row_names(&page),
+        ["Revoked token", "Expired token", "Active token"]
+    );
+    assert_eq!(
+        status(table_row(&page, "Revoked token")),
+        ("neutral".into(), "Revoked".into())
+    );
+    assert_eq!(
+        status(table_row(&page, "Expired token")),
+        ("neutral".into(), "Expired".into())
+    );
+    assert_eq!(
+        status(table_row(&page, "Active token")),
+        ("success".into(), "Active".into())
     );
 
-    // "Delete all" names every token that can be deleted, and no other.
-    let delete_all = page
-        .split("data-confirm-title=\"Delete all expired and revoked tokens?\"")
-        .nth(1)
-        .unwrap()
-        .split("</form>")
-        .next()
-        .unwrap();
-    assert!(delete_all.contains(&format!("name=\"ids[]\" value=\"{}\"", tokens.expired.id)));
-    assert!(delete_all.contains(&format!("name=\"ids[]\" value=\"{}\"", tokens.revoked.id)));
-    assert!(!delete_all.contains(&format!("name=\"ids[]\" value=\"{}\"", tokens.active.id)));
-    assert!(page.contains("<p class=\"toolbar__note push-end\">2 expired or revoked</p>"));
-    assert!(page.contains(
-        "data-confirm=\"Permanently delete 2 tokens? This cannot be undone. Existing activity logs will keep their token names and identifiers.\""
-    ));
+    // "Delete all" counts every token that can be deleted, and no other.
+    let toolbar = element(&page, "data-toolbar", "");
+    assert_eq!(
+        text(element(toolbar, "data-deletable", "2")),
+        "2 expired or revoked"
+    );
+    assert_eq!(
+        attribute(element(toolbar, "data-action", "delete-all"), "aria-label"),
+        Some("Delete all expired and revoked tokens")
+    );
 }
 
 #[tokio::test]
@@ -1170,15 +1178,21 @@ async fn hides_inactive_bulk_selection_while_every_token_is_active() {
     let page = app.get("/tokens").login_as(&admin).send().await.text();
 
     assert!(page.contains("Active token"));
-    assert!(!page.contains("data-select-all"));
-    assert!(!page.contains("data-select-item"));
-    assert!(!page.contains("expired or revoked</p>"));
+    assert!(!page.contains("data-checkbox"));
+    assert!(!page.contains("data-deletable"));
+    assert!(locate(&page, "data-action", "delete-all").is_none());
     assert!(!page.contains("Delete all"));
-    assert!(page.contains("<a class=\"segment\" href=\"/tokens\" aria-current=\"true\">All 1</a>"));
-    assert!(page.contains("<a class=\"segment\" href=\"/tokens?status=active\">Active 1</a>"));
-    assert!(page.contains(
-        "<a class=\"segment\" href=\"/tokens?status=inactive\">Expired &amp; revoked 0</a>"
-    ));
+    assert_eq!(
+        segments(&page, "status"),
+        (
+            vec![
+                "All 1".to_string(),
+                "Active 1".to_string(),
+                "Expired & revoked 0".to_string()
+            ],
+            "all".to_string()
+        )
+    );
 
     // The view of what can be deleted is empty, and says so.
     let inactive = app
@@ -1188,7 +1202,9 @@ async fn hides_inactive_bulk_selection_while_every_token_is_active() {
         .await
         .text();
     assert!(inactive.contains("No expired or revoked tokens"));
-    assert!(!inactive.contains("<table"));
+    assert!(inactive.contains("Show all tokens"));
+    assert!(locate(&inactive, "data-table", "tokens").is_none());
+    assert_eq!(segments(&inactive, "status").1, "inactive");
 }
 
 #[tokio::test]
@@ -1203,25 +1219,14 @@ async fn offers_selection_and_confirmation_where_tokens_can_be_deleted() {
         .await
         .text();
     // Rows are selected in the view of what can be deleted, not in the others.
-    assert!(!all.contains("data-select-all"));
-    let expired_row = table_row(&all, "Expired token");
-    assert!(expired_row.contains("data-confirm-title=\"Delete tokens?\""));
-    assert!(expired_row.contains(
-        "data-confirm=\"Permanently delete 1 token? This cannot be undone. Existing activity logs will keep their token names and identifiers.\""
-    ));
-    assert!(
-        expired_row.contains("data-confirm-label=\"Delete tokens\" data-confirm-tone=\"critical\"")
+    assert!(!all.contains("data-checkbox"));
+    // Row actions are in the row menu, each behind the prompt it asks.
+    assert_eq!(
+        actions(table_row(&all, "Expired token")),
+        ["edit", "delete"]
     );
-    // Row actions are in the row menu: the destructive button is in the prompt.
-    assert!(expired_row.contains(
-        "<button type=\"submit\" class=\"menu__item menu__item--critical\" role=\"menuitem\" form=\"delete-token-"
-    ));
-    assert!(!expired_row.contains("class=\"button"));
-    let active_row = table_row(&all, "Active token");
-    assert!(active_row.contains("data-confirm-title=\"Revoke Active token?\""));
-    assert!(active_row.contains(
-        "data-confirm=\"Agents that use Active token lose access to the gateway immediately.\""
-    ));
+    assert_eq!(actions(table_row(&all, "Revoked token")), ["delete"]);
+    assert_eq!(actions(table_row(&all, "Active token")), ["edit", "revoke"]);
 
     let inactive = app
         .get("/tokens?status=inactive")
@@ -1229,30 +1234,40 @@ async fn offers_selection_and_confirmation_where_tokens_can_be_deleted() {
         .send()
         .await
         .text();
-    assert!(inactive.contains(
-        "<input type=\"checkbox\" class=\"checkbox\" data-select-all=\"#tokens-table\" aria-label=\"Select all\">"
-    ));
+    let table = element(&inactive, "data-table", "tokens");
+    let select_all = element(table, "aria-label", "Select all");
+    assert_eq!(attribute(select_all, "role"), Some("checkbox"));
+    assert_eq!(attribute(select_all, "data-checkbox"), Some("off"));
     for token in [&tokens.expired, &tokens.revoked] {
-        assert!(inactive.contains(&format!(
-            "<input type=\"checkbox\" class=\"checkbox\" name=\"ids[]\" value=\"{}\" form=\"delete-selected\" data-select-item aria-label=\"Select {} for deletion\">",
-            token.id, token.name
-        )));
+        let row = table_row(&inactive, &token.name);
+        let check = element(
+            row,
+            "aria-label",
+            &format!("Select {} for deletion", token.name),
+        );
+        assert_eq!(attribute(check, "role"), Some("checkbox"));
+        assert_eq!(attribute(check, "aria-checked"), Some("false"));
     }
     assert!(!inactive.contains("Active token"));
-    assert!(inactive.contains(
-        "<p class=\"toolbar__note push-end\" data-select-empty=\"#tokens-table\">2 expired or revoked</p>"
-    ));
-    let selected = tag_of(&inactive, "delete-selected");
-    assert!(selected.contains("action=\"/tokens?_method=DELETE&amp;status=inactive\""));
-    assert!(selected.contains("data-select-bar=\"#tokens-table\""));
-    assert!(selected.contains("data-confirm-title=\"Delete tokens?\""));
-    assert!(is_hidden(selected));
-    assert!(inactive.contains("<span data-select-count=\"#tokens-table\">0</span> selected"));
-    assert!(inactive.contains("Delete selected"));
-    assert!(inactive.contains("data-confirm-label=\"Delete all\""));
-    assert!(inactive.contains(
-        "<a class=\"segment\" href=\"/tokens?status=inactive\" aria-current=\"true\">Expired &amp; revoked 2</a>"
-    ));
+    assert_eq!(
+        text(element(&inactive, "data-deletable", "2")),
+        "2 expired or revoked"
+    );
+    // Nothing is selected yet: no bar for the selection.
+    assert!(!inactive.contains("data-selected-count"));
+    assert!(!inactive.contains("Delete selected"));
+    assert!(locate(&inactive, "data-action", "delete-all").is_some());
+    assert_eq!(
+        segments(&inactive, "status"),
+        (
+            vec![
+                "All 3".to_string(),
+                "Active 1".to_string(),
+                "Expired & revoked 2".to_string()
+            ],
+            "inactive".to_string()
+        )
+    );
 
     let active = app
         .get("/tokens?status=active")
@@ -1260,13 +1275,16 @@ async fn offers_selection_and_confirmation_where_tokens_can_be_deleted() {
         .send()
         .await
         .text();
-    assert!(table_row(&active, "Active token").contains("Revoke"));
-    assert!(!active.contains("<td class=\"cell-strong\">Expired token</td>"));
-    assert!(!active.contains("data-select-all"));
+    assert_eq!(
+        actions(table_row(&active, "Active token")),
+        ["edit", "revoke"]
+    );
+    assert_eq!(row_names(&active), ["Active token"]);
+    assert!(!active.contains("data-checkbox"));
 }
 
 #[tokio::test]
-async fn keeps_cleanup_and_row_actions_in_the_mobile_list() {
+async fn keeps_every_column_and_row_action_in_a_table_that_scrolls_sideways() {
     let app = TestApp::new().await;
     let tokens = create_cleanup_tokens(&app).await;
 
@@ -1277,39 +1295,55 @@ async fn keeps_cleanup_and_row_actions_in_the_mobile_list() {
         .await
         .text();
 
-    let expired = mobile_row(&page, "Expired token");
-    assert!(expired.contains("aria-label=\"Actions for Expired token\""));
-    assert!(expired.contains("data-dialog-open=\"#edit-token\" data-dialog-fetch"));
-    // The menu submits the forms of the table: each request exists once in the page.
-    assert!(expired.contains(&format!(
-        "<button type=\"submit\" class=\"menu__item menu__item--critical\" role=\"menuitem\" form=\"delete-token-{}\">",
-        tokens.expired.id
-    )));
-    assert!(!expired.contains("Revoke"));
-    assert_eq!(
-        page.matches(&format!("id=\"delete-token-{}\"", tokens.expired.id))
-            .count(),
-        1
-    );
-
-    let revoked = mobile_row(&page, "Revoked token");
-    assert!(!revoked.contains("Edit"));
-    assert!(revoked.contains(&format!("form=\"delete-token-{}\"", tokens.revoked.id)));
-
-    let active = mobile_row(&page, "Active token");
-    assert!(active.contains(&format!("form=\"revoke-token-{}\"", tokens.active.id)));
-    assert!(active.contains("Manual · "));
-    assert!(active.contains("… · All MCPs"));
-    assert!(active.contains("No expiry"));
-    assert!(active.contains("Never used"));
-    // No checkboxes under 768px.
+    // One table for every width: on a narrow screen it scrolls sideways
+    // instead of dropping columns or actions.
+    let scroller = page
+        .split("class=\"prism-scroll prism-scroll-x\"")
+        .nth(1)
+        .expect("a sideways scroll");
     assert!(
-        !page
-            .split("hide-desktop")
-            .nth(1)
-            .unwrap()
-            .contains("type=\"checkbox\" class=\"checkbox\" name=\"ids[]\"")
+        scroller
+            .trim_start_matches('>')
+            .contains("data-table=\"tokens\"")
     );
+    let table = element(&page, "data-table", "tokens");
+    let headers: Vec<String> = table
+        .split("<th ")
+        .skip(1)
+        .map(|header| text(&format!("<th {}", header.split("</th>").next().unwrap())))
+        .collect();
+    assert_eq!(
+        headers,
+        [
+            "Name",
+            "Type",
+            "Identifier",
+            "Scope",
+            "Expires",
+            "Last used",
+            "Status",
+            "Actions"
+        ]
+    );
+
+    for (name, menu) in [
+        ("Expired token", vec!["edit", "delete"]),
+        ("Revoked token", vec!["delete"]),
+        ("Active token", vec!["edit", "revoke"]),
+    ] {
+        let row = table_row(&page, name);
+        assert_eq!(actions(row), menu, "{name}");
+        assert_eq!(
+            attribute(element(row, "data-action", "more"), "aria-label"),
+            Some(format!("Actions for {name}").as_str())
+        );
+    }
+    let active = cells(table_row(&page, "Active token"));
+    assert_eq!(active[1], "Manual");
+    assert_eq!(active[2], format!("{}…", tokens.active.token_prefix));
+    assert_eq!(active[3], "All MCPs");
+    assert_eq!(active[4], "No expiry");
+    assert_eq!(active[5], "Never");
 }
 
 #[tokio::test]
@@ -1317,8 +1351,13 @@ async fn edits_active_and_expired_tokens_while_keeping_revoked_tokens_immutable(
     let app = TestApp::new().await;
     let admin = create_admin(&app).await;
     let mcp = create_mcp(&app, admin.id, |mcp| mcp.name = "Search MCP".into()).await;
+    let disabled = create_mcp(&app, admin.id, |mcp| {
+        mcp.name = "Paused MCP".into();
+        mcp.enabled = false;
+    })
+    .await;
     let expires_at = (Utc::now() + Duration::days(1)).trunc_subsecs(0);
-    let editable = create_token(&app, &admin, "Editable token", &[], Some(expires_at)).await;
+    let editable = create_token(&app, &admin, "Editable token", &[mcp.id], Some(expires_at)).await;
     let expired = create_token(
         &app,
         &admin,
@@ -1330,69 +1369,62 @@ async fn edits_active_and_expired_tokens_while_keeping_revoked_tokens_immutable(
     create_revoked_token(&app, &admin, "Revoked token").await;
 
     let page = app.get("/tokens").login_as(&admin).send().await.text();
-    let editable_row = table_row(&page, "Editable token");
-    assert!(editable_row.contains(&format!(
-        "<a class=\"menu__item\" role=\"menuitem\" href=\"/tokens/{}/edit\" data-dialog-open=\"#edit-token\" data-dialog-fetch>",
-        editable.id
-    )));
-    let expired_row = table_row(&page, "Expired token");
-    assert_eq!(expired_row.matches(">Edit</a>").count(), 1);
-    assert!(!expired_row.contains("Revoke"));
-    assert!(!table_row(&page, "Revoked token").contains(">Edit</a>"));
-    // The dialog is in the page, empty until "Edit" fills it.
-    assert!(page.contains(
-        "<dialog class=\"dialog dialog--sm\" id=\"edit-token\" aria-labelledby=\"edit-token-title\" data-dialog-return=\"/tokens\"><div data-fragment></div></dialog>"
-    ));
+    assert_eq!(
+        actions(table_row(&page, "Editable token")),
+        ["edit", "revoke"]
+    );
+    assert_eq!(
+        actions(table_row(&page, "Expired token")),
+        ["edit", "delete"]
+    );
+    assert!(!actions(table_row(&page, "Revoked token")).contains(&"edit"));
+    // No form until "Edit" opens one.
+    assert!(locate(&page, "data-section", "token-form").is_none());
 
-    // What "Edit" loads: the form of this token.
-    let dialog = app
+    // The address of "Edit": the list with the form of this token above it.
+    let opened = app
         .get(&format!("/tokens/{}/edit", editable.id))
         .login_as(&admin)
-        .header("x-requested-with", "fetch")
         .send()
         .await;
-    assert_eq!(dialog.status, StatusCode::OK);
-    let form = dialog.text();
-    assert!(form.starts_with(&format!(
-        "<form method=\"post\" action=\"/tokens/{}?_method=PUT\" data-async>",
-        editable.id
-    )));
-    assert_eq!(text_of(&form, "edit-token-title"), "Edit Editable token");
-    assert!(form.contains(&format!(
-        "<p class=\"dialog__subtitle\"><span class=\"text-code-md\">{}…</span></p>",
-        editable.token_prefix
-    )));
-    assert!(tag_of(&form, "edit-token-name").contains("value=\"Editable token\""));
-    assert!(form.contains("name=\"scopeMode\" value=\"all\" checked>"));
-    let expires = tag_of(&form, "edit-token-expires");
-    assert!(expires.contains(&format!(
-        "value=\"{}\"",
-        expires_at.format("%Y-%m-%dT%H:%M")
-    )));
-    assert!(expires.contains(&format!(
-        "data-utc=\"{}\"",
-        expires_at.format("%Y-%m-%dT%H:%M:%S.000Z")
-    )));
-    assert!(form.contains(&format!(
-        "<input type=\"checkbox\" class=\"checkbox\" name=\"mcpIds[]\" value=\"{}\">",
-        mcp.id
-    )));
-    assert!(form.contains("<span class=\"choice__label\">Search MCP</span>"));
+    assert_eq!(opened.status, StatusCode::OK);
+    let opened = opened.text();
+    assert!(is_live(&opened));
+    assert_eq!(heading(&opened, 1), "Access tokens");
+    let form = element(&opened, "data-section", "token-form");
+    assert_eq!(
+        attribute(form, "data-editing"),
+        Some(editable.id.to_string().as_str())
+    );
+    assert_eq!(heading(form, 2), "Edit Editable token");
+    assert!(text(form).contains(&format!("{}…", editable.token_prefix)));
+    assert_eq!(
+        attribute(input(form, "token-name"), "value"),
+        Some("Editable token")
+    );
+    assert_eq!(
+        attribute(element(form, "data-option", "selected"), "data-chosen"),
+        Some("true")
+    );
+    assert_eq!(
+        attribute(element(form, "data-option", "all"), "data-chosen"),
+        Some("false")
+    );
+    // Its MCPs, the chosen one checked, a disabled one said so.
+    let choice = element(form, "data-choice", &mcp.id.to_string());
+    assert!(text(choice).contains("Search MCP"));
+    assert_eq!(attribute(choice, "data-checkbox"), Some("on"));
+    let paused = element(form, "data-choice", &disabled.id.to_string());
+    assert_eq!(attribute(paused, "data-checkbox"), Some("off"));
+    assert!(text(paused).contains(&format!("{} Disabled", disabled.slug)));
+    // Its expiry, to the second.
+    let expires = element(form, "data-field", "expiresAt");
+    assert!(expires.contains("type=\"datetime-local\""));
+    assert!(expires.contains(&format!("=\"{}\"", expires_at.timestamp())));
+    // Nothing of a secret: the token is never shown again.
+    assert_eq!(text(element(form, "data-action", "save")), "Save changes");
 
-    // Without the script the same address is the page with that dialog open.
-    let plain = app
-        .get(&format!("/tokens/{}/edit", editable.id))
-        .login_as(&admin)
-        .send()
-        .await
-        .text();
-    assert!(plain.contains(
-        "<dialog class=\"dialog dialog--sm\" id=\"edit-token\" aria-labelledby=\"edit-token-title\" data-open data-dialog-return=\"/tokens\"><div data-fragment><form"
-    ));
-    assert!(plain.contains("Edit Editable token"));
-    assert!(plain.contains("<h1 class=\"page-header__title\">Access tokens</h1>"));
-
-    // Saving, as the script sends it.
+    // Saving, as the screen sends it.
     let saved = app
         .post(&format!("/tokens/{}?_method=PUT", editable.id))
         .login_as(&admin)
@@ -1411,12 +1443,14 @@ async fn edits_active_and_expired_tokens_while_keeping_revoked_tokens_immutable(
         .await;
     assert_eq!(saved.status, StatusCode::NO_CONTENT);
     assert_eq!(saved.header("x-location"), Some("/tokens"));
+    assert_eq!(
+        flashed_text(&saved, "success").as_deref(),
+        Some("Token updated")
+    );
     let after = follow(&app, &saved).await.text();
-    let updated_row = table_row(&after, "Browser edited token");
-    assert!(updated_row.contains("<td>1 MCP</td>"));
-    assert!(after.contains("Token updated"));
+    assert_eq!(cells(table_row(&after, "Browser edited token"))[3], "1 MCP");
 
-    // A refused change comes back in the dialog, which stays open.
+    // A refused change says what is wrong, field by field, and changes nothing.
     let refused = app
         .post(&format!(
             "/tokens/{}?_method=PUT&status=inactive",
@@ -1429,21 +1463,15 @@ async fn edits_active_and_expired_tokens_while_keeping_revoked_tokens_immutable(
         .send()
         .await;
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let form = refused.text();
-    assert!(form.starts_with(&format!(
-        "<form method=\"post\" action=\"/tokens/{}?_method=PUT&amp;status=inactive\" data-async>",
-        expired.id
-    )));
-    assert_eq!(text_of(&form, "edit-token-title"), "Edit Expired token");
     assert_eq!(
-        text_of(&form, "edit-token-name-error"),
-        "The name field must be defined"
+        refused.json()["errors"],
+        json!({ "name": "The name field must be defined" })
     );
     assert_eq!(find(&app, expired.id).await.unwrap().name, "Expired token");
 }
 
 #[tokio::test]
-async fn opens_the_dialog_its_address_names() {
+async fn opens_the_panel_its_address_names() {
     let app = TestApp::new().await;
     let admin = create_admin(&app).await;
     let get = |path: &'static str| {
@@ -1452,48 +1480,63 @@ async fn opens_the_dialog_its_address_names() {
     };
 
     let list = get("/tokens").await;
-    assert!(!tag_of(&list, "create-token").contains("data-open"));
-    assert!(!tag_of(&list, "install").contains("data-open"));
-    assert!(list.contains(
-        "<a class=\"button button--primary\" href=\"/tokens/new\" data-dialog-open=\"#create-token\">"
-    ));
-    assert!(list.contains(
-        "<a class=\"button button--secondary\" href=\"/tokens/install\" data-dialog-open=\"#install\">"
-    ));
+    assert!(locate(&list, "data-section", "token-form").is_none());
+    assert!(locate(&list, "data-section", "install").is_none());
+    assert_eq!(
+        attribute(element(&list, "data-action", "create-token"), "href"),
+        Some("/tokens/new")
+    );
+    assert_eq!(
+        attribute(element(&list, "data-action", "install"), "href"),
+        Some("/tokens/install")
+    );
 
     let create = get("/tokens/new").await;
-    assert!(tag_of(&create, "create-token").contains(" data-open "));
-    assert!(tag_of(&create, "create-token").contains("data-dialog-return=\"/tokens\""));
-    assert!(!tag_of(&create, "install").contains("data-open"));
-    assert!(create.contains("<form method=\"post\" action=\"/tokens\" data-async>"));
-    assert_eq!(text_of(&create, "create-token-title"), "Create token");
-    // No MCP yet: the list of the form says so.
-    assert!(create.contains("Add an MCP first"));
+    let form = element(&create, "data-section", "token-form");
+    assert_eq!(attribute(form, "data-editing"), Some("new"));
+    assert_eq!(heading(form, 2), "Create token");
+    assert_eq!(
+        attribute(element(form, "data-option", "all"), "data-chosen"),
+        Some("true")
+    );
+    assert_eq!(text(element(form, "data-action", "save")), "Create token");
+    assert!(locate(&create, "data-section", "install").is_none());
+    // The MCPs to check are there once "Selected MCPs" is chosen.
+    assert!(locate(form, "data-mcp-choices", "").is_none());
 
     let install = get("/tokens/install?status=active").await;
-    assert!(tag_of(&install, "install").contains(" data-open "));
-    assert!(tag_of(&install, "install").contains("data-dialog-return=\"/tokens?status=active\""));
-    assert!(!tag_of(&install, "create-token").contains("data-open"));
+    assert!(locate(&install, "data-section", "install").is_some());
+    assert!(locate(&install, "data-section", "token-form").is_none());
+    // Its button is the panel itself.
+    assert!(locate(&install, "data-action", "install").is_none());
 
     // Without a token yet, the list is an invitation.
-    assert!(list.contains("<p class=\"empty-state__title\">No tokens yet</p>"));
+    assert!(list.contains("No tokens yet"));
     assert!(list.contains("Create a token so agents can call the gateway."));
-    assert!(!list.contains("class=\"toolbar\""));
+    assert!(locate(&list, "data-toolbar", "").is_none());
+    assert!(locate(&list, "data-table", "tokens").is_none());
 }
 
-/// The twelve snippets of the install dialog.
-fn snippets() -> Vec<(McpClient, McpInstallAuthMode, bool, String)> {
+/// The twelve snippets of the install panel: each one's choices, the
+/// address that opens the panel on it, and the name the panel gives it.
+fn snippets() -> Vec<(McpClient, McpInstallAuthMode, bool, String, String)> {
     let mut all = Vec::new();
     for client in McpClient::ALL {
         for auth in [McpInstallAuthMode::Oauth, McpInstallAuthMode::Token] {
             for lazy in [false, true] {
+                let path = format!(
+                    "/tokens/install?client={}&auth={}{}",
+                    client.key(),
+                    auth.key(),
+                    if lazy { "&lazy=on" } else { "" }
+                );
                 let id = format!(
-                    "install-{}-{}{}",
+                    "{}-{}{}",
                     client.key(),
                     auth.key(),
                     if lazy { "-lazy" } else { "" }
                 );
-                all.push((client, auth, lazy, id));
+                all.push((client, auth, lazy, path, id));
             }
         }
     }
@@ -1505,10 +1548,9 @@ async fn builds_copyable_configurations_for_codex_claude_and_cursor() {
     let app = TestApp::new().await;
     let admin = create_admin(&app).await;
 
-    let page = app.get("/tokens").login_as(&admin).send().await.text();
-
     // Every snippet is what the Node app wrote for the same choices.
-    for (client, auth, lazy, id) in snippets() {
+    for (client, auth, lazy, path, id) in snippets() {
+        let page = app.get(&path).login_as(&admin).send().await.text();
         let expected = create_mcp_install_config(
             client,
             "http://localhost:3333/mcp",
@@ -1516,92 +1558,103 @@ async fn builds_copyable_configurations_for_codex_claude_and_cursor() {
             lazy,
             auth,
         );
-        assert_eq!(text_of(&page, &id), expected.code, "{id}");
-        let block = snippet_block(&page, &id);
-        assert!(block.contains(&format!(
-            "data-show-when=\"auth={}&amp;lazy={}\"",
-            auth.key(),
-            if lazy { "on" } else { "off" }
-        )));
-        // The dialog opens on OAuth, lazy tool mode off.
+        assert_eq!(snippet(&page), (id.clone(), expected.code), "{id}");
+        let block = element(&page, "data-snippet", &id);
+        assert!(text(block).starts_with(expected.title), "{id}");
+        assert_eq!(segments(&page, "client").1, client.key(), "{id}");
+        assert_eq!(segments(&page, "auth").1, auth.key(), "{id}");
+        // A label-free switch: its name is for assistive technology only.
+        let setting = element(&page, "data-setting", "lazy");
+        let switch = element(setting, "role", "switch");
+        assert_eq!(text(switch), "", "{id}");
         assert_eq!(
-            is_hidden(block),
-            !(auth == McpInstallAuthMode::Oauth && !lazy),
+            attribute(switch, "aria-checked"),
+            Some(if lazy { "true" } else { "false" }),
+            "{id}"
+        );
+        // An OAuth snippet can be copied at once; a token one once a token is there.
+        assert_eq!(copyable(&page), auth == McpInstallAuthMode::Oauth, "{id}");
+        assert_eq!(
+            page.contains("Paste an access token to enable copying."),
+            auth == McpInstallAuthMode::Token,
             "{id}"
         );
     }
+
+    let claude = app
+        .get("/tokens/install?client=claude")
+        .login_as(&admin)
+        .send()
+        .await
+        .text();
     assert_eq!(
-        text_of(&page, "install-claude-oauth"),
+        snippet(&claude).1,
         "claude mcp add --transport http --scope user mymcps 'http://localhost:3333/mcp'\nclaude mcp get mymcps"
     );
-    assert!(text_of(&page, "install-codex-token-lazy").contains(
+    let codex = app
+        .get("/tokens/install?client=codex&auth=token&lazy=on")
+        .login_as(&admin)
+        .send()
+        .await
+        .text();
+    assert!(snippet(&codex).1.contains(
         "http_headers = { Authorization = \"Bearer <YOUR_ACCESS_TOKEN>\", \"X-MyMCPs-Tool-Mode\" = \"lazy\" }"
     ));
-    assert!(
-        text_of(&page, "install-cursor-token-lazy").contains("\"X-MyMCPs-Tool-Mode\": \"lazy\"")
-    );
-
-    // The token typed in the dialog is written into the snippets by the
-    // script, escaped for its place.
-    assert!(page.contains(
-        "Authorization = &quot;Bearer <span data-bind=\"token\" data-bind-format=\"json\" data-bind-empty=\"&lt;YOUR_ACCESS_TOKEN&gt;\">&lt;YOUR_ACCESS_TOKEN&gt;</span>&quot;"
-    ));
-    assert!(page.contains(
-        "--header 'Authorization: Bearer <span data-bind=\"token\" data-bind-format=\"shell\" data-bind-empty=\"&lt;YOUR_ACCESS_TOKEN&gt;\">&lt;YOUR_ACCESS_TOKEN&gt;</span>'"
-    ));
-    let token = tag_of(&page, "install-token");
+    // The token field: hidden while typed, filled by nothing but the person.
+    let token = input(&codex, "install-token");
     assert!(token.contains("type=\"password\""));
-    assert!(token.contains("placeholder=\"Paste your MyMCPs access token\""));
-    assert!(token.contains("data-bind-source=\"token\""));
-    assert!(!token.contains("value="));
-    assert!(page.contains(
-        "data-password-toggle=\"#install-token\" aria-pressed=\"false\" aria-label=\"Show access token\" data-label-pressed=\"Hide access token\""
-    ));
-    assert!(
-        page.contains("<input type=\"checkbox\" class=\"switch\" role=\"switch\" name=\"lazy\">")
+    assert_eq!(
+        attribute(token, "placeholder"),
+        Some("Paste your MyMCPs access token")
     );
-    // The form of the dialog is never sent.
-    assert!(page.contains(
-        "<form method=\"dialog\" data-bind-scope><button type=\"submit\" disabled hidden></button>"
-    ));
+    assert_eq!(attribute(token, "value").unwrap_or_default(), "");
+    assert!(locate(&codex, "aria-label", "Show access token").is_some());
+    let cursor = app
+        .get("/tokens/install?client=cursor&auth=token&lazy=on")
+        .login_as(&admin)
+        .send()
+        .await
+        .text();
+    assert!(
+        snippet(&cursor)
+            .1
+            .contains("\"X-MyMCPs-Tool-Mode\": \"lazy\"")
+    );
 
-    // Each client has its file name and its two steps, identifiers as code.
+    // Each client has its file name and its two steps.
     for (client, title, restart, verify) in [
         (
             "codex",
             "~/.codex/config.toml",
             "Save the file, then restart Codex or restart the IDE extension.",
-            "Open <code class=\"code\">/mcp</code> in Codex and confirm that <code class=\"code\">mymcps</code> is connected.",
+            "Open /mcp in Codex and confirm that mymcps is connected.",
         ),
         (
             "claude",
             "Terminal",
             "Restart Claude Code after the command completes.",
-            "Run <code class=\"code\">/mcp</code> in Claude Code and confirm that <code class=\"code\">mymcps</code> is connected.",
+            "Run /mcp in Claude Code and confirm that mymcps is connected.",
         ),
         (
             "cursor",
             "~/.cursor/mcp.json",
             "Save the file, then restart Cursor.",
-            "Open Cursor MCP settings and confirm that <code class=\"code\">mymcps</code> is enabled.",
+            "Open Cursor MCP settings and confirm that mymcps is enabled.",
         ),
     ] {
-        let panel = page
-            .split(&format!("id=\"install-panel-{client}\""))
-            .nth(1)
-            .unwrap()
-            .split("</ol>")
-            .next()
-            .unwrap();
+        let page = app
+            .get(&format!("/tokens/install?client={client}"))
+            .login_as(&admin)
+            .send()
+            .await
+            .text();
+        let block = element(&page, "data-snippet", &format!("{client}-oauth"));
+        assert!(text(block).starts_with(title), "{client}");
         assert_eq!(
-            panel
-                .matches(&format!("<span class=\"code-block__title\">{title}</span>"))
-                .count(),
-            4
+            text(element(&page, "data-steps", "")),
+            format!("1 {restart} 2 {verify}"),
+            "{client}"
         );
-        assert!(panel.contains(&format!(
-            "<ol class=\"steps\"><li class=\"step\"><span>{restart}</span></li><li class=\"step\"><span>{verify}</span></li>"
-        )));
     }
 }
 
@@ -1617,44 +1670,53 @@ async fn opens_in_oauth_mode_without_requiring_a_token() {
         .await
         .text();
 
-    assert!(page.contains("name=\"auth\" value=\"oauth\" checked>OAuth (recommended)"));
-    assert!(page.contains("name=\"auth\" value=\"token\">Access token"));
-    assert!(page.contains("<div class=\"banner\" role=\"status\" data-show-when=\"auth=oauth\">"));
-    assert!(page.contains("No token to copy"));
-    assert!(page.contains("<div class=\"stack gap-300\" data-show-when=\"auth=token\" hidden>"));
-    // What is shown asks for no token and sends no header.
-    for id in [
-        "install-codex-oauth",
-        "install-claude-oauth",
-        "install-cursor-oauth",
-    ] {
-        assert!(!is_hidden(snippet_block(&page, id)));
-        let snippet = text_of(&page, id);
-        assert!(!snippet.contains("Authorization"));
-        assert!(!snippet.contains("<YOUR_ACCESS_TOKEN>"));
-        assert!(!snippet.contains("--header"));
-        assert!(!snippet.contains("\"headers\""));
-    }
-    // An OAuth snippet can be copied at once; a token one once a token is there.
-    assert!(page.contains(
-        "<button type=\"button\" class=\"icon-button\" data-copy-target=\"#install-claude-oauth\" aria-label=\"Copy\">"
-    ));
-    assert!(page.contains(
-        "<button type=\"button\" class=\"icon-button\" data-copy-target=\"#install-claude-token\" data-show-when=\"token!=\" aria-label=\"Copy\" hidden>"
-    ));
-    assert!(page.contains(
-        "<div class=\"banner\" role=\"status\" data-show-when=\"auth=token&amp;token=\" hidden>"
-    ));
-
-    // Claude is the client the dialog opens on.
-    assert!(tag_of(&page, "install-tab-claude").contains("aria-selected=\"true\">"));
-    assert!(tag_of(&page, "install-tab-codex").contains("aria-selected=\"false\" tabindex=\"-1\""));
-    assert!(
-        tag_of(&page, "install-tab-cursor").contains("aria-selected=\"false\" tabindex=\"-1\"")
+    assert_eq!(
+        segments(&page, "auth"),
+        (
+            vec![
+                "OAuth (recommended)".to_string(),
+                "Access token".to_string()
+            ],
+            "oauth".to_string()
+        )
     );
-    assert!(!is_hidden(tag_of(&page, "install-panel-claude")));
-    assert!(is_hidden(tag_of(&page, "install-panel-codex")));
-    assert!(is_hidden(tag_of(&page, "install-panel-cursor")));
+    assert!(page.contains("No token to copy"));
+    assert!(!page.contains("data-testid=\"install-token\""));
+    // What is shown asks for no token and sends no header.
+    let (id, code) = snippet(&page);
+    assert_eq!(id, "claude-oauth");
+    assert!(!code.contains("Authorization"));
+    assert!(!code.contains("<YOUR_ACCESS_TOKEN>"));
+    assert!(!code.contains("--header"));
+    assert!(!code.contains("\"headers\""));
+    // An OAuth snippet can be copied at once.
+    assert!(copyable(&page));
+    assert!(!page.contains("Paste an access token to enable copying."));
+
+    // Claude is the client the panel opens on.
+    assert_eq!(
+        segments(&page, "client"),
+        (
+            vec![
+                "Codex".to_string(),
+                "Claude".to_string(),
+                "Cursor".to_string()
+            ],
+            "claude".to_string()
+        )
+    );
+
+    // A token snippet waits for a token before it can be copied.
+    let token = app
+        .get("/tokens/install?auth=token")
+        .login_as(&admin)
+        .send()
+        .await
+        .text();
+    assert_eq!(snippet(&token).0, "claude-token");
+    assert!(!copyable(&token));
+    assert!(token.contains("Paste an access token to enable copying."));
+    assert!(token.contains("Your token will be stored in plaintext"));
 }
 
 #[tokio::test]
@@ -1673,41 +1735,28 @@ async fn opens_with_the_newly_created_access_token_pre_filled_and_visible() {
     let plaintext = flashed_text(&created, "createdPlaintext").unwrap();
     let page = follow(&app, &created).await.text();
 
-    assert!(tag_of(&page, "install").contains(" data-open "));
-    assert!(page.contains("name=\"auth\" value=\"oauth\">OAuth (recommended)"));
-    assert!(page.contains("name=\"auth\" value=\"token\" checked>Access token"));
-    let token = tag_of(&page, "install-token");
+    assert!(locate(&page, "data-section", "install").is_some());
+    assert_eq!(segments(&page, "auth").1, "token");
+    let token = input(&page, "install-token");
     assert!(token.contains("type=\"text\""));
-    assert!(token.contains(&format!("value=\"{plaintext}\"")));
-    assert!(page.contains(
-        "data-password-toggle=\"#install-token\" aria-pressed=\"true\" aria-label=\"Hide access token\" data-label=\"Show access token\" data-label-pressed=\"Hide access token\""
-    ));
+    assert_eq!(attribute(token, "value"), Some(plaintext.as_str()));
+    assert!(locate(&page, "aria-label", "Hide access token").is_some());
 
-    // The token is in the snippets, and they can be copied.
-    for (client, auth, lazy, id) in snippets() {
-        let expected =
-            create_mcp_install_config(client, "http://localhost:3333/mcp", &plaintext, lazy, auth);
-        assert_eq!(text_of(&page, &id), expected.code, "{id}");
-        assert_eq!(
-            is_hidden(snippet_block(&page, &id)),
-            !(auth == McpInstallAuthMode::Token && !lazy),
-            "{id}"
-        );
-    }
-    assert!(page.contains(
-        "<button type=\"button\" class=\"icon-button\" data-copy-target=\"#install-claude-token\" data-show-when=\"token!=\" aria-label=\"Copy\">"
-    ));
-    assert!(page.contains(
-        "<div class=\"banner\" role=\"status\" data-show-when=\"auth=token&amp;token=\" hidden>"
-    ));
-    // The new token is the first row of the list.
-    assert!(
-        page.split("<tbody>")
-            .nth(1)
-            .unwrap()
-            .trim_start_matches("<tr>")
-            .starts_with("<td class=\"cell-strong\">Fresh install token</td>")
+    // The token is in the snippet, and it can be copied.
+    let expected = create_mcp_install_config(
+        McpClient::Claude,
+        "http://localhost:3333/mcp",
+        &plaintext,
+        false,
+        McpInstallAuthMode::Token,
     );
+    assert_eq!(snippet(&page), ("claude-token".to_string(), expected.code));
+    assert!(copyable(&page));
+    assert!(!page.contains("Paste an access token to enable copying."));
+    // The new token is the first row of the list.
+    assert_eq!(row_names(&page)[0], "Fresh install token");
+    // Never in an address: what the panel's choices write in the URL.
+    assert!(!page.contains(&format!("={plaintext}")));
 }
 
 #[tokio::test]
@@ -1723,48 +1772,48 @@ async fn shows_no_gateway_url_and_no_oauth_while_app_url_is_not_set() {
             .await
             .text();
 
-        assert!(page.contains(
-            "<span class=\"copy-field__value\">Configure APP_URL to reveal the gateway URL.</span>"
-        ));
-        assert!(page.contains(
-            "<button type=\"button\" class=\"icon-button\" disabled title=\"Set APP_URL to enable public links\" aria-label=\"Copy gateway URL\">"
-        ));
-        assert!(!page.contains("id=\"gateway-url\""));
+        let field = element(&page, "data-copy-field", "gateway-url");
+        assert_eq!(text(field), "Configure APP_URL to reveal the gateway URL.");
+        let copy = element(field, "aria-label", "Copy gateway URL");
+        assert_eq!(attribute(copy, "aria-disabled"), Some("true"));
+        assert_eq!(
+            attribute(copy, "title"),
+            Some("Set APP_URL to enable public links")
+        );
+        assert!(locate(&page, "data-copy-value", "gateway-url").is_none());
 
-        // The install dialog is left with tokens, and nothing in it can be copied.
-        assert!(page.contains("<input type=\"hidden\" name=\"auth\" value=\"token\">"));
+        // The install panel is left with tokens, and nothing in it can be copied.
+        assert!(locate(&page, "data-segmented", "auth").is_none());
         assert!(!page.contains("OAuth (recommended)"));
         assert!(page.contains("OAuth is unavailable"));
         assert!(page.contains(
-            "Set <code class=\"code\">APP_URL</code> to this instance's public HTTPS origin to enable OAuth installation."
+            "Set APP_URL to this instance&#39;s public HTTPS origin to enable OAuth installation."
         ));
-        assert!(!page.contains("data-copy-target=\"#install-"));
+        assert!(!copyable(&page));
         assert_eq!(
             page.matches("Configure APP_URL before copying this configuration.")
                 .count(),
-            3
+            1
         );
         assert!(!page.contains("Paste an access token to enable copying."));
-        for (client, auth, lazy, id) in snippets() {
+        for (client, _, lazy, path, _) in snippets() {
+            let page = app.get(&path).login_as(&admin).send().await.text();
             let expected = create_mcp_install_config(
                 client,
                 "<YOUR_GATEWAY_URL>",
                 "<YOUR_ACCESS_TOKEN>",
                 lazy,
-                auth,
+                McpInstallAuthMode::Token,
             );
-            assert_eq!(text_of(&page, &id), expected.code, "{id}");
-            assert_eq!(
-                is_hidden(snippet_block(&page, &id)),
-                !(auth == McpInstallAuthMode::Token && !lazy),
-                "{id}"
-            );
+            let id = format!("{}-token{}", client.key(), if lazy { "-lazy" } else { "" });
+            assert_eq!(snippet(&page), (id.clone(), expected.code), "{path}");
+            assert!(!copyable(&page), "{path}");
         }
     }
 }
 
 #[tokio::test]
-async fn renders_dates_day_first_for_the_page_script_to_localize() {
+async fn renders_dates_day_first_to_the_minute() {
     let app = TestApp::new().await;
     let admin = create_admin(&app).await;
     let displayed_at = DateTime::parse_from_rfc3339("2035-09-06T11:13:52Z")
@@ -1777,21 +1826,10 @@ async fn renders_dates_day_first_for_the_page_script_to_localize() {
 
     let page = app.get("/tokens").login_as(&admin).send().await.text();
 
-    // To the minute in the table, with the instant for the script.
-    let row = table_row(&page, "Day-first token");
-    assert!(row.contains(
-        "<td><time datetime=\"2035-09-06T11:13:52.000Z\" data-format=\"minute\">06/09/2035, 11:13</time></td>"
-    ));
-    assert!(row.contains(
-        "<td class=\"cell-secondary\"><time datetime=\"2035-09-06T11:13:52.000Z\" data-format=\"minute\">06/09/2035, 11:13</time></td>"
-    ));
-    let mobile = mobile_row(&page, "Day-first token");
-    assert!(mobile.contains(
-        "Expires <time datetime=\"2035-09-06T11:13:52.000Z\" data-format=\"date\">06/09/2035</time>"
-    ));
-    assert!(mobile.contains(
-        "Last used <time datetime=\"2035-09-06T11:13:52.000Z\">06/09/2035, 11:13:52</time>"
-    ));
+    // To the minute, day first, in the zone of the instance (UTC here).
+    let row = cells(table_row(&page, "Day-first token"));
+    assert_eq!(row[4], "06/09/2035, 11:13");
+    assert_eq!(row[5], "06/09/2035, 11:13");
 
     // A connection shows when its refresh token expires, not its access token.
     let refresh_expires_at = find(&app, connection.id)
@@ -1799,23 +1837,22 @@ async fn renders_dates_day_first_for_the_page_script_to_localize() {
         .unwrap()
         .oauth_refresh_expires_at
         .unwrap();
-    let row = table_row(&page, "Day-first connection");
-    assert!(row.contains(&format!(
-        "<time datetime=\"{}\" data-format=\"minute\">",
-        refresh_expires_at.to_iso()
-    )));
-    assert!(row.contains("<span class=\"badge badge--no-dot\">OAuth</span>"));
-    assert!(row.contains("<td class=\"cell-secondary\">Never</td>"));
-    assert!(row.contains(
-        "data-confirm=\"Revoking this OAuth connection stops both its access and refresh tokens.\""
-    ));
-    assert!(!row.contains(">Edit</a>"));
-    let manual = table_row(&page, "Day-first token");
-    assert!(manual.contains("<span class=\"badge badge--no-dot\">Manual</span>"));
-    assert!(manual.contains(&format!(
-        "<td class=\"cell-code\">{}…</td>",
-        token.token_prefix
-    )));
+    let connection_row = table_row(&page, "Day-first connection");
+    let row = cells(connection_row);
+    assert_eq!(
+        row[4],
+        refresh_expires_at
+            .as_datetime()
+            .format("%d/%m/%Y, %H:%M")
+            .to_string()
+    );
+    assert_eq!(row[1], "OAuth");
+    assert_eq!(row[5], "Never");
+    // A connection is revoked, never edited.
+    assert_eq!(actions(connection_row), ["revoke"]);
+    let manual = cells(table_row(&page, "Day-first token"));
+    assert_eq!(manual[1], "Manual");
+    assert_eq!(manual[2], format!("{}…", token.token_prefix));
 }
 
 #[tokio::test]
@@ -1832,57 +1869,41 @@ async fn pages_through_the_tokens_of_a_view() {
         let request = app.get(path).login_as(&admin);
         async move { request.send().await.text() }
     };
+    let range = |page: &str| text(element(page, "data-range", ""));
+    let page_button = |page: &str, label: &str| {
+        attribute(element(page, "aria-label", label), "aria-disabled") != Some("true")
+    };
 
     let first = get("/tokens").await;
-    assert!(first.contains("All 30</a>"));
-    assert!(first.contains("Active 27</a>"));
-    assert!(first.contains("Expired &amp; revoked 3</a>"));
     assert_eq!(
-        first
-            .split("<tbody>")
-            .nth(1)
-            .unwrap()
-            .split("</tbody>")
-            .next()
-            .unwrap()
-            .matches("<tr>")
-            .count(),
-        25
+        segments(&first, "status").0,
+        ["All 30", "Active 27", "Expired & revoked 3"]
     );
-    assert!(first.contains("<p class=\"table-footer__note\">25 per page</p>"));
-    assert!(first.contains("<span class=\"pagination__range\">1–25 of 30</span>"));
-    assert!(first.contains(
-        "<a class=\"icon-button icon-button--secondary\" aria-disabled=\"true\" aria-label=\"Previous page\">"
-    ));
-    assert!(first.contains(
-        "<a class=\"icon-button icon-button--secondary\" href=\"/tokens?page=2\" aria-label=\"Next page\">"
-    ));
+    assert_eq!(row_names(&first).len(), 25);
+    assert!(text(element(&first, "data-pagination", "")).starts_with("25 per page"));
+    assert_eq!(range(&first), "1–25 of 30");
+    assert!(!page_button(&first, "Previous page"));
+    assert!(page_button(&first, "Next page"));
     // The newest are first.
     assert!(first.contains("Retired 2"));
     assert!(!first.contains("Agent 00"));
 
     let second = get("/tokens?page=2").await;
-    assert!(second.contains("<span class=\"pagination__range\">26–30 of 30</span>"));
-    assert!(second.contains(
-        "<a class=\"icon-button icon-button--secondary\" href=\"/tokens\" aria-label=\"Previous page\">"
-    ));
+    assert_eq!(range(&second), "26–30 of 30");
+    assert!(page_button(&second, "Previous page"));
+    assert!(!page_button(&second, "Next page"));
     assert!(second.contains("Agent 00"));
-    // The forms of a page come back to it.
-    assert!(second.contains("/revoke?page=2\""));
-    assert!(tag_of(&second, "create-token").contains("data-dialog-return=\"/tokens?page=2\""));
 
     let active = get("/tokens?status=active&page=2").await;
-    assert!(active.contains("<span class=\"pagination__range\">26–27 of 27</span>"));
-    assert!(active.contains(
-        "<a class=\"icon-button icon-button--secondary\" href=\"/tokens?status=active\" aria-label=\"Previous page\">"
-    ));
-    assert!(active.contains("/revoke?status=active&amp;page=2\""));
+    assert_eq!(range(&active), "26–27 of 27");
+    assert_eq!(segments(&active, "status").1, "active");
 
     // A page past the end is the last one, and a view that is not one is the whole list.
     let beyond = get("/tokens?status=inactive&page=9").await;
-    assert!(beyond.contains("<span class=\"pagination__range\">1–3 of 3</span>"));
+    assert_eq!(range(&beyond), "1–3 of 3");
     let unknown = get("/tokens?status=everything&page=first").await;
-    assert!(unknown.contains("<span class=\"pagination__range\">1–25 of 30</span>"));
+    assert_eq!(range(&unknown), "1–25 of 30");
+    assert_eq!(segments(&unknown, "status").1, "all");
 }
 
 // ------------------------------------------------- hardening: browser history
