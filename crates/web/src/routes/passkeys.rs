@@ -10,7 +10,7 @@
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, post};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
@@ -31,10 +31,9 @@ use crate::error::{AppError, is_fetch};
 use crate::forms::{FormState, refusal};
 use crate::input::Input;
 use crate::redirect::redirect_to;
-use crate::respond::{fragment, navigate};
+use crate::respond::{navigate, refused_form};
 use crate::routes::FeatureRoutes;
 use crate::routes::auth::consume;
-use crate::routes::logs::{fragment_target, uncached};
 use crate::routes::settings::{
     self, PasswordCheck, REMOVE_PASSKEY_FORM, confirm_current_password, wrong_current_password,
 };
@@ -46,10 +45,15 @@ use crate::validators::two_factor::{
     CONFIRM_PASSWORD_VALIDATOR, NEW_PASSKEY_VALIDATOR, PASSKEY_ASSERTION_VALIDATOR,
     PASSKEY_REGISTRATION_VALIDATOR,
 };
-use crate::views::shell::PageContext;
-use crate::views::two_factor::{
-    ISSUER, REMOVE_PASSKEY_DIALOG, add_passkey_form, remove_passkey_form, remove_passkey_href,
-};
+
+/// The name authenticator apps and passkey prompts show for this instance.
+pub const ISSUER: &str = "MyMCPs";
+
+/// Where the dialog that removes a passkey is drawn open: the address its
+/// row links to (`crate::live::settings`).
+pub fn remove_passkey_href(passkey: &Passkey) -> String {
+    format!("/settings/passkeys/{}/delete", passkey.id)
+}
 
 /// Session key of the challenge a passkey was asked to answer.
 pub(crate) const CEREMONY_KEY: &str = "passkeyCeremony";
@@ -73,7 +77,6 @@ pub fn routes() -> FeatureRoutes {
         signed_in: Router::new()
             .route("/settings/passkeys/options", post(options))
             .route("/settings/passkeys", post(store))
-            .route("/settings/passkeys/{id}/delete", get(confirm_destroy))
             .route("/settings/passkeys/{id}", delete(destroy)),
         ..Default::default()
     }
@@ -192,17 +195,11 @@ struct NewPasskey {
 /// takes, or the form again with what is wrong.
 pub async fn options(
     State(state): State<AppState>,
-    context: PageContext,
     session: Session,
     CurrentUser(user): CurrentUser,
     Input(input): Input,
 ) -> Result<Response, AppError> {
-    let refused = |form: FormState| {
-        fragment(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            add_passkey_form(&context, &form),
-        )
-    };
+    let refused = |form: FormState| refused_form(&form);
     let NewPasskey {
         name,
         current_password,
@@ -355,28 +352,14 @@ async fn find_passkey(
         .filter(|passkey| passkey.user_id == user.id))
 }
 
-/// `GET /settings/passkeys/{id}/delete`: the Settings page with the dialog
-/// that removes this passkey open. The page script asks for the content of
-/// the dialog alone.
-pub async fn confirm_destroy(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    CurrentUser(user): CurrentUser,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Response, AppError> {
-    let Some(passkey) = find_passkey(&state, &user, &id).await? else {
-        session.flash("error", "Passkey not found");
-        return Ok(navigate(&headers, "/settings"));
-    };
-    if is_fetch(&headers) && fragment_target(&headers).as_deref() == Some(REMOVE_PASSKEY_DIALOG) {
-        return Ok(uncached(fragment(
-            StatusCode::OK,
-            remove_passkey_form(&context, &passkey, &FormState::default()),
-        )));
-    }
-    settings::render(&state, &context, &session, &user, Some(&passkey)).await
+/// The passkey of this account a route names, if any: the dialog of
+/// `/settings/passkeys/{id}/delete` opens on it.
+pub(crate) async fn own_passkey(
+    state: &AppState,
+    user: &User,
+    id: &str,
+) -> Result<Option<Passkey>, sqlx::Error> {
+    find_passkey(state, user, id).await
 }
 
 #[derive(Deserialize)]
@@ -391,7 +374,6 @@ struct Confirmation {
 /// when the account has no authenticator app either.
 pub async fn destroy(
     State(state): State<AppState>,
-    context: PageContext,
     session: Session,
     CurrentUser(user): CurrentUser,
     headers: HeaderMap,
@@ -406,10 +388,7 @@ pub async fn destroy(
     // browser goes to the page that shows the dialog open on it.
     let refused = |form: FormState| {
         if is_fetch(&headers) {
-            return fragment(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                remove_passkey_form(&context, &passkey, &form),
-            );
+            return refused_form(&form);
         }
         form.flash(&session);
         session.flash(settings::REFUSED_FORM_KEY, REMOVE_PASSKEY_FORM);

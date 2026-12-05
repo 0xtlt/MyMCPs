@@ -18,7 +18,9 @@ use mymcps_web::testing::factories::{
     PASSWORD, create_account, create_admin, create_invite, create_mcp, create_member, create_owner,
     create_super_admin, create_team, create_user, join_team, make_super_admin,
 };
-use mymcps_web::testing::screens::{element, text};
+use mymcps_web::testing::screens::{
+    all, attribute, element, field_error, find, heading, input, is_live, row, text, toasts,
+};
 use mymcps_web::testing::{TestApp, TestRequest, TestResponse};
 use serde_json::json;
 use support::*;
@@ -131,6 +133,25 @@ async fn find_mcp(app: &TestApp, id: i64) -> Option<Mcp> {
     Mcp::find(&*app.core.db, id).await.unwrap()
 }
 
+/// The dialog `name`, drawn open above the screen on the first paint.
+fn open_dialog<'a>(page: &'a str, name: &str) -> &'a str {
+    element(
+        element(page, "data-modal", "first-paint"),
+        "data-dialog",
+        name,
+    )
+}
+
+/// The title of a dialog.
+fn dialog_title(dialog: &str) -> String {
+    text(element(dialog, "aria-level", "2"))
+}
+
+/// What the sidebar says of the viewer: their initials, name and role.
+fn nav_user(page: &str) -> String {
+    text(element(page, "data-nav-user", ""))
+}
+
 async fn page(app: &TestApp, user: &User, team_id: i64, path: &str) -> String {
     let response = app.get(path).login_as(user).in_team(team_id).send().await;
     assert_eq!(response.status, StatusCode::OK, "{path}");
@@ -176,10 +197,11 @@ async fn registration_is_closed_until_someone_who_runs_the_instance_opens_it() {
     assert!(!registration_open(&app).await);
 
     let settings = app.get("/settings").login_as(&owner).send().await.text();
-    assert!(settings.contains("<span class=\"setting-row__title\">Allow registration</span>"));
-    assert!(settings.contains(
-        "<input type=\"checkbox\" class=\"switch\" role=\"switch\" name=\"registrationEnabled\">"
-    ));
+    let switch = element(&settings, "data-setting", "registrationEnabled");
+    assert_eq!(attribute(switch, "role"), Some("switch"));
+    assert_eq!(attribute(switch, "aria-label"), Some("Allow registration"));
+    assert_eq!(attribute(switch, "aria-checked"), Some("false"));
+    assert!(text(element(&settings, "data-section", "instance")).contains("Allow registration"));
     let opened = set_registration(&app, &owner, true).await;
     assert_redirect(&opened, "/settings");
     assert_eq!(
@@ -188,7 +210,13 @@ async fn registration_is_closed_until_someone_who_runs_the_instance_opens_it() {
     );
     assert!(registration_open(&app).await);
     let settings = app.get("/settings").login_as(&owner).send().await.text();
-    assert!(settings.contains("name=\"registrationEnabled\" checked>"));
+    assert_eq!(
+        attribute(
+            element(&settings, "data-setting", "registrationEnabled"),
+            "aria-checked"
+        ),
+        Some("true")
+    );
 
     // The screens before sign-in say so, and lead to the sign-up page.
     let login = app.get("/login").send().await.text();
@@ -201,10 +229,17 @@ async fn registration_is_closed_until_someone_who_runs_the_instance_opens_it() {
     let form = app.get("/signup").send().await;
     assert_eq!(form.status, StatusCode::OK);
     let form = form.text();
-    assert!(form.contains("<form class=\"form\" method=\"post\" action=\"/signup\">"));
-    for field in ["fullName", "email", "password", "passwordConfirmation"] {
-        assert!(form.contains(&format!("name=\"{field}\"")), "{field}");
+    assert!(is_live(&form));
+    let fields = element(&form, "data-form", "account");
+    for label in ["Full name", "Email", "Password", "Confirm password"] {
+        assert!(input(fields, label).contains("value=\"\""), "{label}");
     }
+    assert!(input(fields, "Password").contains("type=\"password\""));
+    assert!(input(fields, "Confirm password").contains("type=\"password\""));
+    assert_eq!(
+        text(element(&form, "data-action", "submit")),
+        "Create account"
+    );
 
     // Saving the settings with the switch off closes it again.
     set_registration(&app, &owner, false).await;
@@ -251,7 +286,7 @@ async fn a_new_account_gets_a_team_of_its_own_and_nothing_of_the_others() {
         .send()
         .await
         .text();
-    assert!(team.contains("<h1 class=\"page-header__title\">Nina New's Team</h1>"));
+    assert_eq!(heading(&team, 1), "Nina New's Team");
     assert!(team.contains("You own this team"));
     let mcps = app
         .get("/mcps")
@@ -310,7 +345,13 @@ async fn a_new_account_gets_a_team_of_its_own_and_nothing_of_the_others() {
         .send()
         .await
         .text();
-    assert!(shown.contains("value=\"otto@example.com\""));
+    assert!(input(&shown, "Email").contains("value=\"otto@example.com\""));
+    assert!(input(&shown, "Full name").contains("value=\"Otto\""));
+    let errors = mismatch.flashed("errors").unwrap();
+    assert_eq!(
+        field_error(&shown, "Password").as_deref(),
+        errors["password"].as_str()
+    );
     assert!(!shown.contains("something else"));
     assert_eq!(count(&app, "select count(*) from `users`").await, 2);
 }
@@ -380,18 +421,14 @@ async fn anyone_creates_a_team_and_goes_from_one_of_theirs_to_another() {
     let stored = User::find(&*app.core.db, member.id).await.unwrap().unwrap();
     assert_eq!(stored.current_team_id, Some(research.id));
     let elsewhere = app.get("/team").login_as(&stored).send().await.text();
-    assert!(elsewhere.contains("<h1 class=\"page-header__title\">Research</h1>"));
+    assert_eq!(heading(&elsewhere, 1), "Research");
     assert!(elsewhere.contains("You own this team"));
-    assert!(elsewhere.contains("<span class=\"nav-user__role\">Owner</span>"));
-    assert!(elsewhere.contains("href=\"/teams/new\""));
-    // Both teams are in the switcher, the current one marked.
-    assert!(elsewhere.contains(&format!(
-        "<input type=\"hidden\" name=\"teamId\" value=\"{}\"><button type=\"submit\" class=\"menu__item\" role=\"menuitemradio\" aria-checked=\"true\">",
-        research.id
-    )));
-    assert!(elsewhere.contains(
-        "<input type=\"hidden\" name=\"teamId\" value=\"1\"><button type=\"submit\" class=\"menu__item\" role=\"menuitemradio\" aria-checked=\"false\">"
-    ));
+    assert!(nav_user(&elsewhere).ends_with(" Owner"));
+    // The switcher names the team they work in now; its menu, which the
+    // client opens, lists their teams and the way to a new one.
+    let switcher = element(&elsewhere, "data-team-switcher", &research.id.to_string());
+    assert_eq!(text(switcher), "Research");
+    assert!(switcher.contains("aria-label=\"Team: Research. Switch team\""));
 
     // Back to the Root Team, where they are a member.
     let switched = app
@@ -409,8 +446,9 @@ async fn anyone_creates_a_team_and_goes_from_one_of_theirs_to_another() {
         .send()
         .await
         .text();
-    assert!(root.contains("<h1 class=\"page-header__title\">Root Team</h1>"));
-    assert!(root.contains("<span class=\"nav-user__role\">Member</span>"));
+    assert_eq!(heading(&root, 1), "Root Team");
+    assert!(nav_user(&root).ends_with(" Member"));
+    assert!(find(&root, "data-team-switcher", "1").is_some());
 
     // A team they are not in is answered like no team, and changes nothing.
     for team_id in [foreign.id.to_string(), "999999".into(), "abc".into()] {
@@ -448,9 +486,12 @@ async fn sends_the_create_team_form_back_with_what_is_wrong() {
         .send()
         .await;
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let form = refused.text();
-    assert!(form.starts_with("<form method=\"post\" action=\"/teams\" data-async>"));
-    assert!(form.contains("aria-invalid=\"true\" aria-describedby=\"create-team-name-error\""));
+    assert_eq!(refused.header("cache-control"), Some("no-store"));
+    let answer = refused.json();
+    let error = answer["errors"]["name"]
+        .as_str()
+        .expect("an error on the name");
+    assert_eq!(answer["message"].as_str(), Some(error));
 
     // Without the script, the page behind the link of the switcher shows
     // the dialog open on what was refused.
@@ -468,10 +509,19 @@ async fn sends_the_create_team_form_back_with_what_is_wrong() {
         .send()
         .await
         .text();
-    assert!(page.contains("id=\"create-team\" aria-labelledby=\"create-team-title\" data-dialog-reset data-open data-dialog-return=\"/team\">"));
-    assert!(page.contains("id=\"create-team-name-error\">"));
-    assert!(page.contains("value=\"Kept\""));
-    assert_eq!(page.matches("id=\"create-team\"").count(), 1);
+    let errors = plain.flashed("errors").unwrap();
+    // Drawn open on the first paint, above the screen.
+    let modal = element(&page, "data-modal", "first-paint");
+    let dialog = element(modal, "data-dialog", "create-team");
+    assert_eq!(
+        field_error(dialog, "Name").as_deref(),
+        errors["name"].as_str()
+    );
+    assert!(input(dialog, "Name").contains("value=\"\""));
+    assert!(input(dialog, "Description").contains("value=\"Kept\""));
+    assert_eq!(page.matches(" data-dialog=\"create-team\"").count(), 1);
+    // And no toast says it again.
+    assert_eq!(toasts(&page), "");
     assert_eq!(count(&app, "select count(*) from `teams`").await, 1);
 }
 
@@ -880,10 +930,29 @@ async fn nobody_changes_someone_ranked_above_them_nor_gives_a_role_above_their_o
 
     // The page offers an administrator what they may do, and no more.
     let page = page(&app, &admin, Team::ROOT_ID, "/team").await;
-    assert!(page.contains(&format!("action=\"/members/{}?_method=PATCH\"", member.id)));
-    assert!(!page.contains(&format!("action=\"/members/{}?_method=PATCH\"", owner.id)));
-    assert!(!page.contains("name=\"role\" value=\"owner\""));
-    assert!(page.contains("<span class=\"badge badge--no-dot\">Owner</span>"));
+    let menu = |user: &User| {
+        find(
+            row(&page, "data-member", &user.email),
+            "data-action",
+            "member-menu",
+        )
+        .and_then(|menu| attribute(menu, "data-roles"))
+    };
+    assert_eq!(menu(&member), Some("admin,member"));
+    assert_eq!(menu(&owner), None);
+    assert_eq!(menu(&second_owner), None);
+    assert!(!page.contains("owner,"));
+    assert!(text(row(&page, "data-member", &owner.email)).contains("Owner"));
+    assert!(text(row(&page, "data-member", &admin.email)).ends_with("You"));
+    // An owner is offered every role.
+    let page = crate::page(&app, &owner, Team::ROOT_ID, "/team").await;
+    let offered = find(
+        row(&page, "data-member", &second_owner.email),
+        "data-action",
+        "member-menu",
+    )
+    .and_then(|menu| attribute(menu, "data-roles"));
+    assert_eq!(offered, Some("owner,admin,member"));
 
     // An owner: anyone, any role, other owners included.
     let made = change(&owner, &admin, "owner").await;
@@ -946,7 +1015,12 @@ async fn an_owner_renames_a_team_and_deletes_it_once_it_has_no_mcp() {
         .send()
         .await
         .text();
-    assert!(shown.contains("id=\"team-name-error\">"));
+    let general = element(&shown, "data-section", "general");
+    assert_eq!(
+        field_error(general, "Name").as_deref(),
+        refused.flashed("errors").unwrap()["name"].as_str()
+    );
+    assert!(input(general, "Name").contains("value=\"\""));
 
     // Deleting it is for an owner, and the page only offers it to one.
     let delete = async |user: &User, team_id: i64| {
@@ -963,17 +1037,21 @@ async fn an_owner_renames_a_team_and_deletes_it_once_it_has_no_mcp() {
         flash(&refused, "error").as_deref(),
         Some("Only an owner can delete a team")
     );
-    assert!(
-        !page(&app, &admin, team.id, "/team")
-            .await
-            .contains("Danger zone")
-    );
+    let admin_page = page(&app, &admin, team.id, "/team").await;
+    assert!(!admin_page.contains("Danger zone"));
+    assert!(find(&admin_page, "data-action", "delete-team").is_none());
 
     // Not while it has MCPs: those hold credentials someone set up.
     let danger = page(&app, &owner, team.id, "/team").await;
     assert!(danger.contains("Danger zone"));
     assert!(danger.contains("Delete the MCPs of this team before you delete it."));
-    assert!(!danger.contains("action=\"/team?_method=DELETE\""));
+    assert_eq!(
+        attribute(
+            element(&danger, "data-action", "delete-team"),
+            "aria-disabled"
+        ),
+        Some("true")
+    );
     let refused = delete(&owner, team.id).await;
     assert_eq!(
         flash(&refused, "error").as_deref(),
@@ -999,7 +1077,9 @@ async fn an_owner_renames_a_team_and_deletes_it_once_it_has_no_mcp() {
 
     mcp.delete(&*app.core.db).await.unwrap();
     let danger = page(&app, &owner, team.id, "/team").await;
-    assert!(danger.contains("action=\"/team?_method=DELETE\""));
+    let button = element(&danger, "data-action", "delete-team");
+    assert_eq!(attribute(button, "aria-label"), Some("Delete team"));
+    assert_eq!(attribute(button, "aria-disabled"), None);
     let deleted = delete(&owner, team.id).await;
     assert_redirect(&deleted, "/");
     assert_eq!(flash(&deleted, "success").as_deref(), Some("Team deleted"));
@@ -1013,7 +1093,7 @@ async fn an_owner_renames_a_team_and_deletes_it_once_it_has_no_mcp() {
         .send()
         .await
         .text();
-    assert!(next.contains("<h1 class=\"page-header__title\">Test User's Team</h1>"));
+    assert_eq!(heading(&next, 1), "Test User's Team");
     let stranded = app.get("/team").login_as(&admin).send().await;
     assert_eq!(stranded.status, StatusCode::OK);
     assert_eq!(
@@ -1063,9 +1143,13 @@ async fn an_invite_carries_a_role_and_nobody_invites_above_their_own() {
 
     // The dialog of an administrator offers no owner, and the server gives none.
     let dialog = page(&app, &admin, Team::ROOT_ID, "/team").await;
-    assert!(dialog.contains("<option value=\"member\">Member</option>"));
-    assert!(dialog.contains("<option value=\"admin\">Admin</option>"));
-    assert!(!dialog.contains("<option value=\"owner\""));
+    assert_eq!(
+        attribute(
+            element(&dialog, "data-action", "create-invite"),
+            "data-roles"
+        ),
+        Some("member,admin")
+    );
     let refused = from_script(app.post("/invites"))
         .login_as(&admin)
         .csrf()
@@ -1073,16 +1157,22 @@ async fn an_invite_carries_a_role_and_nobody_invites_above_their_own() {
         .send()
         .await;
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(refused.text().contains("Only an owner can invite an owner"));
+    assert_eq!(
+        refused.json()["errors"]["role"].as_str(),
+        Some("Only an owner can invite an owner")
+    );
     assert!(stored("new-owner@example.com").await.is_none());
     let unknown = invite(&admin, "new-owner@example.com", "root").await;
     assert!(unknown.flashed("error").is_some());
     assert!(stored("new-owner@example.com").await.is_none());
 
-    assert!(
-        page(&app, &owner, Team::ROOT_ID, "/team")
-            .await
-            .contains("<option value=\"owner\">Owner</option>")
+    let dialog = page(&app, &owner, Team::ROOT_ID, "/team").await;
+    assert_eq!(
+        attribute(
+            element(&dialog, "data-action", "create-invite"),
+            "data-roles"
+        ),
+        Some("member,admin,owner")
     );
     invite(&owner, "new-owner@example.com", "owner").await;
     let new_owner = stored("new-owner@example.com").await.unwrap();
@@ -1092,10 +1182,18 @@ async fn an_invite_carries_a_role_and_nobody_invites_above_their_own() {
     // administrator is not shown the invite of an owner, and does not
     // remove it either. They see and remove the invites they could make.
     let listed = page(&app, &admin, Team::ROOT_ID, "/team").await;
+    let invites = element(&listed, "data-section", "invites");
+    assert!(find(invites, "data-invite", "new-admin@example.com").is_some());
     assert!(listed.contains(&new_admin.token));
     assert!(!listed.contains(&new_owner.token));
     assert!(!listed.contains("new-owner@example.com"));
     let listed = page(&app, &owner, Team::ROOT_ID, "/team").await;
+    let invites = element(&listed, "data-section", "invites");
+    for email in ["new-admin@example.com", "new-owner@example.com"] {
+        let row = row(invites, "data-invite", email);
+        assert!(find(row, "data-action", "invite-menu").is_some(), "{email}");
+        assert!(text(row).contains("Pending"), "{email}");
+    }
     assert!(listed.contains(&new_admin.token) && listed.contains(&new_owner.token));
     let response = app
         .delete(&format!("/invites/{}", new_owner.id))
@@ -1160,7 +1258,7 @@ async fn an_invite_carries_a_role_and_nobody_invites_above_their_own() {
         .send()
         .await
         .text();
-    assert!(home.contains("<h1 class=\"page-header__title\">Root Team</h1>"));
+    assert_eq!(heading(&home, 1), "Root Team");
     // An administrator of the Root Team runs that team, not the instance.
     assert!(!ada.is_super_admin);
     let users = app.get("/users").session(accepted.session()).send().await;
@@ -1348,37 +1446,42 @@ async fn those_who_run_the_instance_see_its_accounts_and_delete_them() {
     }
 
     let listed = page(&app, &owner, Team::ROOT_ID, "/users").await;
-    assert!(listed.contains("<h1 class=\"page-header__title\">Users</h1>"));
+    assert!(is_live(&listed));
+    assert_eq!(heading(&listed, 1), "Users");
     assert!(listed.contains("4 accounts can sign in to this instance"));
-    for email in [
-        "owner@example.com",
-        "admin@example.com",
-        "member@example.com",
-    ] {
-        assert!(listed.contains(email), "{email}");
-    }
+    let users = element(&listed, "data-section", "users");
+    assert_eq!(all(users, "data-user").len(), 4);
     // One of them runs the instance, whatever the others are in the Root
-    // Team: said once in the table, once in the list of a narrow screen.
-    let badge = "<span class=\"badge badge--no-dot\">Super admin</span>";
-    assert_eq!(listed.matches(badge).count(), 2);
-    assert_eq!(
-        listed
-            .matches("<span class=\"badge badge--no-dot\">User</span>")
-            .count(),
-        6
-    );
-    assert!(listed.contains("<td class=\"cell-secondary\">Their Team, Root Team</td>"));
-    // A super admin deletes any account but their own. A row leads to the
-    // dialog that asks for their password: a link, which the page script
-    // opens in place.
-    let offered = |id: i64| {
-        listed.contains(&format!(
-            "href=\"/users/{id}/delete\" data-dialog-open=\"#delete-user\" data-dialog-fetch"
-        ))
+    // Team.
+    let instance = |email: &str| {
+        let badges = all(row(users, "data-user", email), "data-instance");
+        assert_eq!(badges.len(), 1, "{email}");
+        let (mark, badge) = &badges[0];
+        let said = text(badge);
+        assert_eq!(said == "Super admin", mark == "super-admin", "{email}");
+        said
     };
-    assert!(offered(admin.id) && offered(member.id) && offered(outsider.id));
-    assert!(!offered(owner.id));
-    assert!(listed.contains("<dialog class=\"dialog dialog--sm\" id=\"delete-user\" aria-labelledby=\"delete-user-title\" data-dialog-reset data-dialog-return=\"/users\"><div data-fragment></div></dialog>"));
+    assert_eq!(instance("owner@example.com"), "Super admin");
+    for email in ["admin@example.com", "member@example.com"] {
+        assert_eq!(instance(email), "User", "{email}");
+    }
+    assert!(text(row(users, "data-user", &outsider.email)).contains("Their Team, Root Team"));
+    // A super admin deletes any account but their own: a row's menu, which
+    // the client opens, leads to the dialog that asks for their password.
+    let offered = |user: &User| {
+        find(
+            row(users, "data-user", &user.email),
+            "data-action",
+            "user-menu",
+        )
+        .is_some()
+    };
+    assert!(offered(&admin) && offered(&member) && offered(&outsider));
+    assert!(!offered(&owner));
+    assert!(text(row(users, "data-user", "owner@example.com")).ends_with("You"));
+    // No dialog is open until one is asked for.
+    assert!(find(&listed, "data-modal", "first-paint").is_none());
+    assert!(find(&listed, "data-dialog", "delete-user").is_none());
     assert!(!listed.contains("_method=DELETE"));
 
     let delete_with = async |actor: &User, id: String, password: &str| {
@@ -1391,35 +1494,23 @@ async fn those_who_run_the_instance_see_its_accounts_and_delete_them() {
     };
     let delete = async |actor: &User, id: String| delete_with(actor, id, PASSWORD).await;
 
-    // The dialog of an account: the page with it open, or its form alone
-    // for the page script.
+    // The dialog of an account: the page with it open on the first paint.
     let confirm_path = format!("/users/{}/delete", outsider.id);
     let confirm = page(&app, &owner, Team::ROOT_ID, &confirm_path).await;
-    assert!(confirm.contains("data-dialog-return=\"/users\" data-open>"));
-    assert!(confirm.contains(&format!(
-        "<form method=\"post\" action=\"/users/{}?_method=DELETE\" data-async>",
-        outsider.id
-    )));
-    assert!(
-        confirm.contains(
-            "<h2 class=\"dialog__title\" id=\"delete-user-title\">Delete Test User?</h2>"
-        )
+    assert!(is_live(&confirm));
+    let dialog = open_dialog(&confirm, "delete-user");
+    assert_eq!(dialog_title(dialog), "Delete Test User?");
+    assert!(text(dialog).contains(&outsider.email));
+    let password = input(dialog, "Your password");
+    assert!(password.contains("type=\"password\""));
+    assert!(password.contains("autocomplete=\"current-password\""));
+    assert!(password.contains("value=\"\""));
+    assert_eq!(
+        text(element(dialog, "data-action", "submit")),
+        "Delete user"
     );
-    assert!(confirm.contains("id=\"delete-user-password\" name=\"currentPassword\" type=\"password\" autocomplete=\"current-password\" required"));
-    assert!(confirm.contains(
-        "<button type=\"submit\" class=\"button button--critical\">Delete user</button>"
-    ));
-    let fragment = from_script(app.get(&confirm_path))
-        .header("x-fragment", "delete-user")
-        .login_as(&owner)
-        .send()
-        .await;
-    assert_eq!(fragment.status, StatusCode::OK);
-    assert_eq!(fragment.header("cache-control"), Some("no-store"));
-    assert!(fragment.text().starts_with(&format!(
-        "<form method=\"post\" action=\"/users/{}?_method=DELETE\" data-async>",
-        outsider.id
-    )));
+    // The list stays behind it.
+    assert_eq!(all(&confirm, "data-user").len(), 4);
     // No dialog for their own account.
     let response = app
         .get(&format!("/users/{}/delete", owner.id))
@@ -1457,11 +1548,15 @@ async fn those_who_run_the_instance_see_its_accounts_and_delete_them() {
         .send()
         .await
         .text();
-    assert!(reopened.contains("data-open>"));
-    assert!(reopened.contains(
-        "<p class=\"field__error\" id=\"delete-user-password-error\">The current password is incorrect</p>"
-    ));
+    let dialog = open_dialog(&reopened, "delete-user");
+    assert_eq!(
+        field_error(dialog, "Your password").as_deref(),
+        Some("The current password is incorrect")
+    );
+    assert!(input(dialog, "Your password").contains("value=\"\""));
     assert!(!reopened.contains("not-the-password"));
+    // What the dialog says is not said again in a toast.
+    assert_eq!(toasts(&reopened), "");
     let scripted = from_script(app.post(&format!("/users/{}?_method=DELETE", outsider.id)))
         .login_as(&owner)
         .csrf()
@@ -1469,10 +1564,13 @@ async fn those_who_run_the_instance_see_its_accounts_and_delete_them() {
         .send()
         .await;
     assert_eq!(scripted.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(
-        scripted
-            .text()
-            .contains("The current password is incorrect")
+    assert_eq!(scripted.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        scripted.json(),
+        json!({
+            "message": "The current password is incorrect",
+            "errors": { "currentPassword": "The current password is incorrect" },
+        })
     );
     assert!(
         User::find(&*app.core.db, outsider.id)
@@ -1551,40 +1649,30 @@ async fn a_super_admin_decides_who_else_runs_the_instance() {
     assert_eq!(flash(&response, "error").as_deref(), Some(SUPER_ADMIN_ONLY));
     assert!(!is_super_admin(&admin).await);
 
-    // A row leads to the dialog, which says what the account becomes.
+    // A row's menu leads to the dialog, which says what the account becomes.
     let listed = page(&app, &owner, Team::ROOT_ID, "/users").await;
     let offered = |user: &User| {
-        listed.contains(&format!(
-            "href=\"{}\" data-dialog-open=\"#super-admin\" data-dialog-fetch",
-            path(user)
-        ))
+        find(
+            row(&listed, "data-user", &user.email),
+            "data-action",
+            "user-menu",
+        )
+        .and_then(|menu| attribute(menu, "data-super-admin"))
     };
-    assert!(offered(&admin) && offered(&outsider) && !offered(&owner));
-    assert!(listed.contains("Make super admin") && !listed.contains("Remove super admin"));
-    assert!(listed.contains("<dialog class=\"dialog dialog--sm\" id=\"super-admin\" aria-labelledby=\"super-admin-title\" data-dialog-reset data-dialog-return=\"/users\"><div data-fragment></div></dialog>"));
-    let form = format!(
-        "<form method=\"post\" action=\"{}?_method=PATCH\" data-async>",
-        path(&outsider)
-    );
+    assert_eq!(offered(&admin), Some("grant"));
+    assert_eq!(offered(&outsider), Some("grant"));
+    assert_eq!(offered(&owner), None);
+    assert!(find(&listed, "data-dialog", "super-admin").is_none());
     let confirm = page(&app, &owner, Team::ROOT_ID, &path(&outsider)).await;
-    assert!(confirm.contains("id=\"super-admin\" aria-labelledby=\"super-admin-title\" data-dialog-reset data-dialog-return=\"/users\" data-open>"));
-    assert!(confirm.contains(&form));
-    assert!(confirm.contains(
-        "<h2 class=\"dialog__title\" id=\"super-admin-title\">Make Test User a super admin?</h2>"
-    ));
-    assert!(confirm.contains("<input type=\"hidden\" name=\"superAdmin\" value=\"true\">"));
-    assert!(confirm.contains("id=\"super-admin-password\" name=\"currentPassword\" type=\"password\" autocomplete=\"current-password\" required"));
-    assert!(confirm.contains(
-        "<button type=\"submit\" class=\"button button--primary\">Make super admin</button>"
-    ));
-    let fragment = from_script(app.get(&path(&outsider)))
-        .header("x-fragment", "super-admin")
-        .login_as(&owner)
-        .send()
-        .await;
-    assert_eq!(fragment.status, StatusCode::OK);
-    assert_eq!(fragment.header("cache-control"), Some("no-store"));
-    assert!(fragment.text().starts_with(&form));
+    let dialog = open_dialog(&confirm, "super-admin");
+    assert_eq!(dialog_title(dialog), "Make Test User a super admin?");
+    let password = input(dialog, "Your password");
+    assert!(password.contains("type=\"password\""));
+    assert!(password.contains("autocomplete=\"current-password\""));
+    assert_eq!(
+        text(element(dialog, "data-action", "submit")),
+        "Make super admin"
+    );
 
     // Nobody decides it of their own account, nor of one that is not there.
     let response = app.get(&path(&owner)).login_as(&owner).send().await;
@@ -1632,10 +1720,12 @@ async fn a_super_admin_decides_who_else_runs_the_instance() {
         .send()
         .await
         .text();
-    assert!(reopened.contains("data-open>"));
-    assert!(reopened.contains(
-        "<p class=\"field__error\" id=\"super-admin-password-error\">The current password is incorrect</p>"
-    ));
+    let dialog = open_dialog(&reopened, "super-admin");
+    assert_eq!(dialog_title(dialog), "Make Test User a super admin?");
+    assert_eq!(
+        field_error(dialog, "Your password").as_deref(),
+        Some("The current password is incorrect")
+    );
     let scripted = from_script(app.post(&format!("{}?_method=PATCH", path(&outsider))))
         .login_as(&owner)
         .csrf()
@@ -1646,7 +1736,10 @@ async fn a_super_admin_decides_who_else_runs_the_instance() {
         .send()
         .await;
     assert_eq!(scripted.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(scripted.text().starts_with(&form));
+    assert_eq!(
+        scripted.json()["errors"],
+        json!({ "currentPassword": "The current password is incorrect" })
+    );
     // And the form says what the account becomes.
     let unsaid = change_with(&owner, &outsider, &[("currentPassword", PASSWORD)]).await;
     assert_redirect(&unsaid, &path(&outsider));
@@ -1665,11 +1758,28 @@ async fn a_super_admin_decides_who_else_runs_the_instance() {
     assert_eq!(memberships.len(), 1);
     assert_eq!(memberships[0].team.id, team.id);
     let users = page(&app, &outsider, team.id, "/users").await;
+    let super_admins = all(&users, "data-user")
+        .into_iter()
+        .filter(|(email, _)| {
+            find(
+                row(&users, "data-user", email),
+                "data-instance",
+                "super-admin",
+            )
+            .is_some()
+        })
+        .map(|(email, _)| email)
+        .collect::<Vec<_>>();
+    assert_eq!(super_admins, ["owner@example.com", outsider.email.as_str()]);
+    // Their menu now takes it from the other.
     assert_eq!(
-        users
-            .matches("<span class=\"badge badge--no-dot\">Super admin</span>")
-            .count(),
-        4
+        find(
+            row(&users, "data-user", "owner@example.com"),
+            "data-action",
+            "user-menu"
+        )
+        .and_then(|menu| attribute(menu, "data-super-admin")),
+        Some("revoke")
     );
     let settings = page(&app, &outsider, team.id, "/settings").await;
     assert!(settings.contains("My instance") && settings.contains("registrationEnabled"));
@@ -1684,13 +1794,15 @@ async fn a_super_admin_decides_who_else_runs_the_instance() {
 
     // The dialog of a super admin takes it from them.
     let confirm = page(&app, &outsider, team.id, &path(&owner)).await;
-    assert!(confirm.contains(
-        "<h2 class=\"dialog__title\" id=\"super-admin-title\">Remove Test User from the super admins?</h2>"
-    ));
-    assert!(confirm.contains("<input type=\"hidden\" name=\"superAdmin\" value=\"false\">"));
-    assert!(confirm.contains(
-        "<button type=\"submit\" class=\"button button--critical\">Remove super admin</button>"
-    ));
+    let dialog = open_dialog(&confirm, "super-admin");
+    assert_eq!(
+        dialog_title(dialog),
+        "Remove Test User from the super admins?"
+    );
+    assert_eq!(
+        text(element(dialog, "data-action", "submit")),
+        "Remove super admin"
+    );
     let removed = change(&outsider, &owner, "false").await;
     assert_redirect(&removed, "/users");
     assert_eq!(
@@ -1707,7 +1819,7 @@ async fn a_super_admin_decides_who_else_runs_the_instance() {
     let response = app.get("/users").login_as(&owner).send().await;
     assert_eq!(flash(&response, "error").as_deref(), Some(SUPER_ADMIN_ONLY));
     let team_page = page(&app, &owner, Team::ROOT_ID, "/team").await;
-    assert!(team_page.contains("<h1 class=\"page-header__title\">Root Team</h1>"));
+    assert_eq!(heading(&team_page, 1), "Root Team");
     // The only super admin left stays one: they cannot take it from
     // themselves, and nobody else can.
     let response = change(&outsider, &outsider, "false").await;
@@ -1793,9 +1905,5 @@ async fn a_role_in_a_team_gives_no_right_over_the_instance() {
         .send()
         .await;
     assert_eq!(users.status, StatusCode::OK);
-    assert!(
-        users
-            .text()
-            .contains("<span class=\"nav-user__role\">Member</span>")
-    );
+    assert!(nav_user(&users.text()).ends_with(" Member"));
 }

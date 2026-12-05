@@ -5,12 +5,9 @@
 use axum::Router;
 use axum::extract::{OriginalUri, State};
 use axum::response::Response;
-use axum::routing::{get, patch};
+use axum::routing::patch;
 use http::HeaderMap;
-use maud::Markup;
-use mymcps_core::models::{
-    GatewayToolMode, InstanceSetting, McpLogLevel, Passkey, RecoveryCode, User,
-};
+use mymcps_core::models::{GatewayToolMode, InstanceSetting, McpLogLevel, User};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -19,7 +16,7 @@ use crate::error::{AppError, is_fetch};
 use crate::forms::{FormState, refusal};
 use crate::input::Input;
 use crate::redirect::redirect_back;
-use crate::respond::{invalid_form, navigate, page};
+use crate::respond::{invalid_form_json, navigate};
 use crate::routes::FeatureRoutes;
 use crate::routes::auth::consume;
 use crate::routes::invites::forwarded;
@@ -28,16 +25,13 @@ use crate::state::AppState;
 use crate::validators::user::{
     UPDATE_EMAIL_VALIDATOR, UPDATE_MCP_LOGGING_VALIDATOR, UPDATE_PASSWORD_VALIDATOR,
 };
-use crate::views::settings::{SettingsPage, email_form, password_form, settings_page};
-use crate::views::shell::PageContext;
-use crate::views::two_factor::Protection;
 
 /// Session key naming the form of the page that the previous request
 /// refused, flashed along with its [`FormState`].
 pub(crate) const REFUSED_FORM_KEY: &str = "settingsForm";
-const EMAIL_FORM: &str = "email";
-const PASSWORD_FORM: &str = "password";
-const INSTANCE_FORM: &str = "instance";
+pub(crate) const EMAIL_FORM: &str = "email";
+pub(crate) const PASSWORD_FORM: &str = "password";
+pub(crate) const INSTANCE_FORM: &str = "instance";
 /// The export of a backup, whose route is in [`crate::routes::backup`].
 pub(crate) const BACKUP_FORM: &str = "backup";
 /// Turning the authenticator app off, in [`crate::routes::two_factor`].
@@ -47,8 +41,8 @@ pub(crate) const REMOVE_PASSKEY_FORM: &str = "remove-passkey";
 
 pub fn routes() -> FeatureRoutes {
     FeatureRoutes {
+        // `GET /settings` is the live screen (`crate::live::settings`).
         signed_in: Router::new()
-            .route("/settings", get(index))
             .route("/settings/email", patch(update_email))
             .route("/settings/password", patch(update_password)),
         super_admin: Router::new().route("/settings/mcp-logging", patch(update_mcp_logging)),
@@ -56,87 +50,21 @@ pub fn routes() -> FeatureRoutes {
     }
 }
 
-/// `GET /settings`
-pub async fn index(
-    State(state): State<AppState>,
-    context: PageContext,
-    session: Session,
-    CurrentUser(user): CurrentUser,
-) -> Result<Response, AppError> {
-    render(&state, &context, &session, &user, None).await
-}
-
-/// The Settings page, with the dialog that removes a passkey open on one
-/// or not.
-pub(crate) async fn render(
-    state: &AppState,
-    context: &PageContext,
-    session: &Session,
-    user: &User,
-    removing: Option<&Passkey>,
-) -> Result<Response, AppError> {
-    let db = &*state.core.db;
-    let instance = if context.super_admin {
-        Some(InstanceSetting::current(db).await?)
-    } else {
-        None
-    };
-    let passkeys = Passkey::of_user(db, user.id).await?;
-    let recovery_codes_left = RecoveryCode::remaining(db, user.id).await?;
-
-    let refused = session.flashed_text(REFUSED_FORM_KEY);
-    let form = |name: &str| {
-        if refused.as_deref() == Some(name) {
-            FormState::from_session(session)
-        } else {
-            FormState::default()
-        }
-    };
-    let (authenticator_form, remove_passkey_form) =
-        (form(AUTHENTICATOR_FORM), form(REMOVE_PASSKEY_FORM));
-    Ok(page(settings_page(
-        context,
-        &SettingsPage {
-            user,
-            instance: instance.as_ref(),
-            protection: &Protection {
-                authenticator_since: user
-                    .two_factor_confirmed_at
-                    .filter(|_| user.has_authenticator()),
-                passkeys: &passkeys,
-                recovery_codes_left,
-                authenticator_form: &authenticator_form,
-                removing: removing.map(|passkey| (passkey, &remove_passkey_form)),
-            },
-            email_form: &form(EMAIL_FORM),
-            password_form: &form(PASSWORD_FORM),
-            instance_form: &form(INSTANCE_FORM),
-            backup_form: &form(BACKUP_FORM),
-        },
-    )))
-}
-
-/// Answer a dialog form that was refused. The page's script gets the form
-/// again with its errors. Without the script, the browser goes back to the
-/// page, which opens the dialog on what was refused.
+/// Answer a dialog form that was refused. A script, or the Settings
+/// screen, gets what is wrong with each field. Without a script, the
+/// browser goes back to the page, which opens the dialog on what was
+/// refused.
 pub(crate) fn refuse(
     headers: &HeaderMap,
     session: &Session,
     name: &str,
     form: &FormState,
-    fragment: Markup,
 ) -> Response {
     if !is_fetch(headers) {
         form.flash(session);
         session.flash(REFUSED_FORM_KEY, name);
     }
-    invalid_form(
-        headers,
-        session,
-        fragment,
-        form.first_error().unwrap_or_default(),
-        "/settings",
-    )
+    invalid_form_json(headers, session, form, "/settings")
 }
 
 pub(crate) enum PasswordCheck {
@@ -183,7 +111,6 @@ struct EmailChange {
 /// `PATCH /settings/email`
 pub async fn update_email(
     State(state): State<AppState>,
-    context: PageContext,
     session: Session,
     CurrentUser(mut user): CurrentUser,
     OriginalUri(uri): OriginalUri,
@@ -191,15 +118,7 @@ pub async fn update_email(
     Input(input): Input,
 ) -> Result<Response, AppError> {
     let db = &state.core.db;
-    let refused = |form: FormState| {
-        refuse(
-            &headers,
-            &session,
-            EMAIL_FORM,
-            &form,
-            email_form(&context, &user, &form),
-        )
-    };
+    let refused = |form: FormState| refuse(&headers, &session, EMAIL_FORM, &form);
 
     let mut run = UPDATE_EMAIL_VALIDATOR.start(&Value::Object(input.clone()));
     for check in run.take_checks() {
@@ -248,22 +167,13 @@ struct PasswordChange {
 /// `PATCH /settings/password`
 pub async fn update_password(
     State(state): State<AppState>,
-    context: PageContext,
     session: Session,
     CurrentUser(mut user): CurrentUser,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     Input(input): Input,
 ) -> Result<Response, AppError> {
-    let refused = |form: FormState| {
-        refuse(
-            &headers,
-            &session,
-            PASSWORD_FORM,
-            &form,
-            password_form(&context, &form),
-        )
-    };
+    let refused = |form: FormState| refuse(&headers, &session, PASSWORD_FORM, &form);
 
     let payload: PasswordChange =
         match UPDATE_PASSWORD_VALIDATOR.validate_as(&Value::Object(input.clone())) {

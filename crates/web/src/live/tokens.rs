@@ -418,12 +418,16 @@ fn list_uri() -> OriginalUri {
 
 /// Sends the form through `POST /tokens` or `PUT /tokens/{id}`.
 fn save(viewer: &Viewer, form: &TokenForm) -> Outcome {
-    let Some(user) = viewer.user().cloned() else {
+    if viewer.user().is_none() {
         return Outcome::Done(SIGN_IN.into(), true);
-    };
+    }
     let page = match request(viewer) {
         Ok((page, _)) => page,
         Err(outcome) => return outcome,
+    };
+    // The account as the database has it now, not as the handshake read it.
+    let Some(user) = page.user.clone() else {
+        return Outcome::Done(SIGN_IN.into(), true);
     };
     let browser = viewer.browser();
     let input = form.input();
@@ -587,7 +591,7 @@ impl TokensScreen {
         };
         cx.spawn(async move |this, cx| {
             let read = cx.background(move || read(&viewer)).await;
-            cx.update_entity(&this, |screen, _| match read {
+            cx.update_entity(&this, |screen, cx| match read {
                 Ok(tokens) => {
                     screen.checked.retain(|id| {
                         tokens
@@ -595,8 +599,19 @@ impl TokensScreen {
                             .iter()
                             .any(|row| row.token.id == *id && row.can_delete())
                     });
+                    // A page past the end, such as the last one after its
+                    // tokens were deleted.
+                    let last = tokens
+                        .count(screen.view.status)
+                        .div_ceil(ROWS_PER_PAGE)
+                        .max(1);
                     screen.tokens = tokens;
                     screen.error = None;
+                    if screen.view.page > last {
+                        let mut view = screen.view;
+                        view.page = last;
+                        screen.set_view(view, cx);
+                    }
                 }
                 Err(error) => {
                     screen.tokens = Tokens::default();

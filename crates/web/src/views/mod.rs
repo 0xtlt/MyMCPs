@@ -1,17 +1,12 @@
 //! Server-rendered HTML. Each feature has a module here; they share the
 //! page shell and the icons. The markup follows `docs/design-system.md`.
 
-pub mod auth;
+pub mod backup;
 pub mod charts;
 pub mod icon;
-pub mod invites;
 pub mod mcp_tools;
 pub mod mcps;
-pub mod oauth;
-pub mod settings;
 pub mod shell;
-pub mod teams;
-pub mod two_factor;
 
 use maud::{Markup, html};
 use mymcps_core::Timestamp;

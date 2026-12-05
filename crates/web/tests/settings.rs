@@ -13,6 +13,9 @@ use mymcps_web::auth::SESSION_STAMP_KEY;
 use mymcps_web::testing::factories::{
     create_member, create_member_with, create_super_admin, create_super_admin_with,
 };
+use mymcps_web::testing::screens::{
+    attribute, element, field_error, find, input, is_live, text, toasts,
+};
 use mymcps_web::testing::{TestApp, TestRequest, TestResponse};
 use serde_json::json;
 
@@ -135,54 +138,77 @@ async fn shows_instance_settings_only_to_admins() {
 
     assert_eq!(admin_page.status, StatusCode::OK);
     let page = admin_page.text();
+    assert!(is_live(&page));
     assert!(page.contains("<title>Settings · MyMCPs</title>"));
-    assert!(page.contains("<h1 class=\"page-header__title\">Settings</h1>"));
-    assert!(page.contains("<span class=\"detail-row__description\">Test User</span>"));
-    assert!(page.contains("<span class=\"detail-row__description\">admin@example.com</span>"));
-    assert!(page.contains("data-dialog-open=\"#change-email\""));
-    assert!(page.contains("data-dialog-open=\"#change-password\""));
-    assert!(page.contains("My instance <span class=\"badge badge--no-dot\">Super admin</span>"));
-    assert!(page.contains(
-        "<form class=\"card\" method=\"post\" action=\"/settings/mcp-logging?_method=PATCH\">"
-    ));
-    // The defaults of a new instance.
-    assert!(page.contains("name=\"gatewayToolMode\" value=\"eager\" checked>"));
-    assert!(!page.contains("value=\"lazy\" checked"));
-    assert!(page.contains("<option value=\"metadata\" selected>Metadata</option>"));
-    assert!(page.contains("name=\"mcpLogRetentionDays\" type=\"number\" inputmode=\"numeric\" min=\"1\" max=\"365\" step=\"1\" value=\"14\""));
-    assert!(page.contains("name=\"mcpAutoUpdateEnabled\">"));
-    assert!(page.contains("name=\"mcpAutoUpdateCron\" type=\"text\" value=\"0 2 * * *\""));
-    // Every form of the page carries the CSRF token.
-    assert_eq!(
-        page.matches("<form ").count(),
-        page.matches("name=\"_csrf\"").count()
+    let screen = element(&page, "data-screen", "settings");
+    assert!(text(screen).contains("Settings Manage your account and this MyMCPs instance."));
+    let account = text(element(&page, "data-section", "account"));
+    assert!(
+        account.contains("Name Test User Email admin@example.com Change email"),
+        "{account}"
     );
-    // Sign out, the team of the switcher and the form that creates one, the
-    // email and the password of the account, the passkey it may add, the
-    // settings of the instance, and the export of a backup.
-    assert_eq!(page.matches("<form ").count(), 8);
+    for action in ["change-email", "change-password"] {
+        assert_eq!(
+            attribute(element(&page, "data-action", action), "role"),
+            Some("button"),
+            "{action}"
+        );
+    }
+    let instance = element(&page, "data-section", "instance");
+    assert!(text(instance).starts_with("My instance Super admin"));
+    // The defaults of a new instance.
+    let mode = element(instance, "data-field", "gatewayToolMode");
+    assert_eq!(attribute(mode, "role"), Some("radiogroup"));
+    assert_eq!(
+        attribute(element(mode, "data-tool-mode", "eager"), "aria-checked"),
+        Some("true")
+    );
+    assert_eq!(
+        attribute(element(mode, "data-tool-mode", "lazy"), "aria-checked"),
+        Some("false")
+    );
+    assert!(instance.contains("<option value=\"1\" selected>Metadata</option>"));
+    let retention = input(instance, "Log retention in days");
+    assert!(retention.contains("value=\"14\"") && retention.contains("inputmode=\"numeric\""));
+    // Switches carry no visible label of their own: the row names them.
+    for (setting, on) in [
+        ("registrationEnabled", "off"),
+        ("npmEnabled", "on"),
+        ("mcpAutoUpdateEnabled", "off"),
+    ] {
+        let switch = element(instance, "data-setting", setting);
+        assert_eq!(attribute(switch, "role"), Some("switch"), "{setting}");
+        assert_eq!(attribute(switch, "data-switch"), Some(on), "{setting}");
+        assert_eq!(text(switch), "", "{setting}");
+    }
+    assert!(input(instance, "Auto-update schedule").contains("value=\"0 2 * * *\""));
+    assert!(find(&page, "data-section", "backup").is_some());
+    // No form posts anywhere: every change goes over the socket.
+    assert!(!page.contains("<form "));
+    assert!(!page.contains("name=\"_csrf\""));
 
     assert_eq!(member_page.status, StatusCode::OK);
     let page = member_page.text();
-    assert!(page.contains("<span class=\"detail-row__description\">member@example.com</span>"));
-    assert!(page.contains("action=\"/settings/email?_method=PATCH\""));
-    assert!(page.contains("action=\"/settings/password?_method=PATCH\""));
+    let account = text(element(&page, "data-section", "account"));
+    assert!(
+        account.contains("Email member@example.com Change email"),
+        "{account}"
+    );
+    assert!(find(&page, "data-action", "change-password").is_some());
     for admin_only in [
         "My instance",
         "Super admin",
-        "/settings/mcp-logging",
+        "data-section=\"instance\"",
+        "data-section=\"backup\"",
         "gatewayToolMode",
-        "mcpLogLevel",
-        "mcpLogRetentionDays",
-        "mcpAutoUpdateCron",
-        "/settings/backup",
+        "Call logging level",
+        "Log retention",
+        "Auto-update schedule",
         "export-backup",
     ] {
         assert!(!page.contains(admin_only), "{admin_only}");
     }
-    // Sign out, the team of the switcher and the form that creates one, the
-    // email and the password of the account.
-    assert_eq!(page.matches("<form ").count(), 6);
+    assert!(!page.contains("<form "));
     // Reading the page as a member does not create the settings row.
     let rows: i64 = sqlx::query_scalar("select count(*) from `instance_settings`")
         .fetch_one(&*app.core.db)
@@ -202,7 +228,8 @@ async fn says_so_when_the_account_has_no_name() {
         .unwrap();
 
     let page = app.get("/settings").login_as(&member).send().await.text();
-    assert!(page.contains("<span class=\"detail-row__label\">Name</span><span class=\"detail-row__description\">Not set</span>"));
+    let account = text(element(&page, "data-section", "account"));
+    assert!(account.contains("Name Not set Email"), "{account}");
 }
 
 #[tokio::test]
@@ -226,8 +253,12 @@ async fn updates_the_signed_in_user_email_after_password_confirmation() {
         .send()
         .await
         .text();
-    assert!(page.contains("<p class=\"toast__message\">Email updated</p>"));
-    assert!(page.contains("<span class=\"detail-row__description\">updated@example.com</span>"));
+    assert_eq!(toasts(&page), "Email updated");
+    let account = text(element(&page, "data-section", "account"));
+    assert!(
+        account.contains("Email updated@example.com Change email"),
+        "{account}"
+    );
 }
 
 #[tokio::test]
@@ -261,16 +292,18 @@ async fn rejects_duplicate_emails_and_incorrect_current_passwords() {
         .send()
         .await
         .text();
-    assert!(page.contains(
-        "id=\"change-email\" aria-labelledby=\"change-email-title\" data-dialog-reset data-open>"
-    ));
-    assert!(page.contains(
-        "id=\"change-password\" aria-labelledby=\"change-password-title\" data-dialog-reset>"
-    ));
-    assert!(page.contains("name=\"email\" type=\"email\" autocomplete=\"email\" value=\"updated@example.com\" required>"));
-    assert!(page.contains("<p class=\"field__error\" id=\"email-current-password-error\">The current password is incorrect</p>"));
+    let dialog = element(&page, "data-dialog", "change-email");
+    assert!(text(dialog).starts_with("Change email Confirm the change with your password"));
+    assert!(find(&page, "data-dialog", "change-password").is_none());
+    assert!(input(dialog, "New email").contains("value=\"updated@example.com\""));
+    assert_eq!(field_error(dialog, "New email"), None);
+    assert_eq!(
+        field_error(dialog, "Your password").as_deref(),
+        Some("The current password is incorrect")
+    );
+    assert!(input(dialog, "Your password").contains("value=\"\""));
     assert!(!page.contains("incorrect-password"));
-    assert!(!page.contains("<p class=\"toast__message\">The current password is incorrect</p>"));
+    assert!(!toasts(&page).contains("The current password is incorrect"));
 }
 
 #[tokio::test]
@@ -363,10 +396,16 @@ async fn rejects_mismatched_password_confirmation() {
         .send()
         .await
         .text();
-    assert!(page.contains(
-        "id=\"change-password\" aria-labelledby=\"change-password-title\" data-dialog-reset data-open>"
-    ));
-    assert!(page.contains("id=\"new-password-confirmation-error\""));
+    let dialog = element(&page, "data-dialog", "change-password");
+    assert!(field_error(dialog, "Confirm new password").is_some());
+    assert_eq!(field_error(dialog, "Current password"), None);
+    for label in ["Current password", "New password", "Confirm new password"] {
+        assert!(
+            input(dialog, label).contains("type=\"password\" "),
+            "{label}"
+        );
+        assert!(input(dialog, label).contains("value=\"\""), "{label}");
+    }
     assert!(!page.contains("new-password123") && !page.contains("different-password"));
 }
 
@@ -426,24 +465,19 @@ async fn answers_the_account_dialogs_of_the_page_script() {
         ])
         .send()
         .await;
+    // What is wrong, as data the caller shows: never what was typed.
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let form = refused.text();
-    assert!(form.starts_with(
-        "<form method=\"post\" action=\"/settings/password?_method=PATCH\" data-async>"
-    ));
-    assert!(form.contains("name=\"_csrf\""));
-    assert!(form.contains(
-        "id=\"current-password\" name=\"currentPassword\" type=\"password\" autocomplete=\"current-password\" required aria-invalid=\"true\" aria-describedby=\"current-password-error\">"
-    ));
-    assert!(form.contains(
-        "<p class=\"field__error\" id=\"current-password-error\">The current password is incorrect</p>"
-    ));
-    assert!(
-        !form.contains("autofocus"),
-        "the invalid field takes the focus"
+    assert_eq!(refused.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        refused.json(),
+        json!({
+            "message": "The current password is incorrect",
+            "errors": {"currentPassword": "The current password is incorrect"},
+        })
     );
-    assert!(!form.contains("wrong-password") && !form.contains("new-password123"));
-    // Nothing is left for the next page: the script put the form in place.
+    let body = refused.text();
+    assert!(!body.contains("wrong-password") && !body.contains("new-password123"));
+    // Nothing is left for the next page: the caller shows the refusal.
     assert!(refused.flashed("errors").is_none() && refused.flashed("error").is_none());
 
     let refused = from_script(app.post("/settings/email?_method=PATCH"))
@@ -453,16 +487,14 @@ async fn answers_the_account_dialogs_of_the_page_script() {
         .send()
         .await;
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let form = refused.text();
-    assert!(
-        form.starts_with(
-            "<form method=\"post\" action=\"/settings/email?_method=PATCH\" data-async>"
-        )
+    assert_eq!(
+        refused.json(),
+        json!({
+            "message": "The email field must be a valid email address",
+            "errors": {"email": "The email field must be a valid email address"},
+        })
     );
-    assert!(form.contains("value=\"nope\""));
-    assert!(form.contains(
-        "<p class=\"field__error\" id=\"new-email-error\">The email field must be a valid email address</p>"
-    ));
+    assert!(refused.flashed("errors").is_none());
 
     let saved = from_script(app.post("/settings/email?_method=PATCH"))
         .login_as(&admin)
@@ -480,17 +512,17 @@ async fn answers_the_account_dialogs_of_the_page_script() {
 }
 
 #[tokio::test]
-async fn a_fresh_dialog_starts_on_its_first_field() {
+async fn a_fresh_page_opens_no_dialog() {
     let app = TestApp::new().await;
     let admin = create_super_admin_with(&app, "admin@example.com").await;
     let page = app.get("/settings").login_as(&admin).send().await.text();
 
-    assert!(page.contains("name=\"email\" type=\"email\" autocomplete=\"email\" value=\"admin@example.com\" required autofocus>"));
-    assert!(page.contains("id=\"current-password\" name=\"currentPassword\" type=\"password\" autocomplete=\"current-password\" required autofocus>"));
-    assert!(!page.contains("data-open"));
-    assert!(!page.contains("aria-invalid"));
+    // The dialogs open in the live session, empty but for the address.
+    assert!(find(&page, "data-modal", "first-paint").is_none());
+    assert!(find(&page, "data-dialog", "change-email").is_none());
+    assert!(!page.contains("data-field-error"));
     // A password is never rendered.
-    assert!(!page.contains("type=\"password\" value"));
+    assert!(!page.contains("type=\"password\""));
 }
 
 // --- hardening: current-password checks ---
@@ -641,7 +673,10 @@ async fn changes_the_default_mcp_tool_mode_from_the_settings_page() {
     let app = TestApp::new().await;
     let admin = create_super_admin(&app).await;
     let page = app.get("/settings").login_as(&admin).send().await.text();
-    assert!(page.contains("name=\"gatewayToolMode\" value=\"eager\" checked>"));
+    assert_eq!(
+        attribute(element(&page, "data-tool-mode", "eager"), "aria-checked"),
+        Some("true")
+    );
 
     // What the form of the page sends once "Lazy" is chosen.
     let response = save_instance(
@@ -668,9 +703,15 @@ async fn changes_the_default_mcp_tool_mode_from_the_settings_page() {
         .send()
         .await
         .text();
-    assert!(page.contains("<p class=\"toast__message\">Instance settings updated</p>"));
-    assert!(page.contains("name=\"gatewayToolMode\" value=\"lazy\" checked>"));
-    assert!(!page.contains("value=\"eager\" checked"));
+    assert_eq!(toasts(&page), "Instance settings updated");
+    assert_eq!(
+        attribute(element(&page, "data-tool-mode", "lazy"), "aria-checked"),
+        Some("true")
+    );
+    assert_eq!(
+        attribute(element(&page, "data-tool-mode", "eager"), "aria-checked"),
+        Some("false")
+    );
     let settings = InstanceSetting::current(&*app.core.db).await.unwrap();
     assert_eq!(settings.gateway_tool_mode, GatewayToolMode::Lazy);
 }
@@ -703,12 +744,18 @@ async fn saves_every_instance_setting() {
     assert_eq!(settings.updated_by, Some(admin.id));
 
     let page = app.get("/settings").login_as(&admin).send().await.text();
-    assert!(page.contains(
-        "<option value=\"responses\" selected>Metadata + arguments + responses</option>"
-    ));
-    assert!(page.contains("step=\"1\" value=\"30\""));
-    assert!(page.contains("name=\"mcpAutoUpdateEnabled\" checked>"));
-    assert!(page.contains("name=\"mcpAutoUpdateCron\" type=\"text\" value=\"30 4 * * 1\""));
+    assert!(
+        page.contains("<option value=\"3\" selected>Metadata + arguments + responses</option>")
+    );
+    assert!(input(&page, "Log retention in days").contains("value=\"30\""));
+    assert_eq!(
+        attribute(
+            element(&page, "data-setting", "mcpAutoUpdateEnabled"),
+            "data-switch"
+        ),
+        Some("on")
+    );
+    assert!(input(&page, "Auto-update schedule").contains("value=\"30 4 * * 1\""));
 
     // An unchecked switch is not sent, and an empty schedule keeps the one in place.
     let response = save_instance(
@@ -749,8 +796,13 @@ async fn turns_npm_mcps_off_and_on_for_the_whole_instance() {
             .is_npm_enabled
     );
     let page = app.get("/settings").login_as(&admin).send().await.text();
-    assert!(page.contains("<span class=\"setting-row__title\">Allow npm MCPs</span>"));
-    assert!(page.contains("name=\"npmEnabled\" checked>"));
+    let npm = element(&page, "data-setting", "npmEnabled");
+    assert_eq!(attribute(npm, "aria-label"), Some("Allow npm MCPs"));
+    assert_eq!(attribute(npm, "aria-checked"), Some("true"));
+    assert!(
+        text(element(&page, "data-section", "instance"))
+            .contains("Allow npm MCPs Teams can add MCPs")
+    );
 
     // An unchecked switch is not sent: npm MCPs are off.
     let response = save_instance(&app, &admin, &base).await;
@@ -762,7 +814,10 @@ async fn turns_npm_mcps_off_and_on_for_the_whole_instance() {
             .is_npm_enabled
     );
     let page = app.get("/settings").login_as(&admin).send().await.text();
-    assert!(page.contains("name=\"npmEnabled\">"));
+    assert_eq!(
+        attribute(element(&page, "data-setting", "npmEnabled"), "aria-checked"),
+        Some("false")
+    );
 
     let mut on = base.to_vec();
     on.push(("npmEnabled", "on"));
@@ -815,21 +870,36 @@ async fn sends_the_instance_form_back_with_what_is_wrong() {
         .send()
         .await
         .text();
-    assert!(page.contains("<p class=\"banner__title\">The instance settings were not saved</p><p>Check the 3 fields marked below, then save again.</p>"));
-    assert!(page.contains(
-        "<p class=\"field__error\" id=\"tool-mode-error\">The selected gatewayToolMode is invalid</p>"
+    let instance = element(&page, "data-section", "instance");
+    assert!(text(element(instance, "data-banner", "critical")).contains(
+        "The instance settings were not saved Check the 3 fields marked below, then save again."
     ));
-    assert!(page.contains("<p class=\"field__error\" id=\"log-retention-error\">The mcpLogRetentionDays field must be at least 1</p>"));
-    assert!(page.contains("<p class=\"field__error\" id=\"auto-update-cron-error\">The mcpAutoUpdateCron field must be a valid 5-field cron expression</p>"));
+    assert!(
+        text(element(instance, "data-field", "gatewayToolMode"))
+            .contains("The selected gatewayToolMode is invalid")
+    );
+    assert_eq!(
+        field_error(instance, "Log retention in days").as_deref(),
+        Some("The mcpLogRetentionDays field must be at least 1")
+    );
+    assert_eq!(
+        field_error(instance, "Auto-update schedule").as_deref(),
+        Some("The mcpAutoUpdateCron field must be a valid 5-field cron expression")
+    );
     // What was typed is kept.
-    assert!(page.contains("<option value=\"arguments\" selected>"));
-    assert!(page.contains("step=\"1\" value=\"0\" aria-invalid=\"true\" aria-describedby=\"log-retention-error log-retention-help\">"));
-    assert!(page.contains("name=\"mcpAutoUpdateEnabled\" checked>"));
-    assert!(page.contains("name=\"mcpAutoUpdateCron\" type=\"text\" value=\"every day\""));
-    // The first field to correct takes the focus.
-    assert!(page.contains("name=\"gatewayToolMode\" value=\"eager\" autofocus>"));
-    // The account dialogs stay closed.
-    assert!(!page.contains("data-open"));
+    assert!(instance.contains("<option value=\"2\" selected>Metadata + arguments</option>"));
+    assert!(input(instance, "Log retention in days").contains("value=\"0\""));
+    assert_eq!(
+        attribute(
+            element(instance, "data-setting", "mcpAutoUpdateEnabled"),
+            "data-switch"
+        ),
+        Some("on")
+    );
+    assert!(input(instance, "Auto-update schedule").contains("value=\"every day\""));
+    // The account dialogs stay closed, and nothing is said twice.
+    assert!(find(&page, "data-modal", "first-paint").is_none());
+    assert_eq!(toasts(&page), "");
 }
 
 #[tokio::test]

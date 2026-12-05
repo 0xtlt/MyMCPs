@@ -13,6 +13,9 @@ use mymcps_core::models::{Passkey, RecoveryCode, Team, TeamRole, User};
 use mymcps_web::testing::factories::{
     PASSWORD, create_account, create_member_with, create_super_admin, create_team, join_team,
 };
+use mymcps_web::testing::screens::{
+    attribute, element, field_error, find, input, is_live, text, toasts,
+};
 use mymcps_web::testing::{TestApp, TestRequest, TestResponse};
 use serde_json::{Map, Value, json};
 
@@ -70,6 +73,11 @@ async fn protect(app: &TestApp, user: &User) -> (String, Vec<String>) {
     (secret, codes)
 }
 
+/// The key the setup screen shows, as an app is given it: without its spaces.
+fn secret_of(page: &str) -> String {
+    text(element(page, "data-copy-field", "secret")).replace(' ', "")
+}
+
 /// The code the app shows now, or the one it shows `steps` steps from now.
 fn code(secret: &str, steps: i64) -> String {
     totp::current_code(secret, now() + steps * totp::STEP_SECONDS).unwrap()
@@ -111,14 +119,11 @@ async fn an_authenticator_app_is_turned_on_with_a_code_and_the_password() {
 
     // Nothing is asked for besides the password until it is turned on.
     let settings = app.get("/settings").login_as(&user).send().await.text();
-    assert!(
-        settings.contains(
-            "<h2 class=\"section__title\" id=\"protection-title\">Sign-in protection</h2>"
-        )
-    );
-    assert!(settings.contains(
-        "<a class=\"button button--secondary\" href=\"/settings/two-factor\">Set up</a>"
-    ));
+    let protection = element(&settings, "data-section", "protection");
+    assert!(text(protection).starts_with("Sign-in protection"));
+    let setup = element(protection, "data-action", "authenticator-setup");
+    assert_eq!(attribute(setup, "href"), Some("/settings/two-factor"));
+    assert_eq!(text(setup), "Set up");
     assert!(!settings.contains("Recovery codes"));
     assert!(!settings.contains("authenticator-off"));
 
@@ -128,17 +133,29 @@ async fn an_authenticator_app_is_turned_on_with_a_code_and_the_password() {
     assert_eq!(shown.status, StatusCode::OK);
     assert_eq!(shown.header("cache-control"), Some("no-store"));
     let page = shown.text();
-    assert!(page.contains("<svg class=\"qr\" viewBox=\"0 0 "));
-    assert!(page.contains("<form method=\"post\" action=\"/settings/two-factor\">"));
-    let secret: String = page
-        .split("id=\"authenticator-secret\">")
-        .nth(1)
-        .and_then(|rest| rest.split('<').next())
-        .expect("the key of the app")
-        .replace(' ', "");
+    assert!(is_live(&page));
+    let card = element(&page, "data-card", "authenticator");
+    // The QR code is drawn by the server: dark modules on a light square.
+    let qr = element(card, "data-qr", "");
+    assert!(qr.contains("<svg") && qr.contains("viewBox=\"0 0 "), "{qr}");
+    assert_eq!(
+        attribute(qr, "aria-label"),
+        Some("QR code of the authenticator secret")
+    );
+    let secret = secret_of(&page);
     assert_eq!(secret.len(), 32);
-    assert!(page.contains(&format!("data-copy=\"{secret}\"")));
-    assert!(page.contains("id=\"authenticator-code\" name=\"code\" type=\"text\" inputmode=\"numeric\" autocomplete=\"one-time-code\""));
+    assert!(element(card, "data-copy-field", "secret").contains("aria-label=\"Copy the key\""));
+    let code_field = input(card, "6-digit code");
+    assert!(code_field.contains("inputmode=\"numeric\""), "{code_field}");
+    assert!(
+        code_field.contains("autocomplete=\"one-time-code\""),
+        "{code_field}"
+    );
+    assert!(input(card, "Your password").contains("autocomplete=\"current-password\""));
+    assert_eq!(
+        attribute(element(card, "data-action", "turn-on"), "aria-label"),
+        Some("Turn on")
+    );
     // The same secret as long as it is being set up.
     let again = app
         .get("/settings/two-factor")
@@ -146,7 +163,7 @@ async fn an_authenticator_app_is_turned_on_with_a_code_and_the_password() {
         .send()
         .await
         .text();
-    assert!(again.contains(&format!("data-copy=\"{secret}\"")));
+    assert_eq!(secret_of(&again), secret);
     assert!(!reload(&app, &user).await.has_authenticator());
 
     let enable = async |code: &str, password: &str| {
@@ -176,8 +193,13 @@ async fn an_authenticator_app_is_turned_on_with_a_code_and_the_password() {
         .send()
         .await
         .text();
-    assert!(reopened.contains("<p class=\"field__error\" id=\"authenticator-code-error\">This is not the code the app shows now</p>"));
-    assert!(reopened.contains(&format!("data-copy=\"{secret}\"")));
+    assert_eq!(
+        field_error(&reopened, "6-digit code").as_deref(),
+        Some("This is not the code the app shows now")
+    );
+    assert_eq!(field_error(&reopened, "Your password"), None);
+    assert_eq!(secret_of(&reopened), secret);
+    assert_eq!(toasts(&reopened), "");
     assert!(!reload(&app, &user).await.has_authenticator());
 
     let enabled = enable(&code(&secret, 0), PASSWORD).await;
@@ -218,10 +240,11 @@ async fn an_authenticator_app_is_turned_on_with_a_code_and_the_password() {
         .await;
     assert_eq!(page.header("cache-control"), Some("no-store"));
     let page = page.text();
-    assert!(page.contains(&format!(
-        "<pre class=\"code-block__body\" id=\"recovery-codes\">{}</pre>",
-        codes.join("\n")
-    )));
+    let shown = element(&page, "data-recovery-codes", "");
+    assert_eq!(text(shown), codes.join(" "));
+    assert!(
+        text(element(&page, "data-card", "recovery-codes")).starts_with("Save these codes now")
+    );
     let later = app
         .get("/settings/recovery-codes")
         .login_as(&user)
@@ -230,12 +253,31 @@ async fn an_authenticator_app_is_turned_on_with_a_code_and_the_password() {
         .text();
     assert!(!later.contains(&codes[0]));
     assert!(later.contains("8 of 8 codes are left."));
-    assert!(later.contains("<form method=\"post\" action=\"/settings/recovery-codes\">"));
+    assert!(find(&later, "data-recovery-codes", "").is_none());
+    let renew = element(&later, "data-card", "new-recovery-codes");
+    assert_eq!(
+        attribute(element(renew, "data-action", "renew"), "aria-label"),
+        Some("Make new codes")
+    );
+    assert!(input(renew, "Your password").contains("type=\"password\""));
 
     let settings = app.get("/settings").login_as(&user).send().await.text();
-    assert!(settings.contains("On since "));
-    assert!(settings.contains("data-dialog-open=\"#authenticator-off\">Turn off</button>"));
-    assert!(settings.contains("8 of 8 left."));
+    let protection = text(element(&settings, "data-section", "protection"));
+    assert!(
+        protection.contains("Authenticator app On since "),
+        "{protection}"
+    );
+    assert_eq!(
+        attribute(
+            element(&settings, "data-action", "authenticator-off"),
+            "aria-label"
+        ),
+        Some("Turn off")
+    );
+    assert!(
+        protection.contains("Recovery codes 8 of 8 left."),
+        "{protection}"
+    );
     assert!(!settings.contains("href=\"/settings/two-factor\""));
     // It is set up once.
     let again = app.get("/settings/two-factor").login_as(&user).send().await;
@@ -247,13 +289,7 @@ async fn turning_the_app_on_twice_at_once_keeps_the_codes_it_showed() {
     let app = TestApp::new().await;
     let user = account(&app, "ada@example.com").await;
     let shown = app.get("/settings/two-factor").login_as(&user).send().await;
-    let secret: String = shown
-        .text()
-        .split("id=\"authenticator-secret\">")
-        .nth(1)
-        .and_then(|rest| rest.split('<').next())
-        .expect("the key of the app")
-        .replace(' ', "");
+    let secret = secret_of(&shown.text());
 
     // The form sent twice: both requests read the account before either
     // turned the app on.
@@ -338,13 +374,21 @@ async fn the_authenticator_app_is_turned_off_with_the_password() {
         .send()
         .await
         .text();
-    assert!(reopened.contains("id=\"authenticator-off\" aria-labelledby=\"authenticator-off-title\" data-dialog-reset data-open>"));
-    assert!(reopened.contains("The current password is incorrect</p>"));
+    let dialog = element(&reopened, "data-dialog", "authenticator-off");
+    assert!(text(dialog).starts_with("Turn off the authenticator app?"));
+    assert_eq!(
+        field_error(dialog, "Your password").as_deref(),
+        Some("The current password is incorrect")
+    );
     let scripted = turn_off(from_script(app.post(path)), "not-the-password").await;
     assert_eq!(scripted.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(scripted.text().starts_with(
-        "<form method=\"post\" action=\"/settings/two-factor?_method=DELETE\" data-async>"
-    ));
+    assert_eq!(
+        scripted.json(),
+        json!({
+            "message": "The current password is incorrect",
+            "errors": {"currentPassword": "The current password is incorrect"},
+        })
+    );
     assert!(reload(&app, &user).await.has_authenticator());
 
     let off = turn_off(app.post(path), PASSWORD).await;
@@ -438,15 +482,27 @@ async fn a_protected_account_signs_in_in_two_steps() {
         .await;
     assert_eq!(page.status, StatusCode::OK);
     let page = page.text();
-    assert!(page.contains(
+    assert!(is_live(&page));
+    let screen = element(&page, "data-screen", "second-step");
+    assert!(text(screen).contains(
         "The password of ada@example.com is right. Type a code of your authenticator app."
     ));
-    assert!(page.contains("<form class=\"form\" method=\"post\" action=\"/login/two-factor\">"));
-    assert!(page.contains(
-        "id=\"second-step-code\" name=\"code\" type=\"text\" autocomplete=\"one-time-code\""
-    ));
+    let form = element(screen, "data-form", "second-step");
+    let code_field = input(form, "Authentication code");
+    assert!(
+        code_field.contains("autocomplete=\"one-time-code\""),
+        "{code_field}"
+    );
+    assert!(
+        text(form)
+            .contains("The 6 digits your authenticator app shows, or one of your recovery codes.")
+    );
+    assert_eq!(
+        attribute(element(form, "data-action", "verify"), "aria-label"),
+        Some("Verify")
+    );
     // No passkey, no passkey button.
-    assert!(!page.contains("data-passkey"));
+    assert!(find(&page, "data-action", "passkey").is_none());
 
     let wrong = answer_second_step(&app, typed.session(), "000000").await;
     assert_redirect(&wrong, "/login/two-factor");
@@ -699,18 +755,25 @@ async fn a_passkey_is_added_with_the_password_and_what_the_browser_made() {
     let db = &*app.core.db;
 
     let settings = app.get("/settings").login_as(&user).send().await.text();
-    assert!(settings.contains("<form method=\"post\" action=\"/settings/passkeys\" data-passkey=\"create\" data-passkey-options=\"/settings/passkeys/options\">"));
-    assert!(settings.contains("data-dialog-open=\"#add-passkey\">Add passkey</button>"));
+    assert_eq!(
+        attribute(
+            element(&settings, "data-action", "add-passkey"),
+            "aria-label"
+        ),
+        Some("Add passkey")
+    );
 
-    // The password first: the form comes back with what is wrong.
+    // The password first: what is wrong comes back as data.
     let refused = ask_to_add(&app, &user, "MacBook", "not-the-password").await;
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let form = refused.text();
-    assert!(form.starts_with(
-        "<form method=\"post\" action=\"/settings/passkeys\" data-passkey=\"create\""
-    ));
-    assert!(form.contains("The current password is incorrect"));
-    assert!(form.contains("value=\"MacBook\""));
+    assert_eq!(
+        refused.json(),
+        json!({
+            "message": "The current password is incorrect",
+            "errors": {"currentPassword": "The current password is incorrect"},
+        })
+    );
+    assert!(!refused.text().contains("not-the-password"));
     assert!(!refused.session().contains_key("passkeyCeremony"));
 
     // Then what the browser is asked: a key for this instance and this
@@ -815,12 +878,14 @@ async fn a_passkey_is_added_with_the_password_and_what_the_browser_made() {
     assert!(reload(&app, &user).await.is_protected(db).await.unwrap());
 
     let settings = app.get("/settings").login_as(&user).send().await.text();
-    assert!(settings.contains("<span class=\"detail-row__label\">MacBook</span>"));
-    assert!(settings.contains(&format!(
-        "href=\"/settings/passkeys/{}/delete\" data-dialog-open=\"#remove-passkey\" data-dialog-fetch>Remove</a>",
-        passkeys[0].id
-    )));
-    assert!(settings.contains("8 of 8 left."));
+    let row = element(&settings, "data-passkey", &passkeys[0].id.to_string());
+    assert!(text(row).starts_with("MacBook Passkey added "), "{row}");
+    assert!(text(row).ends_with("never used. Remove"), "{row}");
+    assert_eq!(
+        attribute(element(row, "data-action", "remove-passkey"), "aria-label"),
+        Some("Remove MacBook")
+    );
+    assert!(text(element(&settings, "data-section", "protection")).contains("8 of 8 left."));
 
     // The authenticator is not asked for a second passkey of the account,
     // and a passkey is the one of a single account.
@@ -915,17 +980,13 @@ async fn a_passkey_signs_in_alone_or_as_the_second_step() {
         .send()
         .await
         .text();
-    assert!(page.contains("Use your passkey to sign in."));
-    assert!(
-        page.contains(
-            "data-passkey=\"get\" data-passkey-options=\"/login/passkey/options\" hidden>"
-        )
+    let screen = element(&page, "data-screen", "second-step");
+    assert!(text(screen).contains("Use your passkey to sign in."));
+    assert_eq!(
+        attribute(element(screen, "data-action", "passkey"), "aria-label"),
+        Some("Use a passkey")
     );
-    assert!(
-        page.contains(
-            "<label class=\"field__label\" for=\"second-step-code\">Recovery code</label>"
-        )
-    );
+    assert!(input(screen, "Recovery code").contains("autocomplete=\"one-time-code\""));
     let asked = ask_to_sign_in(&app, typed.session()).await;
     assert_eq!(
         asked.json()["allowCredentials"],
@@ -996,24 +1057,18 @@ async fn a_passkey_is_removed_with_the_password() {
     let passkey = Passkey::of_user(db, user.id).await.unwrap().remove(0);
     let confirm_path = format!("/settings/passkeys/{}/delete", passkey.id);
     let action = format!("/settings/passkeys/{}?_method=DELETE", passkey.id);
-    let form = format!("<form method=\"post\" action=\"{action}\" data-async>");
 
-    // The dialog of a passkey: the page with it open, or its form alone.
-    let page = app.get(&confirm_path).login_as(&user).send().await.text();
-    assert!(page.contains("id=\"remove-passkey\" aria-labelledby=\"remove-passkey-title\" data-dialog-reset data-dialog-return=\"/settings\" data-open>"));
-    assert!(page.contains(&form));
-    assert!(
-        page.contains(
-            "<h2 class=\"dialog__title\" id=\"remove-passkey-title\">Remove MacBook?</h2>"
-        )
+    // The dialog of a passkey: the page with it open.
+    let page = app.get(&confirm_path).login_as(&user).send().await;
+    assert_eq!(page.header("cache-control"), Some("no-store"));
+    let page = page.text();
+    let dialog = element(&page, "data-dialog", "remove-passkey");
+    assert!(text(dialog).starts_with("Remove MacBook? It no longer signs you in."));
+    assert!(input(dialog, "Your password").contains("value=\"\""));
+    assert_eq!(
+        attribute(element(dialog, "data-action", "submit"), "aria-label"),
+        Some("Remove passkey")
     );
-    let fragment = from_script(app.get(&confirm_path))
-        .header("x-fragment", "remove-passkey")
-        .login_as(&user)
-        .send()
-        .await;
-    assert_eq!(fragment.header("cache-control"), Some("no-store"));
-    assert!(fragment.text().starts_with(&form));
 
     // Nobody sees or removes the passkey of someone else.
     let theirs = app.get(&confirm_path).login_as(&other).send().await;
@@ -1043,7 +1098,14 @@ async fn a_passkey_is_removed_with_the_password() {
         .send()
         .await
         .text();
-    assert!(reopened.contains("The current password is incorrect</p>"));
+    assert_eq!(
+        field_error(
+            element(&reopened, "data-dialog", "remove-passkey"),
+            "Your password"
+        )
+        .as_deref(),
+        Some("The current password is incorrect")
+    );
     assert_eq!(Passkey::count_of_user(db, user.id).await.unwrap(), 1);
 
     let removed = remove(&user, PASSWORD).await;
@@ -1104,19 +1166,21 @@ async fn a_super_admin_removes_the_protection_of_someone_who_lost_it() {
     let path = format!("/users/{}/protection", member.id);
 
     // Offered for an account that has a protection, and for no other.
+    // The menu of a row offers it when the row says the account is protected.
     let users = app.get("/users").login_as(&admin).send().await.text();
-    assert_eq!(
-        users
-            .matches(&format!(
-                "href=\"{path}\" data-dialog-open=\"#reset-protection\" data-dialog-fetch"
-            ))
-            .count(),
-        2
-    );
-    assert!(!users.contains(&format!("href=\"/users/{}/protection\"", plain.id)));
+    let row_menu = |account: &User| {
+        let row = element(&users, "data-user", &account.email);
+        let at = users.find(row).unwrap();
+        let rest = &users[at..];
+        element(rest, "data-action", "user-menu").to_string()
+    };
+    assert_eq!(attribute(&row_menu(&member), "data-protection"), Some("on"));
+    assert_eq!(attribute(&row_menu(&plain), "data-protection"), Some("off"));
     let page = app.get(&path).login_as(&admin).send().await.text();
-    assert!(page.contains("id=\"reset-protection\" aria-labelledby=\"reset-protection-title\" data-dialog-reset data-dialog-return=\"/users\" data-open>"));
-    assert!(page.contains("Remove the sign-in protection of Test User?"));
+    let dialog = element(&page, "data-dialog", "reset-protection");
+    assert!(
+        text(dialog).starts_with("Remove the sign-in protection of Test User? member@example.com")
+    );
 
     let remove = async |actor: &User, account: &User, password: &str| {
         app.post(&format!("/users/{}/protection?_method=DELETE", account.id))

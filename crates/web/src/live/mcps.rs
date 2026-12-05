@@ -87,6 +87,9 @@ pub struct McpsScreen {
 }
 
 fn read(viewer: &Viewer) -> Result<Registry, String> {
+    // The account of now, never the handshake's: a socket may outlive a
+    // sign-out, a new password or a removal from the team.
+    let viewer = &viewer.current().ok_or("Sign in to see this page")?;
     let team = viewer.team().ok_or("Sign in to see this page")?;
     viewer
         .block_on(Registry::read(&viewer.state, team.team.id))
@@ -173,7 +176,8 @@ type Outcome = Option<Result<String, String>>;
 /// Runs an action through the handler of its route, as a form of the row
 /// would have sent it, and reads back what it flashed.
 fn run(viewer: &Viewer, id: i64, action: Action) -> Option<(Answer, Outcome)> {
-    let team = viewer.team()?.clone();
+    let viewer = viewer.current()?;
+    let team = viewer.admin_team()?.clone();
     let browser = viewer.browser();
     let state = State(viewer.state.clone());
     let session = browser.session.clone();
@@ -287,6 +291,10 @@ impl McpsScreen {
                     (done, read(&viewer).ok())
                 })
                 .await;
+            if done.0.is_none() && done.1.is_none() {
+                cx.update(|cx| cx.open_url("/mcps"));
+                return;
+            }
             cx.update(|cx| match &done.0 {
                 Some((_, Some(Err(error)))) => {
                     ui::show_toast(cx, ui::toast(error.clone()).tone(ui::Variant::Danger));
@@ -294,7 +302,7 @@ impl McpsScreen {
                 Some((_, Some(Ok(message)))) => ui::show_toast(cx, ui::toast(message.clone())),
                 _ => ui::show_toast(
                     cx,
-                    ui::toast("The MCP could not be changed").tone(ui::Variant::Danger),
+                    ui::toast("Admin access required").tone(ui::Variant::Danger),
                 ),
             });
             if let (_, Some(registry)) = done {

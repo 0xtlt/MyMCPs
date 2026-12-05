@@ -242,6 +242,8 @@ fn outcome(browser: &crate::live::bridge::Browser, answer: Answer) -> Outcome {
 
 /// Sends the form through `POST /credentials` or `PUT /credentials/{id}`.
 fn save(viewer: &Viewer, form: &Form) -> Option<Outcome> {
+    // The account of now saves, never the handshake's.
+    let viewer = &viewer.current()?;
     let user = viewer.user()?.clone();
     if viewer.admin_team_now().is_none() {
         return Some(Outcome::Done(ADMIN_REQUIRED.into(), true));

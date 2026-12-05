@@ -39,6 +39,39 @@ pub fn navigate(headers: &HeaderMap, path: &str) -> Response {
     response
 }
 
+/// A form that failed validation, as JSON: its first message and the
+/// message of each field, for the page's script or a live screen. 422.
+pub fn refused_form(form: &crate::forms::FormState) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        [
+            (
+                http::header::CONTENT_TYPE,
+                "application/json; charset=utf-8",
+            ),
+            (http::header::CACHE_CONTROL, "no-store"),
+        ],
+        form.to_json().to_string(),
+    )
+        .into_response()
+}
+
+/// A form that failed validation. A script gets [`refused_form`]. A
+/// plain post gets the first error as a flash message on the page it came
+/// from.
+pub fn invalid_form_json(
+    headers: &HeaderMap,
+    session: &Session,
+    form: &crate::forms::FormState,
+    fallback: &str,
+) -> Response {
+    if is_fetch(headers) {
+        return refused_form(form);
+    }
+    session.flash("error", form.first_error().unwrap_or_default());
+    redirect_back(headers, fallback)
+}
+
 /// A form that failed validation. The script gets the form again, with its
 /// errors, to put in place. A plain post gets the first error as a flash
 /// message on the page it came from: field errors need the script.

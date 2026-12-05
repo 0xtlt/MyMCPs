@@ -56,6 +56,10 @@ pub struct FeatureRoutes {
     /// carries a file is too large to parse before its handler runs: the
     /// handler reads it field by field and checks the CSRF token itself.
     pub first_run_raw: Router<AppState>,
+    /// Reachable from a browser whether the instance is set up or not: the
+    /// socket of the live screens, whose screens check who looks
+    /// themselves (the first-run screen included).
+    pub anytime: Router<AppState>,
 }
 
 impl FeatureRoutes {
@@ -69,6 +73,7 @@ impl FeatureRoutes {
         self.super_admin = self.super_admin.merge(other.super_admin);
         self.first_run = self.first_run.merge(other.first_run);
         self.first_run_raw = self.first_run_raw.merge(other.first_run_raw);
+        self.anytime = self.anytime.merge(other.anytime);
         self
     }
 }

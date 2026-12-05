@@ -74,6 +74,37 @@ impl TestApp {
         }
     }
 
+    /// The app on a port of this machine, for what a test drives over a
+    /// real socket: the WebSocket of the live screens. It serves until the
+    /// runtime of the test ends.
+    pub async fn listen(&self) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a free port");
+        let address = listener.local_addr().expect("the address of the port");
+        let service =
+            crate::app::service(self.state.clone()).map_request(|mut request: Request<Body>| {
+                request.extensions_mut().insert(axum::extract::ConnectInfo(
+                    std::net::SocketAddr::from(([127, 0, 0, 1], 49152)),
+                ));
+                request
+            });
+        let router = axum::Router::new().fallback_service(service);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        address
+    }
+
+    /// The `Cookie` header of a browser signed in as `user`.
+    pub fn session_cookie(&self, user: &User) -> String {
+        let sealed = Session::seal_values(&self.core, session_for(user)).expect("a sealed session");
+        format!(
+            "{SESSION_COOKIE}={}",
+            utf8_percent_encode(&sealed, NON_ALPHANUMERIC)
+        )
+    }
+
     pub fn request(&self, method: Method, path: &str) -> TestRequest<'_> {
         TestRequest {
             app: self,
@@ -717,6 +748,61 @@ pub mod screens {
         let mark = format!(" {name}=\"");
         let start = markup.find(&mark)? + mark.len();
         markup[start..].split('"').next()
+    }
+
+    /// The opening tag of the text input named `label` for screen readers
+    /// (`aria-label`): an input has no closing tag. Panics when there is none.
+    pub fn input<'a>(page: &'a str, label: &str) -> &'a str {
+        let mark = format!(" aria-label=\"{label}\"");
+        page.match_indices(&mark)
+            .find_map(|(at, _)| {
+                let start = page[..at].rfind('<')?;
+                let tag = &page[start..];
+                tag.starts_with("<input")
+                    .then(|| &tag[..tag.find('>').map_or(tag.len(), |end| end + 1)])
+            })
+            .unwrap_or_else(|| panic!("no input named {label}"))
+    }
+
+    /// The error a field shows under the input named `label`: the first
+    /// `data-field-error` after it, before the next input.
+    pub fn field_error(page: &str, label: &str) -> Option<String> {
+        let tag = input(page, label);
+        let after = &page[page.find(tag)? + tag.len()..];
+        let field = after.split("<input").next().unwrap_or(after);
+        let error = find(field, "data-field-error", "")?;
+        Some(text(error))
+    }
+
+    /// The button named `label` for screen readers (`role="button"`).
+    pub fn button<'a>(page: &'a str, label: &str) -> Option<&'a str> {
+        let mark = format!(" aria-label=\"{label}\"");
+        page.match_indices(&mark).find_map(|(at, _)| {
+            let start = page[..at].rfind('<')?;
+            let open = &page[start..at];
+            open.contains("role=\"button\"")
+                .then(|| element_around(page, at))
+                .flatten()
+        })
+    }
+
+    /// The row of a table (`<tr>`) that holds the element whose opening tag
+    /// carries `name="value"`, whole. Panics when there is none.
+    pub fn row<'a>(page: &'a str, name: &str, value: &str) -> &'a str {
+        let at = page
+            .find(&format!(" {name}=\"{value}\""))
+            .unwrap_or_else(|| panic!("no element with {name}=\"{value}\""));
+        page[..at]
+            .rfind("<tr ")
+            .and_then(|start| element_around(page, start + 1))
+            .unwrap_or_else(|| panic!("no row around {name}=\"{value}\""))
+    }
+
+    /// What the layers above the screen say: its toasts.
+    pub fn toasts(page: &str) -> String {
+        find(page, "id", "prism-layers")
+            .map(text)
+            .unwrap_or_default()
     }
 
     /// The text of every heading of `level` (`role="heading"`), in the

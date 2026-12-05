@@ -25,6 +25,9 @@ use mymcps_web::session::Session;
 use mymcps_web::testing::factories::{
     PASSWORD, create_mcp, create_member, create_super_admin, create_super_admin_with,
 };
+use mymcps_web::testing::screens::{
+    attribute, button, element, field_error, find, input, is_live, text, toasts,
+};
 use mymcps_web::testing::{TestApp, TestRequest, TestResponse, multipart_form};
 use serde_json::{Map, Value, json};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
@@ -282,42 +285,26 @@ async fn only_an_administrator_is_offered_and_given_a_backup() {
     assert_eq!(temporary_files(&app), Vec::<PathBuf>::new());
 
     let page = app.get("/settings").login_as(&admin).send().await.text();
-    assert!(page.contains(
-        "<h2 class=\"section__title\" id=\"backup-title\">Backup <span class=\"badge badge--no-dot\">Super admin</span></h2>"
-    ));
-    assert!(page.contains("Export everything this instance stores to one encrypted file. Import it on the setup screen of a new instance."));
-    assert!(page.contains("<span class=\"detail-row__label\">Export backup</span>"));
+    assert!(is_live(&page));
+    let backup = element(&page, "data-section", "backup");
+    let heading = text(backup);
     assert!(
-        page.contains("Users, MCPs with their credentials, access tokens, call logs and settings.")
+        heading.starts_with("Backup Super admin Export everything this instance stores to one encrypted file. Import it on the setup screen of a new instance."),
+        "{heading}"
     );
-    assert!(page.contains(
-        "<button type=\"button\" class=\"button button--secondary\" data-dialog-open=\"#export-backup\">Export backup</button>"
-    ));
-    // A plain post, which the browser answers by saving the file.
-    assert!(page.contains(
-        "<dialog class=\"dialog dialog--sm\" id=\"export-backup\" aria-labelledby=\"export-backup-title\" data-dialog-reset><div data-fragment><form method=\"post\" action=\"/settings/backup\" data-download>"
-    ));
-    assert!(
-        page.contains("<h2 class=\"dialog__title\" id=\"export-backup-title\">Export backup</h2>")
+    assert_eq!(
+        attribute(element(backup, "data-badge", "neutral"), "data-badge"),
+        Some("neutral")
     );
-    assert!(page.contains(
-        "The file is encrypted with the password you choose. It cannot be opened without it."
+    assert!(heading.contains(
+        "Export backup Users, MCPs with their credentials, access tokens, call logs and settings."
     ));
-    for (label, name) in [
-        ("Backup password", "password"),
-        ("Confirm backup password", "passwordConfirmation"),
-        ("Current password", "currentPassword"),
-    ] {
-        assert!(page.contains(&format!(">{label}</label>")), "{label}");
-        assert!(
-            page.contains(&format!("name=\"{name}\" type=\"password\"")),
-            "{name}"
-        );
-    }
-    assert!(page.contains(
-        "<p class=\"field__help\" id=\"backup-current-password-help\">Your account password, to confirm it is you.</p>"
-    ));
-    assert!(page.contains("aria-describedby=\"backup-current-password-help\""));
+    // The button opens the dialog in the live session: it is not drawn
+    // until then.
+    let open = element(backup, "data-action", "export-backup");
+    assert_eq!(attribute(open, "role"), Some("button"));
+    assert_eq!(attribute(open, "aria-label"), Some("Export backup"));
+    assert!(find(&page, "data-dialog", "export-backup").is_none());
 
     let page = app.get("/settings").login_as(&member).send().await.text();
     for admin_only in ["Backup", "backup", "/settings/backup"] {
@@ -358,16 +345,39 @@ async fn refuses_an_export_without_the_account_password_and_counts_the_guesses()
         .send()
         .await
         .text();
-    assert!(page.contains(
-        "id=\"export-backup\" aria-labelledby=\"export-backup-title\" data-dialog-reset data-open>"
+    let modal = element(&page, "data-modal", "first-paint");
+    let dialog = element(modal, "data-dialog", "export-backup");
+    assert_eq!(attribute(dialog, "role"), Some("dialog"));
+    let says = text(dialog);
+    assert!(
+        says.starts_with("Export backup The file is encrypted with the password you choose. It cannot be opened without it."),
+        "{says}"
+    );
+    // Three password fields, each named for screen readers, none filled in.
+    for label in [
+        "Backup password",
+        "Confirm backup password",
+        "Your password",
+    ] {
+        let field = input(dialog, label);
+        assert!(field.contains("type=\"password\""), "{field}");
+        assert!(field.contains("value=\"\""), "{field}");
+    }
+    assert_eq!(field_error(dialog, "Backup password"), None);
+    assert_eq!(field_error(dialog, "Confirm backup password"), None);
+    assert_eq!(
+        field_error(dialog, "Your password").as_deref(),
+        Some("The current password is incorrect")
+    );
+    assert!(says.contains(
+        "The current password is incorrect Your account password, to confirm it is you."
     ));
-    assert!(page.contains(
-        "<p class=\"field__error\" id=\"backup-current-password-error\">The current password is incorrect</p>"
-    ));
-    assert!(page.contains(
-        "aria-invalid=\"true\" aria-describedby=\"backup-current-password-error backup-current-password-help\""
-    ));
-    assert!(!page.contains("<p class=\"toast__message\">The current password is incorrect</p>"));
+    assert!(button(dialog, "Cancel").is_some());
+    assert_eq!(
+        attribute(element(dialog, "data-action", "submit"), "aria-label"),
+        Some("Export backup")
+    );
+    assert!(!toasts(&page).contains("The current password is incorrect"));
     assert!(!page.contains(BACKUP_PASSWORD) && !page.contains("not the password"));
 
     // The budget is the one of the email and password forms: five guesses
@@ -435,10 +445,12 @@ async fn refuses_a_backup_password_that_is_short_or_typed_two_ways() {
         .send()
         .await
         .text();
-    assert!(page.contains(
-        "id=\"export-backup\" aria-labelledby=\"export-backup-title\" data-dialog-reset data-open>"
-    ));
-    assert!(page.contains("id=\"backup-password-confirmation-error\">The password field and passwordConfirmation field must be the same</p>"));
+    let dialog = element(&page, "data-dialog", "export-backup");
+    assert_eq!(
+        field_error(dialog, "Confirm backup password").as_deref(),
+        Some("The password field and passwordConfirmation field must be the same")
+    );
+    assert_eq!(field_error(dialog, "Backup password"), None);
 
     let unconfirmed = export(
         &app,
@@ -564,9 +576,17 @@ async fn the_setup_screen_offers_to_import_a_backup() {
     let app = TestApp::new().await;
 
     let setup = app.get("/onboarding").send().await.text();
-    assert!(setup.contains(
-        "<button type=\"submit\" class=\"button button--primary button--block\">Create admin</button><a class=\"button button--secondary button--block\" href=\"/onboarding/import\">Import a backup</a>"
-    ));
+    assert!(is_live(&setup));
+    let screen = element(&setup, "data-screen", "onboarding");
+    assert_eq!(
+        attribute(element(screen, "data-action", "submit"), "aria-label"),
+        Some("Create admin")
+    );
+    // The import is a page of its own, which its link loads in full.
+    let import = button(screen, "Import a backup").expect("the import button");
+    assert_eq!(attribute(import, "href"), Some("/onboarding/import"));
+    assert_eq!(text(import), "Import a backup");
+    assert!(text(screen).contains("Create admin Import a backup"));
 
     let response = app.get(IMPORT).send().await;
     assert_eq!(response.status, StatusCode::OK);

@@ -33,11 +33,13 @@ pub struct Viewer {
     pub page: PageContext,
     /// The form the previous request sent back with its errors, flashed.
     pub form: FormState,
+    /// Everything the previous request flashed: which dialog a refused form
+    /// belongs to, the invite just created, recovery codes or a token shown
+    /// once. Read once, by the page request: the handshake no longer carries
+    /// it.
+    pub flashed: Map<String, Value>,
     /// The browser's session as the request carried it.
     pub session: Map<String, Value>,
-    /// What the previous request flashed: read once, by the page request
-    /// (the handshake no longer carries it), such as a token shown once.
-    pub flashed: Map<String, Value>,
     pub cookie_header: Option<String>,
     pub client_ip: String,
     /// Whether the cookies the server sets are `Secure`.
@@ -73,42 +75,67 @@ impl Viewer {
     /// [`admin_team`](Self::admin_team), read again from the database: the
     /// handshake may be older than a change of role. For what writes.
     pub fn admin_team_now(&self) -> Option<Membership> {
-        let user_id = self.user()?.id;
-        let team_id = self.admin_team_id()?;
-        self.block_on(mymcps_core::models::Team::membership(
-            &*self.state.core.db,
-            team_id,
-            user_id,
-        ))
-        .ok()
-        .flatten()
-        .filter(|membership| membership.role.is_admin())
+        self.current()?.admin_team().cloned()
     }
 
-    /// The person's membership of the team they work in, read again from
-    /// the database, whatever their role: the handshake may be older than a
-    /// change of role or a removal from the team. For what reads or writes
-    /// what a member may see.
+    /// The viewer as the database has them now. The socket handshake is
+    /// read once, and a socket may stay open for hours: a screen built or
+    /// an action run later reads the account again.
+    ///
+    /// `None` once the snapshot no longer holds: the account is gone, its
+    /// sessions were ended (a sign-out elsewhere, a new password: the
+    /// `session_version` moved on), or it left the team it works in. The
+    /// page of the path then answers through its guards. A visitor has
+    /// nothing to read again.
+    pub fn current(&self) -> Option<Viewer> {
+        let Some(snapshot) = self.user() else {
+            return Some(self.clone());
+        };
+        let db = &*self.state.core.db;
+        let (user, teams) = self.block_on(async {
+            let user = User::find(db, snapshot.id).await.ok().flatten()?;
+            let teams = mymcps_core::models::Team::memberships(db, user.id)
+                .await
+                .ok()?;
+            Some((user, teams))
+        })?;
+        if user.session_version != snapshot.session_version {
+            return None;
+        }
+        let team = match self.team() {
+            Some(working_in) => Some(
+                teams
+                    .iter()
+                    .find(|membership| membership.team.id == working_in.team.id)?
+                    .clone(),
+            ),
+            None => None,
+        };
+        let mut fresh = self.clone();
+        fresh.page.super_admin = user.is_super_admin;
+        fresh.page.user = Some(user);
+        fresh.page.teams = teams;
+        fresh.page.team = team;
+        Some(fresh)
+    }
+
+    /// The person's membership of the team they work in, as
+    /// [`current`](Self::current) reads it: `None` once the account is gone,
+    /// its sessions were ended, or it left the team. The handshake may be
+    /// older than any of these, or than a change of role. For what reads or
+    /// writes what a member may see.
     pub fn team_now(&self) -> Option<Membership> {
-        let user_id = self.user()?.id;
-        let team_id = self.team()?.team.id;
-        self.block_on(mymcps_core::models::Team::membership(
-            &*self.state.core.db,
-            team_id,
-            user_id,
-        ))
-        .ok()
-        .flatten()
+        self.current()?.team().cloned()
     }
 
-    /// [`page`](Self::page) with the membership of [`team_now`](Self::team_now):
-    /// what a handler the screen calls checks the role against. `None` once
-    /// the person is no longer in the team.
+    /// [`page`](Self::page) as [`current`](Self::current) reads it: what a
+    /// handler the screen calls checks the user and the role against.
+    /// `None` once the snapshot no longer holds or the person works in no
+    /// team.
     pub fn page_now(&self) -> Option<PageContext> {
-        let team = self.team_now()?;
-        let mut page = self.page.clone();
-        page.team = Some(team);
-        Some(page)
+        let now = self.current()?;
+        now.team()?;
+        Some(now.page)
     }
 
     /// The UTC offset of the browser (`+02:00`), from the cookie Prism's
