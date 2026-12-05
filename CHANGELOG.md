@@ -2,6 +2,12 @@
 
 Notable project changes are recorded here in English. Sections are organized by UTC merge date, newest first.
 
+## 2026-12-05
+
+### Fixed
+
+- **Dashboard**: Home, Sign in and MCPs, now drawn live, look like the other pages again. The sidebar shows its entries again: the list had collapsed to nothing, leaving only the logo and the footer. Each MCP's switch no longer prints "<name> enabled" next to it, and that name stays for screen readers. The MCP table keeps fixed column widths and cuts long names and endpoints with an ellipsis. Edit and the ⋯ menu button are no longer squeezed or cut off. The panel, header, toolbar, filters, menus, badges and cards use the same sizes and colours as the other pages, so moving between pages no longer shifts the layout.
+
 ## 2026-12-04
 
 ### Added

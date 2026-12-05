@@ -7,14 +7,14 @@ use axum::response::IntoResponse;
 use http::{HeaderMap, StatusCode};
 use prism::prelude::*;
 use prism::ui;
-use prism::{InputEvent, Keyboard, Params};
+use prism::{Div, InputEvent, Keyboard, Params, svg};
 use serde_json::{Map, Value};
 
 use crate::client_ip::ClientIp;
 use crate::forms::FormState;
 use crate::input::Input;
 use crate::live::bridge::{Answer, Browser, Viewer, set_cookies_and_open};
-use crate::live::chrome::{Tone, banner, color, link_button, show_flashes};
+use crate::live::chrome::{Look, Tone, banner, color, link_to, pill, show_flashes};
 use crate::live::viewer;
 use crate::session::Session;
 
@@ -279,6 +279,38 @@ async fn finish(this: &Entity<Login>, cx: &prism::AsyncApp, outcome: Outcome) {
     }
 }
 
+/// A full-width button of the sign-in card (`.button--block` in a
+/// `.control-lg` card): 44px high.
+fn block_button(label_: &str, look: Look, icon_name: Option<&str>, busy: bool) -> Div {
+    pill(label_, look, icon_name)
+        .w_full()
+        .h(44.)
+        .px(20.)
+        .when(busy, |button| {
+            button.opacity(0.6).accessibility_disabled(true)
+        })
+}
+
+/// The logo with its wordmark on the card (`.logo`).
+fn logo() -> Div {
+    div()
+        .flex_row()
+        .items_center()
+        .gap(10.)
+        .child(
+            svg(crate::views::icon::logo_document("#395667", "#ffffff"))
+                .w(28.)
+                .h(28.),
+        )
+        .child(
+            text("MyMCPs")
+                .text_size(16.)
+                .line_height(24.)
+                .semibold()
+                .text_color(color::text()),
+        )
+}
+
 impl Render for Login {
     fn render(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let registration_open = self
@@ -290,54 +322,69 @@ impl Render for Login {
         } else {
             "Access this self-hosted MyMCPs instance. New users join by invite only."
         };
-        let form = div()
-            .attr("data-form", "login")
-            .flex_col()
-            .gap(14.)
-            .when_some(self.error.clone(), |form, error| {
-                form.child(banner(Tone::Critical, error, None))
-            })
-            .child(
-                ui::text_field("Email", self.email.clone())
-                    .keyboard(Keyboard::Email)
-                    .autocorrect(false)
-                    .error(self.email_error.clone())
-                    .on_input(cx.listener(|this, e: &InputEvent, _| this.email = e.value.clone()))
-                    .on_submit(cx.listener(|this, _, cx| this.sign_in(cx))),
-            )
-            .child(
-                ui::text_field("Password", self.password.clone())
-                    .secure()
-                    .error(self.password_error.clone())
-                    .on_input(
-                        cx.listener(|this, e: &InputEvent, _| this.password = e.value.clone()),
-                    )
-                    .on_submit(cx.listener(|this, _, cx| this.sign_in(cx))),
-            )
-            .child(
-                ui::button(if self.busy {
-                    "Signing in…"
-                } else {
-                    "Sign in"
-                })
-                .full_width()
-                .disabled(self.busy)
-                .on_click(cx.listener(|this, _, cx| this.sign_in(cx))),
-            )
-            .when(registration_open, |form| {
-                form.child(
-                    link_button("Create an account", "/signup")
-                        .secondary()
-                        .full_width(),
+        let busy = self.busy;
+        let mut sign_in = block_button(
+            if busy { "Signing in…" } else { "Sign in" },
+            Look::Primary,
+            None,
+            busy,
+        )
+        .attr("data-action", "sign-in");
+        if !busy {
+            sign_in = sign_in.on_click(cx.listener(|this, _, cx| this.sign_in(cx)));
+        }
+        let mut passkey = block_button(
+            "Sign in with a passkey",
+            Look::Tertiary,
+            Some("key-round"),
+            busy,
+        )
+        .attr("data-action", "passkey");
+        if !busy {
+            passkey = passkey.on_click(cx.listener(|this, _, cx| this.sign_in_with_passkey(cx)));
+        }
+        let form =
+            div()
+                .attr("data-form", "login")
+                .flex_col()
+                .gap(24.)
+                .child(
+                    div()
+                        .flex_col()
+                        .gap(16.)
+                        .when_some(self.error.clone(), |form, error| {
+                            form.child(banner(Tone::Critical, error, None))
+                        })
+                        .child(
+                            ui::text_field("Email", self.email.clone())
+                                .keyboard(Keyboard::Email)
+                                .autocorrect(false)
+                                .error(self.email_error.clone())
+                                .on_input(cx.listener(|this, e: &InputEvent, _| {
+                                    this.email = e.value.clone()
+                                }))
+                                .on_submit(cx.listener(|this, _, cx| this.sign_in(cx))),
+                        )
+                        .child(
+                            ui::text_field("Password", self.password.clone())
+                                .secure()
+                                .error(self.password_error.clone())
+                                .on_input(cx.listener(|this, e: &InputEvent, _| {
+                                    this.password = e.value.clone()
+                                }))
+                                .on_submit(cx.listener(|this, _, cx| this.sign_in(cx))),
+                        ),
                 )
-            })
-            .child(
-                ui::button("Sign in with a passkey")
-                    .secondary()
-                    .full_width()
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, cx| this.sign_in_with_passkey(cx))),
-            );
+                .child(div().flex_col().gap(12.).child(sign_in).when(
+                    registration_open,
+                    |actions| {
+                        actions.child(link_to(
+                            block_button("Create an account", Look::Tertiary, None, false),
+                            "/signup",
+                        ))
+                    },
+                ))
+                .child(passkey);
         let footnote = if registration_open {
             "Self-hosted · registration open"
         } else {
@@ -349,46 +396,54 @@ impl Render for Login {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(16.)
+                .gap(24.)
                 .size_full()
-                .p(16.)
-                .bg(color::canvas())
+                .px(16.)
+                .py(24.)
+                .bg(color::frame())
                 .child(
                     div()
                         .flex_col()
-                        .gap(20.)
+                        .gap(24.)
                         .w_full()
-                        .max_w(400.)
-                        .p(28.)
-                        .rounded(16.)
+                        .max_w(420.)
+                        .p(32.)
+                        .rounded(20.)
                         .bg(color::surface())
-                        .border(1.)
-                        .border_color(color::border())
-                        .child(
-                            text("MyMCPs")
-                                .text_size(18.)
-                                .semibold()
-                                .text_color(color::text_brand()),
-                        )
+                        .shadow(prism::Shadow::new(
+                            0.,
+                            24.,
+                            48.,
+                            prism::rgba(0x000000, 0.35),
+                        ))
+                        .child(logo())
                         .child(
                             div()
                                 .flex_col()
-                                .gap(6.)
+                                .gap(4.)
                                 .child(
                                     text("Sign in")
                                         .heading(1)
-                                        .text_size(22.)
+                                        .text_size(24.)
+                                        .line_height(32.)
                                         .semibold()
                                         .text_color(color::text()),
                                 )
-                                .child(text(subtitle).text_color(color::text_secondary())),
+                                .child(
+                                    text(subtitle)
+                                        .text_size(14.)
+                                        .line_height(20.)
+                                        .text_color(color::text_secondary()),
+                                ),
                         )
                         .child(form),
                 )
                 .child(
                     text(footnote)
                         .text_size(12.)
-                        .text_color(color::text_tertiary()),
+                        .line_height(16.)
+                        .text_center()
+                        .text_color(color::on_frame_secondary()),
                 ),
         )
     }

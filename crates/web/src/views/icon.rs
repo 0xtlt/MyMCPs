@@ -46,6 +46,32 @@ pub fn icon_with(name: &str, modifiers: &str) -> Markup {
     }
 }
 
+/// The whole SVG document of `icons/<name>.svg`, for the live screens, which
+/// draw it as a picture. Outline icons are drawn with the 1.5px stroke of the
+/// pages at 16px; brand marks keep their own colours.
+pub fn icon_document(name: &str) -> Option<String> {
+    let paths = ICONS.get(name)?;
+    Some(if name.starts_with("brands/") {
+        asset_text(&format!("icons/{name}.svg")).unwrap_or_default()
+    } else {
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" \
+             fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.25\" stroke-linecap=\"round\" \
+             stroke-linejoin=\"round\">{paths}</svg>"
+        )
+    })
+}
+
+/// The logo mark on the dark frame, as a document for the live screens:
+/// the tile in `tile`, the letter in `letter`.
+pub fn logo_document(tile: &str, letter: &str) -> String {
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"28\" height=\"28\" viewBox=\"0 0 28 28\">\
+         <path d=\"{LOGO_TILE}\" fill=\"{tile}\"/><path d=\"{}\" fill=\"{letter}\"/></svg>",
+        LOGO_LETTER.as_str()
+    )
+}
+
 /// Whether `icons/<name>.svg` exists.
 pub fn has_icon(name: &str) -> bool {
     ICONS.contains_key(name)

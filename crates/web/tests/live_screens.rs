@@ -114,3 +114,88 @@ async fn keeps_the_guards_of_the_pages_it_replaced() {
     assert_eq!(response.status, StatusCode::FOUND);
     assert_eq!(response.location(), Some("/"));
 }
+
+/// The style rule Prism wrote for the element whose opening tag holds byte
+/// `at`: the declarations of its generated class (the one that is not
+/// Prism's own `prism-*`; the first paint may put it in `data-ps`).
+fn rule_of(page: &str, at: usize) -> String {
+    let tag = &page[page[..at].rfind('<').unwrap()..];
+    let tag = &tag[..tag.find('>').unwrap()];
+    let class = attribute(tag, "data-ps")
+        .into_iter()
+        .chain(
+            attribute(tag, "class")
+                .into_iter()
+                .flat_map(|c| c.split(' ')),
+        )
+        .find(|class| !class.is_empty() && !class.starts_with("prism-"))
+        .unwrap_or_else(|| panic!("no generated class in {tag}"));
+    let start = page
+        .find(&format!("[data-ps=\"{class}\"]{{"))
+        .or_else(|| page.find(&format!(".{class}{{")))
+        .unwrap_or_else(|| panic!("no rule for {class}"));
+    let body = &page[start..];
+    body[..body.find('}').unwrap()].replace(' ', "")
+}
+
+#[tokio::test]
+async fn keeps_the_navigation_of_the_sidebar_in_view() {
+    // PR #204 drew the entries in a scroll area that kept no height of its
+    // own: the sidebar showed the logo and the footer, and nothing between.
+    let app = TestApp::new().await;
+    let admin = create_admin(&app).await;
+    for path in ["/", "/mcps"] {
+        let page = app.get(path).login_as(&admin).send().await.text();
+        let sidebar = element(&page, "data-sidebar", "");
+        let nav = element(sidebar, "data-nav-list", "");
+        for entry in ["/", "/mcps", "/tokens", "/settings"] {
+            assert!(
+                nav.contains(&format!("href=\"{entry}\"")),
+                "{path}: {entry}"
+            );
+        }
+        assert!(nav.contains("aria-label=\"Main navigation\""));
+        let current = element(nav, "aria-current", "page");
+        assert!(current.contains(&format!("href=\"{path}\"")), "{path}");
+
+        // The entries take the height the column leaves them, and scroll in it.
+        let list = page.find(" data-nav-list=\"\"").unwrap();
+        let scroll = page[..list].rfind("data-kind=\"scroll\"").unwrap();
+        let rule = rule_of(&page, scroll);
+        assert!(rule.contains("min-height:0"), "{path}: {rule}");
+        assert!(rule.contains("flex:110"), "{path}: {rule}");
+        // As wide as the sidebar of the other pages.
+        let rule = rule_of(&page, page.find(" data-sidebar=\"\"").unwrap());
+        assert!(rule.contains("width:248px"), "{path}: {rule}");
+    }
+}
+
+#[tokio::test]
+async fn lays_the_registry_out_in_fixed_columns_with_its_actions() {
+    let app = TestApp::new().await;
+    let admin = create_admin(&app).await;
+    let mcp = create_mcp(&app, admin.id, |mcp| {
+        mcp.name = "A rather long name for an MCP".into();
+        mcp.slug = "long".into();
+    })
+    .await;
+    let page = app.get("/mcps").login_as(&admin).send().await.text();
+
+    // The table keeps the widths of its columns whatever their content.
+    let table = element(&page, "data-table", "mcps");
+    assert!(table.contains("class=\"prism-table"));
+    assert!(page.contains("[data-table] .prism-table{table-layout:fixed;"));
+
+    let row = &table[table.find(" data-mcp=\"long\"").unwrap()..];
+    let row = &row[..row.find("</tr>").unwrap()];
+    // The switch shows no text: its name is for assistive technology.
+    let switch = element(row, "role", "switch");
+    assert!(switch.contains("aria-label=\"A rather long name for an MCP enabled\""));
+    assert_eq!(mymcps_web::testing::screens::text(switch), "");
+    assert!(!mymcps_web::testing::screens::text(row).contains(" enabled"));
+    // Edit, then the icon button of the menu of other actions.
+    assert!(row.contains(&format!("href=\"/mcps/{}/edit\"", mcp.id)));
+    let more = element(row, "data-action", "more");
+    assert!(more.contains("aria-label=\"More actions for A rather long name for an MCP\""));
+    assert!(more.contains("<svg"));
+}

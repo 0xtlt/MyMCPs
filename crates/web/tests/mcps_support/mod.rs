@@ -340,16 +340,15 @@ pub fn registry_names(page: &str) -> Vec<String> {
         .collect()
 }
 
-/// The value of the attribute `name` of the choice pressed among those that
-/// carry it: a filter of the registry.
+/// The value chosen in a filter of the registry: the one chip that carries
+/// the attribute `name` says it (`all` when nothing is filtered).
 pub fn pressed(page: &str, name: &str) -> String {
-    let chosen: Vec<String> = mymcps_web::testing::screens::all(page, name)
-        .into_iter()
-        .filter(|(_, element)| {
-            element[..element.find('>').unwrap()].contains("aria-pressed=\"true\"")
-        })
-        .map(|(value, _)| value)
-        .collect();
-    assert_eq!(chosen.len(), 1, "{name}: {chosen:?}");
-    chosen[0].clone()
+    let chips = mymcps_web::testing::screens::all(page, name);
+    assert_eq!(
+        chips.len(),
+        1,
+        "{name}: {:?}",
+        chips.iter().map(|(value, _)| value).collect::<Vec<_>>()
+    );
+    chips[0].0.clone()
 }

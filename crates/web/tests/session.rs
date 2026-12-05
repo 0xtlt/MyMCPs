@@ -210,7 +210,7 @@ async fn allows_an_authenticated_user_to_reach_the_dashboard() {
     assert!(page.contains("href=\"/users\""));
     let page = app.get("/").login_as(&admin).send().await.text();
     assert_eq!(
-        screens::text(screens::element(&page, "data-team", "1")),
+        screens::text(screens::element(&page, "data-team-switcher", "1")),
         "Root Team"
     );
 
@@ -233,7 +233,9 @@ async fn a_member_does_not_see_the_administration_entries() {
     for entry in ["/logs", "/analytics", "/invites", "/users"] {
         assert!(!page.contains(&format!("href=\"{entry}\"")), "{entry}");
     }
-    assert!(screens::text(sidebar).ends_with("Member Log out"));
+    // Log out is an icon button: named for assistive technology, no text.
+    assert!(screens::text(sidebar).ends_with("Member"));
+    assert!(sidebar.contains("aria-label=\"Log out\""));
 }
 
 #[tokio::test]

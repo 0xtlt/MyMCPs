@@ -137,7 +137,7 @@ fn kpi(page: &str, label: &str) -> (String, String) {
     let (kind, value) = &all(card, "data-kpi-value")[0];
     let value = text(value);
     assert_eq!(kind == "empty", value == "—", "{label}: {kind}");
-    (value, texts(card)[2].clone())
+    (value, texts(card)[2..].join(" "))
 }
 
 /// The figure of the context bar under this label.
@@ -145,19 +145,17 @@ fn stat(page: &str, label: &str) -> String {
     texts(element(page, "data-stat", label))[1].clone()
 }
 
-/// The value of the attribute `name` of the choice pressed among those that
-/// carry it: the period, the client.
+/// The value chosen in a menu chip of the page: the period, the client.
+/// The one chip that carries the attribute `name` says it.
 fn chosen(page: &str, name: &str) -> String {
-    let pressed: Vec<String> = all(page, name)
-        .into_iter()
-        .filter(|(_, element)| {
-            let tag = &element[..element.find('>').unwrap()];
-            tag.contains("aria-pressed=\"true\"")
-        })
-        .map(|(value, _)| value)
-        .collect();
-    assert_eq!(pressed.len(), 1, "{name}: {pressed:?}");
-    pressed[0].clone()
+    let chips = all(page, name);
+    assert_eq!(
+        chips.len(),
+        1,
+        "{name}: {:?}",
+        chips.iter().map(|(value, _)| value).collect::<Vec<_>>()
+    );
+    chips[0].0.clone()
 }
 
 /// The links of a section: where each goes, and its text.
@@ -215,10 +213,8 @@ async fn shows_an_administrator_the_whole_dashboard() {
     // The context bar: the period and its figures.
     assert_eq!(chosen(&page, "data-range"), "7d");
     let bar = element(&page, "data-section", "context");
-    assert_eq!(
-        texts(bar)[..3],
-        ["Last 24 hours", "Last 7 days", "Last 30 days"]
-    );
+    // A chip names the period; the others are in the menu it opens.
+    assert_eq!(texts(bar)[0], "Last 7 days");
     assert_eq!(stat(&page, "Tool calls"), "5");
     assert_eq!(stat(&page, "Success rate"), "60.0%");
     assert_eq!(stat(&page, "Avg. duration"), "300 ms");
@@ -242,18 +238,19 @@ async fn shows_an_administrator_the_whole_dashboard() {
     assert!(text(card).contains("Tool mode: Eager"));
     assert_eq!(chosen(card, "data-client"), "claude");
     assert_eq!(
-        all(card, "data-client")
-            .iter()
-            .map(|(client, _)| client.as_str())
-            .collect::<Vec<_>>(),
-        ["codex", "claude", "cursor"]
+        text(element(card, "data-client", "claude")),
+        "Client: Claude Code"
     );
+    // An administrator changes the tool mode in the settings.
     assert_eq!(
         links(card),
-        [(
-            "/tokens?install=1&client=claude".into(),
-            "Install in a client".into()
-        )]
+        [
+            ("/settings".into(), "Tool mode: Eager".into()),
+            (
+                "/tokens?install=1&client=claude".into(),
+                "Install in a client".into()
+            )
+        ]
     );
 
     // What needs someone, each with where it is dealt with.
@@ -281,16 +278,16 @@ async fn shows_an_administrator_the_whole_dashboard() {
         [
             (
                 format!("/mcps/{strava}/edit"),
-                "Strava needs authorization ›".to_string()
+                "Strava needs authorization".to_string()
             ),
             (
                 format!("/mcps/{sentry}/edit"),
-                "Sentry is in error ›".to_string()
+                "Sentry is in error".to_string()
             ),
-            ("/tokens".into(), "1 token expires this week ›".into()),
+            ("/tokens".into(), "1 token expires this week".into()),
             (
                 "/logs?range=7d&outcome=error".into(),
-                "2 errors in the last 7 days ›".into()
+                "2 errors in the last 7 days".into()
             ),
         ]
     );
@@ -317,7 +314,7 @@ async fn shows_an_administrator_the_whole_dashboard() {
     // The activity of the last 14 days, against the 14 days before.
     let activity = element(&page, "data-section", "activity");
     assert!(
-        text(activity).starts_with("Gateway activity Open logs Tool calls · last 14 days · UTC")
+        text(activity).starts_with("Gateway activity Tool calls · last 14 days · UTC Open logs")
     );
     assert!(links(activity).contains(&("/logs".into(), "Open logs".into())));
     assert_eq!(attribute(activity, "data-activity-total"), Some("5"));
@@ -446,7 +443,7 @@ async fn shows_a_member_nothing_of_the_call_log() {
     // a member is only told of the tokens they made.
     assert_eq!(
         text(element(&page, "data-section", "attention")),
-        "Strava needs authorization › Sentry is in error ›"
+        "Strava needs authorization Sentry is in error"
     );
     assert_eq!(kpi(&page, "MCPs").0, "4");
     assert_eq!(rows_of(&page, "mcps").len(), 4);
@@ -726,7 +723,7 @@ async fn sums_up_the_ready_mcps_when_there_are_many() {
     // A draft is not an error: only the broken one asks for attention.
     assert_eq!(
         text(element(&page, "data-section", "attention")),
-        "Broken is in error ›"
+        "Broken is in error"
     );
 
     // One enabled MCP, and none.

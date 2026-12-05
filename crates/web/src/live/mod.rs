@@ -91,8 +91,9 @@ pub fn web_app(state: &AppState) -> WebApp {
                     &asset_url("fonts/jetbrains-mono-latin-wght-normal.woff2"),
                 ),
         )
+        .style(chrome::APP_CSS)
         .font_family(chrome::FONT_SANS)
-        .body_background("#f7f9fa")
+        .body_background("#0b0f12")
         .idle_timeout(IDLE_TIMEOUT);
     // Behind a proxy the address people use is `APP_URL`, once it is one the
     // OAuth endpoints may use: it decides whether the browser id cookie is
