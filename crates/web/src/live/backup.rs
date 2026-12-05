@@ -87,6 +87,21 @@ impl ImportScreen {
         if self.busy || self.uploading.is_some() {
             return;
         }
+        // A socket opened before the instance had an account uploads
+        // nothing once it has one: the setup is read again, not trusted.
+        let Some(viewer) = self.viewer.as_ref() else {
+            return;
+        };
+        let set_up = viewer
+            .block_on(User::setup_complete(&*viewer.state.core.db))
+            .unwrap_or(true);
+        if set_up {
+            self.viewer = None;
+            self.file = None;
+            cx.open_url(PATH);
+            cx.notify();
+            return;
+        }
         let this = cx.entity();
         cx.spawn(async move |screen, cx| {
             let progress = move |upload: &prism::UploadProgress, cx: &mut App| {

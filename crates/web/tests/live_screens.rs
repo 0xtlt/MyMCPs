@@ -1569,6 +1569,10 @@ async fn imports_a_backup_over_the_socket_only_into_an_instance_without_accounts
         has_attribute(&said, "data-action", "choose-backup"),
         "{said}"
     );
+    // A second one, whose file picker is opened once the instance is set up.
+    let mut picker = open_guest_socket(address, IMPORT).await;
+    let said = read_until_quiet(&mut picker).await;
+    let choose = node_with_attribute(&said, "data-action", "choose-backup");
 
     // Someone sets the instance up meanwhile: the form drawn before takes
     // nothing, and the page of the path answers.
@@ -1589,6 +1593,13 @@ async fn imports_a_backup_over_the_socket_only_into_an_instance_without_accounts
         "{said}"
     );
     assert!(!said.contains("Choose a backup file"), "{said}");
+
+    // The picker drawn before asks the browser for no file: the setup is
+    // read again, and the browser is sent on to the page of the path.
+    send_event(&mut picker, serde_json::json!({"t": "click", "id": choose})).await;
+    let said = read_until_quiet(&mut picker).await;
+    assert!(!said.contains("\"call\":\"pick_files\""), "{said}");
+    assert!(opens(&said, IMPORT), "{said}");
 
     // Nobody is shown the form now.
     for user in [Some(&super_admin), Some(&admin), Some(&member), None] {
