@@ -34,6 +34,8 @@ use crate::{COMPOSE_SCOPE, MODIFY_SCOPE, READ_SCOPE, SEND_SCOPE};
 
 pub const ACCESS_TOKEN: &str = "google-access-token";
 pub const ALL_SCOPES: [&str; 4] = [READ_SCOPE, COMPOSE_SCOPE, MODIFY_SCOPE, SEND_SCOPE];
+/// The bytes of the default attachment in [`fixtures::message`].
+pub const ATTACHMENT: &[u8] = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
 
 const ORIGIN: &str = "https://gmail.googleapis.com";
 const ACCOUNT_PATH: &str = "/gmail/v1/users/me/";
@@ -326,6 +328,10 @@ fn default_answer(request: &GmailTestRequest) -> CannedResponse {
             ok(json!({ "id": "18sent", "threadId": "18thread", "labelIds": ["SENT"] }))
         }
         ("GET", ["messages", id]) => ok(fixtures::message(id)),
+        ("GET", ["messages", _, "attachments", _]) => ok(json!({
+            "size": ATTACHMENT.len(),
+            "data": URL_SAFE.encode(ATTACHMENT),
+        })),
         ("POST", ["messages", id, "modify" | "trash" | "untrash"]) => {
             ok(json!({ "id": id, "threadId": "18thread", "labelIds": ["STARRED"] }))
         }

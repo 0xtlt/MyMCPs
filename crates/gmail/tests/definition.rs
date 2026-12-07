@@ -19,6 +19,8 @@ static DEFINITION: LazyLock<BuiltinMcpDefinition> = LazyLock::new(mymcps_gmail::
 fn signs_in_with_the_google_cloud_oauth_client_of_the_team() {
     assert_eq!(DEFINITION.key(), "gmail");
     assert_eq!(DEFINITION.name(), "Gmail");
+    assert!(DEFINITION.has_download());
+    assert!(DEFINITION.has_upload());
     assert!(DEFINITION.settings().is_empty());
     let oauth = DEFINITION.oauth().unwrap();
     assert_eq!(
@@ -76,11 +78,12 @@ fn asks_google_for_no_more_than_the_admin_allowed() {
 
 #[test]
 fn needs_one_permission_for_each_kind_of_tool() {
-    let expected: [(&str, &[&str], bool); 20] = [
+    let expected: [(&str, &[&str], bool); 21] = [
         ("get_profile", &[READ_SCOPE, MODIFY_SCOPE], false),
         ("list_labels", &[READ_SCOPE, MODIFY_SCOPE], false),
         ("list_messages", &[READ_SCOPE, MODIFY_SCOPE], false),
         ("get_message", &[READ_SCOPE, MODIFY_SCOPE], false),
+        ("get_attachment_link", &[READ_SCOPE, MODIFY_SCOPE], false),
         ("list_threads", &[READ_SCOPE, MODIFY_SCOPE], false),
         ("get_thread", &[READ_SCOPE, MODIFY_SCOPE], false),
         ("list_drafts", &[COMPOSE_SCOPE], false),

@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::Url;
 
-use crate::validators::{FAILURE_VALIDATOR, is_id};
+use crate::validators::{FAILURE_VALIDATOR, is_attachment_id, is_id};
 
 /// Every path is one of the connected account's.
 const ACCOUNT_URL: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -22,8 +22,9 @@ const UPLOAD_URL: &str = "https://gmail.googleapis.com/upload/gmail/v1/users/me"
 const UPLOAD_BOUNDARY: &str = "mymcps_upload_boundary";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// A message with files takes longer to send.
+/// A message with files takes longer to send or download.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 /// A thread comes with the text of all its messages, and none of their attachments.
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -94,6 +95,18 @@ pub fn resource_path(collection: &str, id: &str) -> BuiltinResult<String> {
         ));
     }
     Ok(format!("/{collection}/{id}"))
+}
+
+/// `/messages/<message_id>/attachments/<attachment_id>`. Both IDs are checked
+/// so that nothing Gmail returned can change where the request goes.
+pub fn attachment_path(message_id: &str, attachment_id: &str) -> BuiltinResult<String> {
+    let message = resource_path("messages", message_id)?;
+    if !is_attachment_id(attachment_id) {
+        return Err(BuiltinError::tool(
+            "Gmail returned an ID that MyMCPs does not accept in a request",
+        ));
+    }
+    Ok(format!("{message}/attachments/{attachment_id}"))
 }
 
 /// `path`, with these parameters as its query.
@@ -363,6 +376,21 @@ async fn fetch(
     path: &str,
     request: GmailRequest,
 ) -> Result<Value, Failed> {
+    let timeout = if matches!(request.body, Body::Upload { .. }) {
+        UPLOAD_TIMEOUT
+    } else {
+        REQUEST_TIMEOUT
+    };
+    fetch_with(context, path, request, MAX_RESPONSE_BYTES, timeout).await
+}
+
+async fn fetch_with(
+    context: &BuiltinToolContext,
+    path: &str,
+    request: GmailRequest,
+    max_response_bytes: usize,
+    timeout: Duration,
+) -> Result<Value, Failed> {
     let GmailRequest { method, body } = request;
     let changes = method != Method::GET;
     let is_post = method == Method::POST;
@@ -406,14 +434,9 @@ async fn fetch(
         Body::None => {}
     }
     drop(body);
-    let timeout = if is_upload {
-        UPLOAD_TIMEOUT
-    } else {
-        REQUEST_TIMEOUT
-    };
 
     let limits = UpstreamResponseLimits {
-        max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        max_response_bytes: Some(max_response_bytes),
         ..UpstreamResponseLimits::default()
     };
     let mut response = context
@@ -464,6 +487,29 @@ pub async fn gmail_answer_within_limit<T: DeserializeOwned>(
     what: &str,
 ) -> BuiltinResult<Option<T>> {
     match fetch(context, path, GmailRequest::get()).await {
+        Ok(answer) => read_answer(answer, what).map(Some),
+        Err(Failed::TooLarge) => Ok(None),
+        Err(Failed::Other(error)) => Err(error),
+    }
+}
+
+/// [`gmail_answer`] to a `GET` for a file download, with its own size limit
+/// and timeout, or `None` when the response exceeds `max_response_bytes`.
+pub async fn gmail_download_within_limit<T: DeserializeOwned>(
+    context: &BuiltinToolContext,
+    path: &str,
+    max_response_bytes: usize,
+    what: &str,
+) -> BuiltinResult<Option<T>> {
+    match fetch_with(
+        context,
+        path,
+        GmailRequest::get(),
+        max_response_bytes,
+        DOWNLOAD_TIMEOUT,
+    )
+    .await
+    {
         Ok(answer) => read_answer(answer, what).map(Some),
         Err(Failed::TooLarge) => Ok(None),
         Err(Failed::Other(error)) => Err(error),

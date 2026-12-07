@@ -52,7 +52,7 @@ The MCP is read-only unless you check **Allow write access** in its dialog: MyMC
 
 | Permission of Google | Asked for         | Tools                                                                      |
 | -------------------- | ----------------- | -------------------------------------------------------------------------- |
-| `gmail.readonly`     | Always            | Profile, labels, messages, and threads                                     |
+| `gmail.readonly`     | Always            | Profile, labels, messages, threads, and `get_attachment_link`              |
 | `gmail.compose`      | With write access | Drafts, and `create_upload_link`                                           |
 | `gmail.modify`       | With write access | Labels and the Trash. Google also lets it read, so it opens the read tools |
 | `gmail.send`         | With write access | Sending, and `create_upload_link`. `send_draft` also needs `gmail.compose` or `gmail.modify` |
@@ -72,7 +72,8 @@ Through the gateway, tool names are prefixed with the MCP's slug, such as `gmail
 | `get_profile`           | Returns the address of the account and how much it holds                           |
 | `list_labels`           | Lists the labels, whose IDs the other tools take                                   |
 | `list_messages`         | Lists or searches messages, with a summary of each                                 |
-| `get_message`           | Reads a message: headers, text, and the names of its attachments                   |
+| `get_message`           | Reads a message: headers, text, and the name, type, size, and part of each attachment |
+| `get_attachment_link`   | Returns a temporary link to download one attachment                                |
 | `list_threads`          | Lists or searches threads                                                          |
 | `get_thread`            | Reads the messages of a thread                                                     |
 | `list_drafts`           | Lists or searches drafts                                                           |
@@ -94,6 +95,20 @@ Searches use the syntax of [Gmail's search box](https://support.google.com/mail/
 
 A message has a plain `text` and, optionally, an `html` version of it. To answer a message, pass its `thread_id`, its `rfc822_message_id` as `in_reply_to`, and its `references`, as `get_message` returns them, and its subject after `Re: `.
 
+## Attachment links
+
+`get_message` (and `get_thread`) lists the attachments of a message without downloading them. To get one, an agent calls `get_attachment_link` with the message's `message_id` and the attachment's `part`, and receives a temporary link to this instance that it can fetch itself or hand to you:
+
+```text
+https://mcp.example.com/files/12/eyJtZXNzYWdlX2lkIjoi…?signature=…
+```
+
+- **The link is the credential.** It needs no sign-in and no access token, so anyone who has it can download that one file until it expires (15 minutes by default, up to 60 minutes). It is signed with the instance's `APP_KEY` and cannot be changed to name another attachment or MCP.
+- **It follows the MCP.** Each download checks the saved permissions and reads the attachment from Gmail again, so a link stops working as soon as you disable or delete the MCP or revoke read access.
+- **It only downloads.** The file is served as a download with a sanitized filename and safe headers, never displayed in the browser on your instance's address. Files up to 30 MB are served, which covers what Gmail delivers.
+
+Downloads share the built-in file limits: 60 per 15 minutes for each MCP and client address, and 3 at a time.
+
 ## Sending files
 
 A file is too large to pass through a tool call, so an agent attaches one in three steps, as with [iCloud Mail](icloud-mail.md#sending-files):
@@ -111,7 +126,7 @@ A link takes one file, for the minutes it was made for (15 by default, 60 at mos
 
 ## Limits
 
-- **Attachments** of the mail read are listed, not downloaded. Files are attached through `create_upload_link`, 10 and 18 MB at most to a message. `update_draft` removes the files of the draft it replaces: pass again those it should keep.
+- **Attachments.** Incoming attachments are downloaded through temporary signed links from `get_attachment_link`, up to 30 MB per file. Outgoing files are attached through `create_upload_link`, 10 and 18 MB at most to a message. `update_draft` removes the files of the draft it replaces: pass again those it should keep.
 - **Addresses** are written without display names, 50 at most in each of `to`, `cc`, and `bcc`, and mail is sent from the address of the account.
 - **Size.** A page holds 50 results at most. A message returns 20,000 characters of text by default and 100,000 at most, and a thread 50 messages and 100,000 characters together. What is cut is flagged. Of a thread too large to read at once, the messages are read one by one, the newest first, until that limit; `warning` says which ones come with their headers only.
 - **HTML mail** without a text version is converted to text.

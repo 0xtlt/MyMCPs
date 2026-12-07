@@ -6,6 +6,7 @@ Notable project changes are recorded here in English. Sections are organized by 
 
 ### Added
 
+- **Gmail**: `get_message`, `get_thread`, and `get_draft` now include each attachment's `part` ID across nested MIME parts, and the new `get_attachment_link` tool issues temporary signed download links served through `/files/{mcp_id}/{reference}` (up to 30 MB per attachment), matching iCloud Mail. See [docs/gmail.md](docs/gmail.md#attachment-links).
 - **Google Ads**: `list_asset_links` inspects account-level (`customer_asset`) and campaign-level (`campaign_asset`) asset links, including automatically created assets (`source: AUTOMATICALLY_CREATED`) such as dynamic sitelinks, callouts, and structured snippets, with their URLs and tracking templates. `update_asset_link` enables, pauses, or removes account-level and campaign-level asset links.
 - **Google Ads**: `get_campaign` returns `tracking_url_template`, `final_url_suffix`, `asset_automation_settings`, and `excluded_parent_asset_field_types`, and `update_campaign` updates or clears them (`""` clears tracking fields, `[]` clears excluded parent asset types, and `asset_automation_settings` merges with existing settings so untouched automation types are preserved).
 

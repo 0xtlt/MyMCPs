@@ -139,7 +139,7 @@ async fn reads_a_message_with_what_a_reply_needs() {
             "in_reply_to": "<m1@mail.example.com>",
             "references": ["<m0@mail.example.com>", "<m1@mail.example.com>"],
             "text": "On déjeune ?\n\nBob",
-            "attachments": [{ "filename": "menu.pdf", "content_type": "application/pdf", "size": 2048 }],
+            "attachments": [{ "part": "1", "filename": "menu.pdf", "content_type": "application/pdf", "size": 2048 }],
         })
     );
 }
@@ -225,7 +225,76 @@ async fn an_attached_message_is_an_attachment_and_not_the_text() {
     .await;
     let message = read(&gmail, 500).await;
     assert_eq!(message["text"], "Outer");
-    assert_eq!(message["attachments"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        message["attachments"],
+        json!([
+            { "part": "0", "filename": "forwarded.eml", "content_type": "message/rfc822", "size": 10 },
+            { "part": "1", "filename": "notes.txt", "content_type": "text/plain", "size": 3 },
+        ])
+    );
+}
+
+#[tokio::test]
+async fn lists_nested_and_unnamed_attachments_with_their_part_ids() {
+    let nested = vec![
+        json!({
+            "partId": "0",
+            "mimeType": "multipart/alternative",
+            "parts": [
+                {
+                    "partId": "0.0",
+                    "mimeType": "text/plain",
+                    "filename": "",
+                    "body": { "size": 2, "data": URL_SAFE.encode("Hi") },
+                },
+                {
+                    "partId": "0.1",
+                    "mimeType": "multipart/related",
+                    "parts": [
+                        {
+                            "partId": "0.1.0",
+                            "mimeType": "text/html",
+                            "filename": "",
+                            "body": { "size": 9, "data": URL_SAFE.encode("<p>Hi</p>") },
+                        },
+                        {
+                            "partId": "0.1.1",
+                            "mimeType": "image/png",
+                            "filename": "",
+                            "headers": [
+                                { "name": "Content-Disposition", "value": "inline" },
+                                { "name": "Content-ID", "value": "<img1@example.com>" },
+                            ],
+                            "body": { "attachmentId": "ANGjdJ8inline", "size": 512 },
+                        },
+                    ],
+                },
+            ],
+        }),
+        json!({
+            "partId": "1",
+            "mimeType": "image/png",
+            "filename": "screen-1.png",
+            "body": { "attachmentId": "ANGjdJ8one", "size": 1024 },
+        }),
+        json!({
+            "partId": "2",
+            "mimeType": "image/png",
+            "filename": "screen-2.png",
+            "body": { "attachmentId": "ANGjdJ8two", "size": 2048 },
+        }),
+    ];
+    let gmail = holding(nested).await;
+    let message = read(&gmail, 500).await;
+    assert_eq!(message["text"], "Hi");
+    assert_eq!(
+        message["attachments"],
+        json!([
+            { "part": "0.1.1", "filename": "untitled", "content_type": "image/png", "size": 512 },
+            { "part": "1", "filename": "screen-1.png", "content_type": "image/png", "size": 1024 },
+            { "part": "2", "filename": "screen-2.png", "content_type": "image/png", "size": 2048 },
+        ])
+    );
 }
 
 #[tokio::test]

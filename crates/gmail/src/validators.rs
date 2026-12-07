@@ -40,6 +40,9 @@ pub mod limits {
     /// Gmail sends messages of up to 25 MB, counted as they travel. Files
     /// take a third more in base64, so 18 MB of them leave room for the text.
     pub const ATTACHMENT_BYTES: u64 = 18_000_000;
+    /// Gmail delivers messages of up to 25 MB; 30 MB covers every attachment
+    /// it carries, matching iCloud Mail.
+    pub const DOWNLOAD_BYTES: u64 = 30_000_000;
     pub const FILENAME_LENGTH: usize = 255;
 }
 
@@ -49,6 +52,10 @@ pub const MESSAGE_LIST_VISIBILITIES: [&str; 2] = ["show", "hide"];
 /// What Gmail names a message, a thread, a draft, or a label. It ends up in a
 /// request path.
 const ID_PATTERN: &str = r"^[A-Za-z0-9_-]{1,128}$";
+/// What Gmail names a MIME part within a message (`0`, `1`, `0.1`, ...).
+const PART_PATTERN: &str = r"^\d{1,3}(\.\d{1,3}){0,9}$";
+/// What Gmail names an attachment body fetched separately: base64url.
+const ATTACHMENT_ID_PATTERN: &str = r"^[A-Za-z0-9_-]{1,2048}={0,2}$";
 
 /// Whether `id` may be part of a request path, wherever it comes from.
 pub fn is_id(id: &str) -> bool {
@@ -57,8 +64,29 @@ pub fn is_id(id: &str) -> bool {
     ID.test(id)
 }
 
+/// Whether `part` names a MIME part within a message.
+pub fn is_part_id(part: &str) -> bool {
+    static PART: LazyLock<JsRegex> =
+        LazyLock::new(|| vine::js::regex(PART_PATTERN, "").expect("static regex"));
+    PART.test(part)
+}
+
+/// Whether `id` may be used as a Gmail attachment ID in a request path.
+pub fn is_attachment_id(id: &str) -> bool {
+    static ATTACHMENT_ID: LazyLock<JsRegex> =
+        LazyLock::new(|| vine::js::regex(ATTACHMENT_ID_PATTERN, "").expect("static regex"));
+    ATTACHMENT_ID.test(id)
+}
+
 fn id(tool: &str) -> VineArgument {
     pattern(ID_PATTERN, &format!("an ID, as returned by {tool}"))
+}
+
+fn part() -> VineArgument {
+    pattern(
+        PART_PATTERN,
+        "the part of an attachment, such as 1, as returned by get_message",
+    )
 }
 
 fn message_id() -> VineArgument {
@@ -242,6 +270,35 @@ pub static GET_MESSAGE_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
         "max_chars" => max_chars().optional(),
     })
 });
+
+pub static GET_ATTACHMENT_LINK_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
+    TOOL_VINE.create(vine::object! {
+        "message_id" => message_id(),
+        "part" => part(),
+        "expires_in_minutes" => integer(1..=limits::LINK_MINUTES).optional(),
+    })
+});
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct GetAttachmentLink {
+    pub message_id: String,
+    pub part: String,
+    pub expires_in_minutes: Option<u64>,
+}
+
+/// What get_attachment_link puts in a link, and gets back when the link is opened.
+pub static ATTACHMENT_REFERENCE_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
+    TOOL_VINE.create(vine::object! {
+        "message_id" => message_id(),
+        "part" => part(),
+    })
+});
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AttachmentReference {
+    pub message_id: String,
+    pub part: String,
+}
 
 pub static GET_THREAD_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
     TOOL_VINE.create(vine::object! {

@@ -48,6 +48,11 @@ pub fn definition() -> BuiltinMcpDefinition {
             Ok(())
         },
     )
+    .download(
+        |reference: serde_json::Value, context: Arc<BuiltinToolContext>| async move {
+            tools::download_attachment(reference, &context).await
+        },
+    )
     .upload(
         |reference: serde_json::Value, context: Arc<BuiltinToolContext>| async move {
             tools::attachment_upload(&reference, &context)

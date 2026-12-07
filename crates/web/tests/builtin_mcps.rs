@@ -2145,8 +2145,9 @@ async fn gmail_asks_google_for_the_permissions_allowed_and_checks_them_with_the_
         .into_iter()
         .map(|tool| tool.name)
         .collect();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 19);
     assert!(tools.iter().all(|tool| !tool.starts_with("send_")));
+    assert!(tools.iter().any(|tool| tool == "get_attachment_link"));
     // Drafts still take files.
     assert!(tools.iter().any(|tool| tool == "create_upload_link"));
 }
@@ -2200,4 +2201,152 @@ async fn gmail_lists_and_runs_send_draft_with_the_same_permissions() {
         let sent = calls.with_path("/gmail/v1/users/me/drafts/send").len() - before;
         assert_eq!(sent, usize::from(allowed), "{granted:?}");
     }
+}
+
+#[tokio::test]
+async fn gmail_serves_an_incoming_attachment_behind_its_signed_link() {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let png: Vec<u8> = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfb\xfe\x01".to_vec();
+    let encoded_png = URL_SAFE_NO_PAD.encode(&png);
+    let encoded_for_route = encoded_png.clone();
+    let png_len = png.len();
+    let (app, calls) = app_answering(move |call| match call.path().as_str() {
+        "/gmail/v1/users/me/messages/18a" => json_status(
+            200,
+            json!({
+                "id": "18a",
+                "threadId": "18thread",
+                "payload": {
+                    "partId": "",
+                    "mimeType": "multipart/mixed",
+                    "parts": [
+                        {
+                            "partId": "0",
+                            "mimeType": "text/plain",
+                            "filename": "",
+                            "body": { "size": 2, "data": URL_SAFE_NO_PAD.encode("Hi") },
+                        },
+                        {
+                            "partId": "1",
+                            "mimeType": "image/png",
+                            "filename": "Shot été.png",
+                            "body": { "attachmentId": "ANGjdJ8png", "size": png_len },
+                        },
+                        {
+                            "partId": "2",
+                            "mimeType": "text/html; charset=utf-8",
+                            "filename": "evil\"; filename=\"pwn.exe\r\nSet-Cookie: a=1",
+                            "body": { "attachmentId": "ANGjdJ8evil", "size": png_len },
+                        },
+                    ],
+                },
+            }),
+        ),
+        "/gmail/v1/users/me/messages/18a/attachments/ANGjdJ8png"
+        | "/gmail/v1/users/me/messages/18a/attachments/ANGjdJ8evil" => {
+            json_status(200, json!({ "size": png_len, "data": encoded_for_route }))
+        }
+        _ => not_found(),
+    })
+    .await;
+
+    let admin = create_admin(&app).await;
+    let token = encrypt(&app, "google-access-token");
+    let mut mcp = create_mcp(&app, admin.id, |mcp| {
+        mcp.name = "Gmail".into();
+        mcp.slug = "gmail-files".into();
+        mcp.transport = McpTransport::Builtin;
+        mcp.builtin_key = Some("gmail".into());
+        mcp.status = McpStatus::Ready;
+        mcp.oauth_access_token = token;
+        mcp.oauth_scopes = Some("https://www.googleapis.com/auth/gmail.readonly".into());
+    })
+    .await;
+
+    let result = app
+        .state
+        .upstream
+        .call_builtin_tool(
+            &mut mcp,
+            "get_attachment_link",
+            json!({ "message_id": "18a", "part": "1" })
+                .as_object()
+                .cloned(),
+        )
+        .await
+        .unwrap();
+    let payload: Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["filename"], "Shot été.png");
+    assert_eq!(payload["content_type"], "image/png");
+    let link = payload["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("http://localhost:3333")
+        .unwrap();
+
+    // Downloaded without a session or access token: exact binary bytes and safe headers.
+    let download = app.get(link).send().await;
+    assert_eq!(download.status, StatusCode::OK);
+    assert_eq!(download.body.as_ref(), png.as_slice());
+    assert_eq!(download.header("content-type"), Some("image/png"));
+    assert_eq!(
+        download.header("content-disposition"),
+        Some("attachment; filename=\"Shot _t_.png\"; filename*=UTF-8''Shot%20%C3%A9t%C3%A9.png")
+    );
+    assert_eq!(download.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(
+        download.header("content-security-policy"),
+        Some("sandbox; default-src 'none'")
+    );
+    assert_eq!(download.header("cache-control"), Some("private, no-store"));
+    assert_eq!(
+        calls
+            .with_path("/gmail/v1/users/me/messages/18a/attachments/ANGjdJ8png")
+            .len(),
+        1
+    );
+
+    // Hostile filename and MIME type are neutralized on download.
+    let evil_result = app
+        .state
+        .upstream
+        .call_builtin_tool(
+            &mut mcp,
+            "get_attachment_link",
+            json!({ "message_id": "18a", "part": "2" })
+                .as_object()
+                .cloned(),
+        )
+        .await
+        .unwrap();
+    let evil_payload: Value =
+        serde_json::from_str(evil_result["content"][0]["text"].as_str().unwrap()).unwrap();
+    let evil_link = evil_payload["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("http://localhost:3333")
+        .unwrap();
+    let evil_download = app.get(evil_link).send().await;
+    assert_eq!(evil_download.status, StatusCode::OK);
+    assert_eq!(
+        evil_download.header("content-type"),
+        Some("application/octet-stream")
+    );
+    assert_eq!(evil_download.header("set-cookie"), None);
+    assert_eq!(
+        evil_download.header("content-disposition"),
+        Some(
+            "attachment; filename=\"evil_; filename=_pwn.exe__Set-Cookie: a=1\"; filename*=UTF-8''evil_%3B%20filename%3D_pwn.exe__Set-Cookie%3A%20a%3D1"
+        )
+    );
+
+    // Removing the read scope stops the signed link from serving.
+    mcp.oauth_scopes = Some("https://www.googleapis.com/auth/gmail.send".into());
+    mcp.save(&*app.core.db).await.unwrap();
+    let denied = app.get(link).send().await;
+    assert_eq!(denied.status, StatusCode::NOT_FOUND);
+    assert_eq!(denied.text(), "This file is no longer available.");
 }

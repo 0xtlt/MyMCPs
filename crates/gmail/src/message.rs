@@ -16,13 +16,13 @@ use mymcps_vine::js;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::validators::limits;
+use crate::validators::{is_part_id, limits};
 
 /// Longest header to return, and longest name of a file.
 const MAX_HEADER_CHARS: usize = 998;
 const MAX_FILENAME_CHARS: usize = 255;
 const MAX_SNIPPET_CHARS: usize = 300;
-const MAX_LISTED_ATTACHMENTS: usize = 100;
+pub const MAX_LISTED_ATTACHMENTS: usize = 100;
 const MAX_LISTED_LABELS: usize = 100;
 /// HTML is several times larger than the text it renders to.
 const MAX_HTML_BYTES: usize = 1_000_000;
@@ -75,6 +75,7 @@ pub struct Message {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Part {
+    pub part_id: String,
     pub mime_type: String,
     pub filename: String,
     pub headers: Vec<Header>,
@@ -108,7 +109,8 @@ impl Part {
 
     fn is_attachment(&self) -> bool {
         !self.filename.is_empty()
-            || !self.mime_type.to_ascii_lowercase().starts_with("text/")
+            || (!self.mime_type.is_empty()
+                && !self.mime_type.to_ascii_lowercase().starts_with("text/"))
             || self.header("Content-Disposition").is_some_and(|value| {
                 js::trim(value)
                     .to_ascii_lowercase()
@@ -127,7 +129,7 @@ impl Part {
     /// What the part holds, when it came with the message, can be decoded,
     /// and is not blank.
     fn content(&self) -> Option<String> {
-        let bytes = decode(self.body.data.as_deref()?)?;
+        let bytes = decode_base64url(self.body.data.as_deref()?)?;
         let text = decode_part_text(&bytes, self.header("Content-Type").unwrap_or_default());
         (!js::trim(&text).is_empty()).then_some(text)
     }
@@ -159,13 +161,32 @@ impl Part {
             .starts_with("multipart/")
     }
 
-    /// Every part that carries content of its own. An attached message counts
-    /// as one part: its inner parts are not this message's body.
-    fn leaves(&self) -> Vec<&Part> {
+    /// Every part that carries content of its own, paired with its part ID.
+    /// An attached message counts as one part: its inner parts are not this
+    /// message's body.
+    fn leaves(&self) -> Vec<(String, &Part)> {
+        let mut collected = Vec::new();
+        self.collect_leaves(None, &mut collected);
+        collected
+    }
+
+    fn collect_leaves<'a>(&'a self, fallback: Option<String>, into: &mut Vec<(String, &'a Part)>) {
         if self.is_multipart() {
-            return self.parts.iter().flat_map(Part::leaves).collect();
+            for (index, part) in self.parts.iter().enumerate() {
+                let child = match &fallback {
+                    Some(prefix) => format!("{prefix}.{index}"),
+                    None => index.to_string(),
+                };
+                part.collect_leaves(Some(child), into);
+            }
+            return;
         }
-        vec![self]
+        let part_id = if is_part_id(&self.part_id) {
+            self.part_id.clone()
+        } else {
+            fallback.unwrap_or_else(|| "0".to_owned())
+        };
+        into.push((part_id, self));
     }
 }
 
@@ -187,7 +208,7 @@ fn insert_cut(into: &mut Map<String, Value>, field: &str, text: &str, max: usize
 }
 
 /// The base64url of Gmail, with or without its padding.
-fn decode(data: &str) -> Option<Vec<u8>> {
+pub fn decode_base64url(data: &str) -> Option<Vec<u8>> {
     static BASE64URL: LazyLock<GeneralPurpose> = LazyLock::new(|| {
         GeneralPurpose::new(
             &alphabet::URL_SAFE,
@@ -269,21 +290,68 @@ fn insert_threading(message: &Message, into: &mut Map<String, Value>) {
     }
 }
 
-fn insert_attachments(leaves: &[&Part], into: &mut Map<String, Value>) {
-    let attachments: Vec<Value> = leaves
-        .iter()
-        .filter(|part| part.is_attachment())
-        .map(|part| {
-            json!({
-                "filename": cut(&part.filename, MAX_FILENAME_CHARS).0,
-                "content_type": cut(&part.mime_type, MAX_FILENAME_CHARS).0,
-                "size": part.body.size,
-            })
+/// An attachment of a message, as `get_message` lists it and
+/// `get_attachment_link` resolves it.
+#[derive(Debug, Clone)]
+pub struct Attachment<'a> {
+    pub part: String,
+    pub filename: String,
+    pub content_type: String,
+    pub size: u64,
+    pub body: &'a PartBody,
+}
+
+impl Attachment<'_> {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "part": self.part,
+            "filename": self.filename,
+            "content_type": self.content_type,
+            "size": self.size,
         })
+    }
+}
+
+/// Every attachment of `message`, in order.
+pub fn attachments_of(message: &Message) -> Vec<Attachment<'_>> {
+    attachments_from_leaves(&message.payload.leaves())
+}
+
+fn attachments_from_leaves<'a>(leaves: &[(String, &'a Part)]) -> Vec<Attachment<'a>> {
+    leaves
+        .iter()
+        .filter(|(_, part)| part.is_attachment())
+        .map(|(part_id, part)| {
+            let filename = if part.filename.trim().is_empty() {
+                "untitled"
+            } else {
+                cut(&part.filename, MAX_FILENAME_CHARS).0
+            };
+            let content_type = if part.mime_type.trim().is_empty() {
+                "application/octet-stream"
+            } else {
+                cut(&part.mime_type, MAX_FILENAME_CHARS).0
+            };
+            Attachment {
+                part: part_id.clone(),
+                filename: filename.to_owned(),
+                content_type: content_type.to_owned(),
+                size: part.body.size,
+                body: &part.body,
+            }
+        })
+        .collect()
+}
+
+fn insert_attachments(leaves: &[(String, &Part)], into: &mut Map<String, Value>) {
+    let attachments = attachments_from_leaves(leaves);
+    let listed: Vec<Value> = attachments
+        .iter()
+        .take(MAX_LISTED_ATTACHMENTS)
+        .map(Attachment::to_json)
         .collect();
-    let listed = attachments.len().min(MAX_LISTED_ATTACHMENTS);
-    into.insert("attachments".into(), json!(attachments[..listed]));
-    if attachments.len() > listed {
+    into.insert("attachments".into(), json!(listed));
+    if attachments.len() > listed.len() {
         into.insert("attachments_truncated".into(), json!(true));
     }
 }
@@ -293,7 +361,7 @@ fn insert_attachments(leaves: &[&Part], into: &mut Map<String, Value>) {
 async fn body_text(
     context: &BuiltinToolContext,
     message: &Message,
-    leaves: &[&Part],
+    leaves: &[(String, &Part)],
     max_chars: usize,
 ) -> Result<(String, bool), &'static str> {
     // One at a time, whatever the MCP: a conversion takes a thread.
@@ -302,11 +370,11 @@ async fn body_text(
     let Some((part, mut text)) = message.payload.body() else {
         // Blank text is no text. Text that is stored separately, or that
         // cannot be decoded, is missing.
-        let is_missing = leaves.iter().any(|part| {
+        let is_missing = leaves.iter().any(|(_, part)| {
             part.is_body()
                 && match part.body.data.as_deref().unwrap_or_default() {
                     "" => part.body.attachment_id.is_some(),
-                    data => decode(data).is_none(),
+                    data => decode_base64url(data).is_none(),
                 }
         });
         return if is_missing {
@@ -356,7 +424,7 @@ pub async fn message_details(
         details.insert("text".into(), json!(""));
         if leaves
             .iter()
-            .any(|part| part.is_body() && part.body.size > 0)
+            .any(|(_, part)| part.is_body() && part.body.size > 0)
         {
             details.insert("text_truncated".into(), json!(true));
         }
