@@ -5,16 +5,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use chrono::Utc;
 use futures::future::try_join_all;
 use http::Method;
 use mymcps_builtin::arguments::{NO_ARGUMENTS_VALIDATOR, NoArguments, to_iso};
-use mymcps_builtin::file_link::builtin_upload_url;
+use mymcps_builtin::file_link::{builtin_file_url, builtin_upload_url};
 use mymcps_builtin::places::LimitedPlaces;
 use mymcps_builtin::tool_input::tool_input;
 use mymcps_builtin::upload_store::BUILTIN_UPLOAD_MINUTES;
 use mymcps_builtin::{
-    BuiltinError, BuiltinResult, BuiltinTool, BuiltinToolContext, BuiltinUploadTarget,
+    BuiltinError, BuiltinFile, BuiltinResult, BuiltinTool, BuiltinToolContext, BuiltinUploadTarget,
 };
 use mymcps_icloud_mail::message::unique_addresses;
 use serde::Deserialize;
@@ -22,17 +23,19 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::api::{
-    GmailRequest, gmail_answer, gmail_answer_within_limit, gmail_request, resource_path, with_query,
+    GmailRequest, attachment_path, gmail_answer, gmail_answer_within_limit,
+    gmail_download_within_limit, gmail_request, resource_path, with_query,
 };
 use crate::message::{
-    Message, SUMMARY_HEADERS, all_headers, message_details, message_summary,
-    message_without_content, snippet,
+    Attachment, MAX_LISTED_ATTACHMENTS, Message, SUMMARY_HEADERS, all_headers, attachments_of,
+    decode_base64url, message_details, message_summary, message_without_content, snippet,
 };
 use crate::mime::{self, Mail};
 use crate::validators::{
-    COMPOSITION_VALIDATOR, CREATE_LABEL_VALIDATOR, CREATE_UPLOAD_LINK_VALIDATOR, CreateUploadLink,
-    DELETE_LABEL_VALIDATOR, DRAFT_VALIDATOR, GET_DRAFT_VALIDATOR, GET_MESSAGE_VALIDATOR,
-    GET_THREAD_VALIDATOR, LABEL_LIST_VISIBILITIES, LIST_DRAFTS_VALIDATOR,
+    ATTACHMENT_REFERENCE_VALIDATOR, AttachmentReference, COMPOSITION_VALIDATOR,
+    CREATE_LABEL_VALIDATOR, CREATE_UPLOAD_LINK_VALIDATOR, CreateUploadLink, DELETE_LABEL_VALIDATOR,
+    DRAFT_VALIDATOR, GET_ATTACHMENT_LINK_VALIDATOR, GET_DRAFT_VALIDATOR, GET_MESSAGE_VALIDATOR,
+    GET_THREAD_VALIDATOR, GetAttachmentLink, LABEL_LIST_VISIBILITIES, LIST_DRAFTS_VALIDATOR,
     MESSAGE_LIST_VISIBILITIES, MESSAGE_VALIDATOR, MODIFY_MESSAGE_VALIDATOR,
     MODIFY_THREAD_VALIDATOR, SEARCH_VALIDATOR, UPDATE_DRAFT_VALIDATOR, UPLOAD_REFERENCE_VALIDATOR,
     UploadReference, limits,
@@ -64,6 +67,11 @@ const MAX_LISTED_LABELS: usize = 1_000;
 const CONCURRENT_REQUESTS: usize = 5;
 const DEFAULT_LINK_MINUTES: u64 = 15;
 const MAX_ATTACHMENT_MEGABYTES: u64 = limits::ATTACHMENT_BYTES / 1_000_000;
+const MAX_DOWNLOAD_MEGABYTES: u64 = limits::DOWNLOAD_BYTES / 1_000_000;
+/// Maximum JSON response size for a base64url-encoded attachment body of
+/// [`limits::DOWNLOAD_BYTES`] decoded bytes.
+const MAX_ATTACHMENT_RESPONSE_BYTES: usize =
+    (limits::DOWNLOAD_BYTES as usize).div_ceil(3) * 4 + 4096;
 /// A message is built in memory with its files, so an MCP writes only a few
 /// such messages at once.
 const MAX_CONCURRENT_ATTACHMENT_MAILS: usize = 2;
@@ -89,6 +97,7 @@ pub fn gmail_tools() -> Vec<Tool> {
         list_labels_tool(),
         list_messages_tool(),
         get_message_tool(),
+        get_attachment_link_tool(),
         list_threads_tool(),
         get_thread_tool(),
         list_drafts_tool(),
@@ -354,6 +363,135 @@ impl Destination<'_> {
             Self::CreateDraft | Self::UpdateDraft(_) => json!({ "message": message }),
         }
     }
+}
+
+/// The attachment that get_message listed under `part`.
+fn find_attachment<'a>(
+    message: &'a Message,
+    message_id: &str,
+    part: &str,
+) -> BuiltinResult<Attachment<'a>> {
+    let mut attachments = attachments_of(message);
+    if let Some(index) = attachments
+        .iter()
+        .position(|candidate| candidate.part == part)
+    {
+        return Ok(attachments.swap_remove(index));
+    }
+    let parts: Vec<&str> = attachments
+        .iter()
+        .take(MAX_LISTED_ATTACHMENTS)
+        .map(|candidate| candidate.part.as_str())
+        .collect();
+    Err(BuiltinError::tool(if attachments.is_empty() {
+        format!("Message {message_id} has no attachments.")
+    } else {
+        format!(
+            "Message {message_id} has no attachment at part \"{part}\". Its attachments are at parts: {}{}.",
+            parts.join(", "),
+            if attachments.len() > parts.len() {
+                ", and more"
+            } else {
+                ""
+            }
+        )
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct AttachmentBody {
+    size: Option<u64>,
+    data: Option<String>,
+}
+
+async fn fetch_attachment_bytes(
+    context: &BuiltinToolContext,
+    message_id: &str,
+    attachment: &Attachment<'_>,
+) -> BuiltinResult<Vec<u8>> {
+    let cannot_download = || {
+        BuiltinError::tool(format!(
+            "Attachment \"{}\" cannot be downloaded",
+            attachment.filename
+        ))
+    };
+
+    if let Some(attachment_id) = attachment
+        .body
+        .attachment_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+    {
+        let path = attachment_path(message_id, attachment_id)?;
+        let Some(body): Option<AttachmentBody> = gmail_download_within_limit(
+            context,
+            &path,
+            MAX_ATTACHMENT_RESPONSE_BYTES,
+            "the attachment",
+        )
+        .await?
+        else {
+            return Err(cannot_download());
+        };
+        return match body.data.as_deref() {
+            Some(data) => decode_base64url(data).ok_or_else(cannot_download),
+            None if body.size == Some(0) && !attachment.has_parts => Ok(Vec::new()),
+            None => Err(cannot_download()),
+        };
+    }
+
+    match attachment.body.data.as_deref() {
+        Some(data) => decode_base64url(data).ok_or_else(cannot_download),
+        None if attachment.body.size == 0 && !attachment.has_parts => Ok(Vec::new()),
+        None => Err(cannot_download()),
+    }
+}
+
+/// Serve the attachment behind a link made by get_attachment_link. The link
+/// outlives the call that made it, so the permission is checked again.
+pub(crate) async fn download_attachment(
+    reference: Value,
+    context: &BuiltinToolContext,
+) -> BuiltinResult<BuiltinFile> {
+    let may_read = context.granted_scopes.as_ref().is_none_or(|granted| {
+        granted
+            .iter()
+            .any(|scope| READ_SCOPES.contains(&scope.as_str()))
+    });
+    if !may_read {
+        return Err(BuiltinError::tool(
+            "Reading mail is no longer allowed for this Gmail MCP",
+        ));
+    }
+    let AttachmentReference { message_id, part } =
+        tool_input(&ATTACHMENT_REFERENCE_VALIDATOR, &reference)?;
+
+    let message: Message = gmail_answer(
+        context,
+        &full_path("messages", &message_id)?,
+        GmailRequest::get(),
+        "the message",
+    )
+    .await?;
+    let attachment = find_attachment(&message, &message_id, &part)?;
+    if attachment.size > limits::DOWNLOAD_BYTES {
+        return Err(BuiltinError::tool(format!(
+            "Attachment \"{}\" cannot be downloaded",
+            attachment.filename
+        )));
+    }
+    let bytes = fetch_attachment_bytes(context, &message_id, &attachment).await?;
+    if bytes.len() as u64 > limits::DOWNLOAD_BYTES {
+        return Err(BuiltinError::tool(format!(
+            "Attachment \"{}\" cannot be downloaded",
+            attachment.filename
+        )));
+    }
+    Ok(BuiltinFile {
+        filename: attachment.filename,
+        content_type: attachment.content_type,
+        content: vec![Bytes::from(bytes)],
+    })
 }
 
 /// The link an agent sends a file to. It outlives the call that made it, so
@@ -713,7 +851,7 @@ struct GetMessage {
 fn get_message_tool() -> Tool {
     BuiltinTool::new(
         "get_message",
-        format!("Read one message: its headers, its text, and the names of its attachments. HTML-only messages are converted to text, and `warning` is set when one could not be. Reading does not mark the message as read. {TRUNCATED_FIELDS} {UNTRUSTED_CONTENT}"),
+        format!("Read one message: its headers, its text, and its attachments, which get_attachment_link can turn into a download link. HTML-only messages are converted to text, and `warning` is set when one could not be. Reading does not mark the message as read. {TRUNCATED_FIELDS} {UNTRUSTED_CONTENT}"),
         input_schema(
             properties([
                 ("message_id", message_id_property()),
@@ -737,6 +875,83 @@ fn get_message_tool() -> Tool {
         },
     )
     .requires_any_scope(&READ_SCOPES)
+}
+
+fn get_attachment_link_tool() -> Tool {
+    BuiltinTool::new(
+        "get_attachment_link",
+        "Get a temporary link to download one attachment of a message. The link works without signing in, for anyone who has it, until it expires: fetch it yourself or give it to the user, and never post it anywhere else.",
+        input_schema(
+            properties([
+                ("message_id", message_id_property()),
+                (
+                    "part",
+                    text_property(
+                        "Part of the attachment within the message, as returned by get_message.",
+                    ),
+                ),
+                (
+                    "expires_in_minutes",
+                    json!({
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": limits::LINK_MINUTES,
+                        "default": DEFAULT_LINK_MINUTES,
+                        "description": "How long the link works.",
+                    }),
+                ),
+            ]),
+            &["message_id", "part"],
+        ),
+        &GET_ATTACHMENT_LINK_VALIDATOR,
+        |input: GetAttachmentLink, context: Context| async move {
+            get_attachment_link(&context, input).await
+        },
+    )
+    .requires_any_scope(&READ_SCOPES)
+}
+
+async fn get_attachment_link(
+    context: &BuiltinToolContext,
+    input: GetAttachmentLink,
+) -> BuiltinResult<Value> {
+    let minutes = input.expires_in_minutes.unwrap_or(DEFAULT_LINK_MINUTES);
+    let reference = json!({ "message_id": input.message_id, "part": input.part });
+    let url = builtin_file_url(
+        &context.env.core,
+        context.mcp_id,
+        &reference,
+        Duration::from_secs(minutes * 60),
+    )?;
+
+    let message: Message = gmail_answer(
+        context,
+        &full_path("messages", &input.message_id)?,
+        GmailRequest::get(),
+        "the message",
+    )
+    .await?;
+    let attachment = find_attachment(&message, &input.message_id, &input.part)?;
+    if !attachment.is_downloadable() {
+        return Err(BuiltinError::tool(format!(
+            "Attachment \"{}\" cannot be downloaded",
+            attachment.filename
+        )));
+    }
+    if attachment.size > limits::DOWNLOAD_BYTES {
+        return Err(BuiltinError::tool(format!(
+            "Attachment \"{}\" is larger than the {MAX_DOWNLOAD_MEGABYTES} MB MyMCPs downloads.",
+            attachment.filename
+        )));
+    }
+    let expires_at = Utc::now() + chrono::Duration::minutes(i64::try_from(minutes).unwrap_or(0));
+    Ok(json!({
+        "url": url,
+        "expires_at": to_iso(expires_at),
+        "filename": attachment.filename,
+        "content_type": attachment.content_type,
+        "size": attachment.size,
+    }))
 }
 
 fn list_threads_tool() -> Tool {
@@ -774,7 +989,7 @@ struct GetThread {
 fn get_thread_tool() -> Tool {
     BuiltinTool::new(
         "get_thread",
-        format!("Read a thread: its messages from the oldest to the newest, each with its headers, its text, and the names of its attachments. Of a long thread, the newest messages are returned, and `messages_truncated` is set. The texts take {MAX_THREAD_CHARS} characters together at most: use get_message to read one that was cut in full. When the thread is too large to read at once, `warning` is set on the messages whose content was left out. {TRUNCATED_FIELDS} {UNTRUSTED_CONTENT}"),
+        format!("Read a thread: its messages from the oldest to the newest, each with its headers, its text, and its attachments, which get_attachment_link can turn into download links. Of a long thread, the newest messages are returned, and `messages_truncated` is set. The texts take {MAX_THREAD_CHARS} characters together at most: use get_message to read one that was cut in full. When the thread is too large to read at once, `warning` is set on the messages whose content was left out. {TRUNCATED_FIELDS} {UNTRUSTED_CONTENT}"),
         input_schema(
             properties([
                 ("thread_id", id_property("thread", "list_threads or list_messages")),
@@ -947,7 +1162,7 @@ struct GetDraft {
 fn get_draft_tool() -> Tool {
     BuiltinTool::new(
         "get_draft",
-        format!("Read one draft: its recipients, its subject, its text, and the names of its attachments. {TRUNCATED_FIELDS} {UNTRUSTED_CONTENT}"),
+        format!("Read one draft: its recipients, its subject, its text, and its attachments. {TRUNCATED_FIELDS} {UNTRUSTED_CONTENT}"),
         input_schema(
             properties([
                 ("draft_id", draft_id_property()),
