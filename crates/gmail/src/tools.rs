@@ -435,14 +435,14 @@ async fn fetch_attachment_bytes(
         };
         return match body.data.as_deref() {
             Some(data) => decode_base64url(data).ok_or_else(cannot_download),
-            None if body.size == Some(0) => Ok(Vec::new()),
+            None if body.size == Some(0) && !attachment.has_parts => Ok(Vec::new()),
             None => Err(cannot_download()),
         };
     }
 
     match attachment.body.data.as_deref() {
         Some(data) => decode_base64url(data).ok_or_else(cannot_download),
-        None if attachment.body.size == 0 => Ok(Vec::new()),
+        None if attachment.body.size == 0 && !attachment.has_parts => Ok(Vec::new()),
         None => Err(cannot_download()),
     }
 }
@@ -932,6 +932,12 @@ async fn get_attachment_link(
     )
     .await?;
     let attachment = find_attachment(&message, &input.message_id, &input.part)?;
+    if !attachment.is_downloadable() {
+        return Err(BuiltinError::tool(format!(
+            "Attachment \"{}\" cannot be downloaded",
+            attachment.filename
+        )));
+    }
     if attachment.size > limits::DOWNLOAD_BYTES {
         return Err(BuiltinError::tool(format!(
             "Attachment \"{}\" is larger than the {MAX_DOWNLOAD_MEGABYTES} MB MyMCPs downloads.",

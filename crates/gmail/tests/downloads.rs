@@ -463,7 +463,7 @@ async fn rejects_hostile_attachment_ids_returned_by_gmail() {
         "id%2f..",
         "id with space",
         "id\n",
-        &"a".repeat(2049),
+        &"a".repeat(4097),
     ] {
         let id = hostile.to_owned();
         let gmail = Gmail::new(FakeGmail::responding(move |request| {
@@ -556,6 +556,40 @@ async fn refuses_oversized_or_broken_attachments_and_upstream_errors() {
             &json!({ "size": 30_000_001, "data": "A".repeat(40_000_004) }),
             200,
         )),
+        "messages/18stream" => Some(google_json(
+            &fixtures::message_of(
+                "18stream",
+                vec![json!({
+                    "partId": "1",
+                    "mimeType": "application/octet-stream",
+                    "filename": "oversized-stream.bin",
+                    "body": { "attachmentId": "ANGjdJ8stream", "size": 10 },
+                })],
+            ),
+            200,
+        )),
+        "messages/18stream/attachments/ANGjdJ8stream" => Some(google_json(
+            &json!({ "size": 30_004_000, "data": "A".repeat(40_005_000) }),
+            200,
+        )),
+        "messages/18rfc822" => Some(google_json(
+            &fixtures::message_of(
+                "18rfc822",
+                vec![json!({
+                    "partId": "1",
+                    "mimeType": "message/rfc822",
+                    "filename": "forwarded.eml",
+                    "body": { "size": 0 },
+                    "parts": [{
+                        "partId": "1.0",
+                        "mimeType": "application/pdf",
+                        "filename": "inner.pdf",
+                        "body": { "attachmentId": "ANGjdJ8inner", "size": 1024 },
+                    }],
+                })],
+            ),
+            200,
+        )),
         "messages/18corrupt" => Some(google_json(
             &fixtures::message_of(
                 "18corrupt",
@@ -624,10 +658,39 @@ async fn refuses_oversized_or_broken_attachments_and_upstream_errors() {
         "Attachment \"video.bin\" cannot be downloaded"
     );
 
-    // Lying size caught by decoded byte cap.
+    // Lying size caught by decoded byte cap and by streaming response cap.
+    for (id, filename) in [
+        ("18lying", "sneaky.bin"),
+        ("18stream", "oversized-stream.bin"),
+    ] {
+        let err = download(
+            &gmail,
+            json!({ "message_id": id, "part": "1" }),
+            gmail_context(gmail.env.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is_tool_error(), "{id}: {err}");
+        assert_eq!(
+            err.to_string(),
+            format!("Attachment \"{filename}\" cannot be downloaded")
+        );
+    }
+
+    // Container message/rfc822 with child parts but no data/attachmentId must fail
+    // rather than serving a 0-byte file.
+    assert_eq!(
+        gmail
+            .refusal(
+                "get_attachment_link",
+                json!({ "message_id": "18rfc822", "part": "1" })
+            )
+            .await,
+        "Attachment \"forwarded.eml\" cannot be downloaded"
+    );
     let err = download(
         &gmail,
-        json!({ "message_id": "18lying", "part": "1" }),
+        json!({ "message_id": "18rfc822", "part": "1" }),
         gmail_context(gmail.env.clone()),
     )
     .await
@@ -635,7 +698,7 @@ async fn refuses_oversized_or_broken_attachments_and_upstream_errors() {
     assert!(err.is_tool_error());
     assert_eq!(
         err.to_string(),
-        "Attachment \"sneaky.bin\" cannot be downloaded"
+        "Attachment \"forwarded.eml\" cannot be downloaded"
     );
 
     // Corrupt base64 and missing data caught cleanly.

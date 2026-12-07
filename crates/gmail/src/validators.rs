@@ -55,7 +55,7 @@ const ID_PATTERN: &str = r"^[A-Za-z0-9_-]{1,128}$";
 /// What Gmail names a MIME part within a message (`0`, `1`, `0.1`, ...).
 const PART_PATTERN: &str = r"^\d{1,3}(\.\d{1,3}){0,9}$";
 /// What Gmail names an attachment body fetched separately: base64url.
-const ATTACHMENT_ID_PATTERN: &str = r"^[A-Za-z0-9_-]{1,2048}={0,2}$";
+const ATTACHMENT_ID_PATTERN: &str = r"^[A-Za-z0-9_-]{1,4096}={0,2}$";
 
 /// Whether `id` may be part of a request path, wherever it comes from.
 pub fn is_id(id: &str) -> bool {

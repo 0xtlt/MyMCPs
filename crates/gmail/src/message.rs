@@ -298,10 +298,20 @@ pub struct Attachment<'a> {
     pub filename: String,
     pub content_type: String,
     pub size: u64,
+    pub has_parts: bool,
     pub body: &'a PartBody,
 }
 
 impl Attachment<'_> {
+    pub fn is_downloadable(&self) -> bool {
+        let has_remote = self
+            .body
+            .attachment_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty());
+        has_remote || self.body.data.is_some() || (self.body.size == 0 && !self.has_parts)
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "part": self.part,
@@ -337,6 +347,7 @@ fn attachments_from_leaves<'a>(leaves: &[(String, &'a Part)]) -> Vec<Attachment<
                 filename: filename.to_owned(),
                 content_type: content_type.to_owned(),
                 size: part.body.size,
+                has_parts: !part.parts.is_empty(),
                 body: &part.body,
             }
         })
