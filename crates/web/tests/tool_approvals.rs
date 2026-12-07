@@ -1652,8 +1652,8 @@ async fn asks_by_default_before_the_tools_that_commit_money_and_saves_a_long_lis
     let html = tools_page(&gateway, &mcp, &admin).await;
 
     let rows = tool_rows(&html);
-    assert_eq!(rows.len(), 28);
-    assert!(text_of(&html).contains("4 of 28 tools ask for approval"));
+    assert_eq!(rows.len(), 30);
+    assert!(text_of(&html).contains("4 of 30 tools ask for approval"));
     let asking: Vec<&str> = rows
         .iter()
         .filter(|(_, mode, _)| *mode == "ask")
@@ -1675,7 +1675,7 @@ async fn asks_by_default_before_the_tools_that_commit_money_and_saves_a_long_lis
 
     // The form of the page, as a browser sends it: every tool, more than the
     // body parser keeps as a list, with `add_keywords` now asking.
-    let mut fields: Vec<(String, String)> = vec![("toolCount".into(), "28".into())];
+    let mut fields: Vec<(String, String)> = vec![("toolCount".into(), "30".into())];
     for (index, (name, mode, _)) in rows.iter().enumerate() {
         let mode = if name == "add_keywords" { "ask" } else { mode };
         fields.push((format!("tools[{index}][name]"), name.clone()));
@@ -1698,7 +1698,7 @@ async fn asks_by_default_before_the_tools_that_commit_money_and_saves_a_long_lis
 
     assert_stays(&saved, &mcp);
     let html = tools_page(&gateway, &mcp, &admin).await;
-    assert!(text_of(&html).contains("5 of 28 tools ask for approval"));
+    assert!(text_of(&html).contains("5 of 30 tools ask for approval"));
     assert_eq!(
         saved_choices(&find_mcp(&gateway, mcp.id).await),
         json!({ "add_keywords": "ask" })
@@ -1714,7 +1714,7 @@ async fn asks_by_default_before_the_tools_that_commit_money_and_saves_a_long_lis
         .to_string();
     assert!(
         message.starts_with(
-            "Only 20 of the 28 tools of this page reached the server, so nothing was saved"
+            "Only 20 of the 30 tools of this page reached the server, so nothing was saved"
         ),
         "{message}"
     );

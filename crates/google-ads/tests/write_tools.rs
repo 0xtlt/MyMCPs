@@ -86,9 +86,9 @@ fn lists_no_write_tool_until_write_access_is_allowed() {
         .map(|tool| tool.name)
         .collect();
 
-    assert_eq!(reads.len(), 13);
+    assert_eq!(reads.len(), 14);
     assert!(!reads.contains(&"update_campaign_budget"));
-    assert_eq!(tools.len(), 28);
+    assert_eq!(tools.len(), 30);
 }
 
 /// What the tools page of an MCP starts from, until the admin decides otherwise.
@@ -679,6 +679,463 @@ async fn refuses_geo_target_types_google_does_not_have_before_calling_google() {
 }
 
 #[tokio::test]
+async fn sets_and_clears_campaign_tracking_template_and_final_url_suffix_with_strict_mask() {
+    let google = Google::new(FakeGoogleAds::responding(|request| {
+        request.query().contains(" FROM campaign ").then(|| {
+            let mut row = fixtures::campaign();
+            row["campaign"]["trackingUrlTemplate"] = json!("{lpurl}?old=1");
+            row["campaign"]["finalUrlSuffix"] = json!("old_suffix=1");
+            google_json(&json!({ "results": [row] }), 200)
+        })
+    }))
+    .await;
+
+    // 1. Set only final_url_suffix: tracking_url_template is untouched and absent from update/mask.
+    let set_call = json!({
+        "customer_id": GOOGLE_ADS_CUSTOMER,
+        "campaign_id": "111",
+        "final_url_suffix": "utm_source=google&utm_medium=cpc&utm_campaign=paris-12",
+    });
+    let summary = google
+        .describe("update_campaign", set_call.clone(), &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        summary.details.iter().any(|detail| {
+            detail.label == "Final URL suffix"
+                && detail.value == "utm_source=google&utm_medium=cpc&utm_campaign=paris-12"
+                && detail.before.as_deref() == Some("old_suffix=1")
+        }),
+        "{:?}",
+        summary.details
+    );
+    let result = google.call("update_campaign", set_call, &[]).await.unwrap();
+    assert_eq!(
+        result,
+        json!({ "campaign_id": "111", "changed": ["final_url_suffix"] })
+    );
+    assert_eq!(
+        google.fake.mutations().last().unwrap(),
+        &json!([{
+            "campaignOperation": {
+                "update": {
+                    "resourceName": format!("{}/campaigns/111", customer()),
+                    "finalUrlSuffix": "utm_source=google&utm_medium=cpc&utm_campaign=paris-12",
+                },
+                "updateMask": "final_url_suffix",
+            },
+        }])
+    );
+
+    // 2. Clear both with explicit "": sends "" in payload and both paths in updateMask.
+    let clear_call = json!({
+        "customer_id": GOOGLE_ADS_CUSTOMER,
+        "campaign_id": "111",
+        "tracking_url_template": "",
+        "final_url_suffix": "",
+    });
+    let clear_summary = google
+        .describe("update_campaign", clear_call.clone(), &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        clear_summary.details.iter().any(|detail| {
+            detail.label == "Tracking URL template"
+                && detail.value == "Cleared"
+                && detail.before.as_deref() == Some("{lpurl}?old=1")
+        }),
+        "{:?}",
+        clear_summary.details
+    );
+    assert!(
+        clear_summary.details.iter().any(|detail| {
+            detail.label == "Final URL suffix"
+                && detail.value == "Cleared"
+                && detail.before.as_deref() == Some("old_suffix=1")
+        }),
+        "{:?}",
+        clear_summary.details
+    );
+    let cleared = google
+        .call("update_campaign", clear_call, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        cleared,
+        json!({ "campaign_id": "111", "changed": ["tracking_url_template", "final_url_suffix"] })
+    );
+    assert_eq!(
+        google.fake.mutations().last().unwrap(),
+        &json!([{
+            "campaignOperation": {
+                "update": {
+                    "resourceName": format!("{}/campaigns/111", customer()),
+                    "trackingUrlTemplate": "",
+                    "finalUrlSuffix": "",
+                },
+                "updateMask": "tracking_url_template,final_url_suffix",
+            },
+        }])
+    );
+}
+
+#[tokio::test]
+async fn merges_campaign_asset_automation_settings_and_updates_excluded_parent_assets() {
+    let google = Google::new(FakeGoogleAds::responding(|request| {
+        request.query().contains(" FROM campaign ").then(|| {
+            let mut row = fixtures::campaign();
+            row["campaign"]["assetAutomationSettings"] = json!([
+                {
+                    "assetAutomationType": "TEXT_ASSET_AUTOMATION",
+                    "assetAutomationStatus": "OPTED_IN",
+                },
+                {
+                    "assetAutomationType": "FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION",
+                    "assetAutomationStatus": "OPTED_IN",
+                },
+                {
+                    "assetAutomationType": "AUTOMATED_VIDEO_CRAWL",
+                    "assetAutomationStatus": "OPTED_IN",
+                    "automatedVideoCrawlSetting": { "crawledSources": ["YOUTUBE"] },
+                },
+            ]);
+            row["campaign"]["excludedParentAssetFieldTypes"] = json!(["CALLOUT"]);
+            google_json(&json!({ "results": [row] }), 200)
+        })
+    }))
+    .await;
+
+    let call = json!({
+        "customer_id": GOOGLE_ADS_CUSTOMER,
+        "campaign_id": "111",
+        "asset_automation_settings": [
+            { "type": "FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION", "status": "OPTED_OUT" },
+            { "type": "GENERATE_IMAGE_EXTRACTION", "status": "OPTED_OUT" },
+        ],
+        "excluded_parent_asset_field_types": ["SITELINK", "CALLOUT", "SITELINK"],
+    });
+    let summary = google
+        .describe("update_campaign", call.clone(), &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        summary.details.iter().any(|detail| {
+            detail.label == "Automation (FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION)"
+                && detail.value == "Opted out"
+                && detail.before.as_deref() == Some("Opted in")
+        }),
+        "{:?}",
+        summary.details
+    );
+    assert!(
+        summary.details.iter().any(|detail| {
+            detail.label == "Automation (GENERATE_IMAGE_EXTRACTION)"
+                && detail.value == "Opted out"
+                && detail.before.as_deref() == Some("Default")
+        }),
+        "{:?}",
+        summary.details
+    );
+    assert!(
+        summary.details.iter().any(|detail| {
+            detail.label == "Excluded account-level assets"
+                && detail.value == "SITELINK, CALLOUT"
+                && detail.before.as_deref() == Some("CALLOUT")
+        }),
+        "{:?}",
+        summary.details
+    );
+
+    let result = google.call("update_campaign", call, &[]).await.unwrap();
+    assert_eq!(
+        result,
+        json!({
+            "campaign_id": "111",
+            "changed": ["asset_automation_settings", "excluded_parent_asset_field_types"],
+        })
+    );
+    assert_eq!(
+        google.fake.mutations().last().unwrap(),
+        &json!([{
+            "campaignOperation": {
+                "update": {
+                    "resourceName": format!("{}/campaigns/111", customer()),
+                    "assetAutomationSettings": [
+                        {
+                            "assetAutomationType": "TEXT_ASSET_AUTOMATION",
+                            "assetAutomationStatus": "OPTED_IN",
+                        },
+                        {
+                            "assetAutomationType": "FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION",
+                            "assetAutomationStatus": "OPTED_OUT",
+                        },
+                        {
+                            "assetAutomationType": "AUTOMATED_VIDEO_CRAWL",
+                            "assetAutomationStatus": "OPTED_IN",
+                            "automatedVideoCrawlSetting": { "crawledSources": ["YOUTUBE"] },
+                        },
+                        {
+                            "assetAutomationType": "GENERATE_IMAGE_EXTRACTION",
+                            "assetAutomationStatus": "OPTED_OUT",
+                        },
+                    ],
+                    "excludedParentAssetFieldTypes": ["SITELINK", "CALLOUT"],
+                },
+                "updateMask": "asset_automation_settings,excluded_parent_asset_field_types",
+            },
+        }])
+    );
+
+    // Clearing excluded_parent_asset_field_types with [].
+    let clear_excluded = google
+        .call(
+            "update_campaign",
+            json!({
+                "customer_id": GOOGLE_ADS_CUSTOMER,
+                "campaign_id": "111",
+                "excluded_parent_asset_field_types": [],
+            }),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        clear_excluded,
+        json!({ "campaign_id": "111", "changed": ["excluded_parent_asset_field_types"] })
+    );
+    assert_eq!(
+        google.fake.mutations().last().unwrap(),
+        &json!([{
+            "campaignOperation": {
+                "update": {
+                    "resourceName": format!("{}/campaigns/111", customer()),
+                    "excludedParentAssetFieldTypes": [],
+                },
+                "updateMask": "excluded_parent_asset_field_types",
+            },
+        }])
+    );
+
+    // Duplicate types in asset_automation_settings are refused before mutating.
+    let duplicate = google
+        .call(
+            "update_campaign",
+            json!({
+                "customer_id": GOOGLE_ADS_CUSTOMER,
+                "campaign_id": "111",
+                "asset_automation_settings": [
+                    { "type": "TEXT_ASSET_AUTOMATION", "status": "OPTED_OUT" },
+                    { "type": "TEXT_ASSET_AUTOMATION", "status": "OPTED_IN" },
+                ],
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(
+        refused(duplicate),
+        "asset_automation_settings lists TEXT_ASSET_AUTOMATION more than once"
+    );
+}
+
+#[tokio::test]
+async fn pauses_and_removes_account_and_campaign_asset_links() {
+    let google = Google::new(FakeGoogleAds::responding(|request| {
+        let query = request.query();
+        if query.contains(" FROM customer_asset ") {
+            return Some(google_json(
+                &json!({
+                    "results": [{
+                        "customerAsset": {
+                            "resourceName": format!("customers/{GOOGLE_ADS_CUSTOMER}/customerAssets/501~SITELINK"),
+                            "fieldType": "SITELINK",
+                            "status": "ENABLED",
+                            "source": "AUTOMATICALLY_CREATED",
+                        },
+                        "asset": {
+                            "id": "501",
+                            "type": "SITELINK",
+                            "sitelinkAsset": { "linkText": "Qui sommes-nous" },
+                        },
+                        "customer": fixtures::account(),
+                    }],
+                }),
+                200,
+            ));
+        }
+        if query.contains(" FROM campaign_asset ") {
+            return Some(google_json(
+                &json!({
+                    "results": [{
+                        "campaignAsset": {
+                            "resourceName": format!("customers/{GOOGLE_ADS_CUSTOMER}/campaignAssets/111~602~SITELINK"),
+                            "fieldType": "SITELINK",
+                            "status": "ENABLED",
+                            "source": "AUTOMATICALLY_CREATED",
+                        },
+                        "asset": {
+                            "id": "602",
+                            "type": "SITELINK",
+                            "sitelinkAsset": { "linkText": "Nos conseillers" },
+                        },
+                        "campaign": fixtures::campaign()["campaign"],
+                        "customer": fixtures::account(),
+                    }],
+                }),
+                200,
+            ));
+        }
+        None
+    }))
+    .await;
+
+    // 1. Remove an account-level automatically created sitelink.
+    let remove_account = json!({
+        "customer_id": GOOGLE_ADS_CUSTOMER,
+        "level": "account",
+        "asset_id": "501",
+        "field_type": "SITELINK",
+        "status": "REMOVED",
+    });
+    let summary = google
+        .describe("update_asset_link", remove_account.clone(), &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        summary.title,
+        "Remove the asset link \"Qui sommes-nous\" for good"
+    );
+    assert!(summary.warnings.as_ref().is_some_and(|w| !w.is_empty()));
+    let removed_res = google
+        .call("update_asset_link", remove_account, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        removed_res,
+        json!({
+            "level": "account",
+            "resource_name": format!("customers/{GOOGLE_ADS_CUSTOMER}/customerAssets/501~SITELINK"),
+            "asset_id": "501",
+            "field_type": "SITELINK",
+            "source": "AUTOMATICALLY_CREATED",
+            "status": "REMOVED",
+        })
+    );
+    assert_eq!(
+        google.fake.mutations().last().unwrap(),
+        &json!([{
+            "customerAssetOperation": {
+                "remove": format!("customers/{GOOGLE_ADS_CUSTOMER}/customerAssets/501~SITELINK"),
+            },
+        }])
+    );
+
+    // 2. Pause a campaign-level automatically created sitelink.
+    let pause_campaign = json!({
+        "customer_id": GOOGLE_ADS_CUSTOMER,
+        "level": "campaign",
+        "campaign_id": "111",
+        "asset_id": "602",
+        "field_type": "SITELINK",
+        "status": "PAUSED",
+    });
+    let pause_res = google
+        .call("update_asset_link", pause_campaign, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        pause_res,
+        json!({
+            "level": "campaign",
+            "resource_name": format!("customers/{GOOGLE_ADS_CUSTOMER}/campaignAssets/111~602~SITELINK"),
+            "campaign_id": "111",
+            "asset_id": "602",
+            "field_type": "SITELINK",
+            "source": "AUTOMATICALLY_CREATED",
+            "status": "PAUSED",
+        })
+    );
+    assert_eq!(
+        google.fake.mutations().last().unwrap(),
+        &json!([{
+            "campaignAssetOperation": {
+                "update": {
+                    "resourceName": format!("customers/{GOOGLE_ADS_CUSTOMER}/campaignAssets/111~602~SITELINK"),
+                    "status": "PAUSED",
+                },
+                "updateMask": "status",
+            },
+        }])
+    );
+
+    // 3. Remove a campaign-level asset link.
+    google
+        .call(
+            "update_asset_link",
+            json!({
+                "customer_id": GOOGLE_ADS_CUSTOMER,
+                "level": "campaign",
+                "campaign_id": "111",
+                "asset_id": "602",
+                "field_type": "SITELINK",
+                "status": "REMOVED",
+            }),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        google.fake.mutations().last().unwrap(),
+        &json!([{
+            "campaignAssetOperation": {
+                "remove": format!("customers/{GOOGLE_ADS_CUSTOMER}/campaignAssets/111~602~SITELINK"),
+            },
+        }])
+    );
+
+    // 4. Validates campaign_id presence for account vs campaign levels.
+    let missing_campaign = google
+        .call(
+            "update_asset_link",
+            json!({
+                "customer_id": GOOGLE_ADS_CUSTOMER,
+                "level": "campaign",
+                "asset_id": "602",
+                "field_type": "SITELINK",
+                "status": "PAUSED",
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(
+        refused(missing_campaign),
+        "campaign_id is required when level is campaign"
+    );
+
+    let unexpected_campaign = google
+        .call(
+            "update_asset_link",
+            json!({
+                "customer_id": GOOGLE_ADS_CUSTOMER,
+                "level": "account",
+                "campaign_id": "111",
+                "asset_id": "501",
+                "field_type": "SITELINK",
+                "status": "PAUSED",
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(
+        refused(unexpected_campaign),
+        "campaign_id is for the campaign level only"
+    );
+}
+
+#[tokio::test]
 async fn adds_keywords_to_an_ad_group_and_returns_their_ids() {
     let google = Google::new(FakeGoogleAds::new()).await;
 
@@ -1112,7 +1569,7 @@ async fn replay(core: &TestCore, case: &Value, mode: &str) -> Result<(), String>
 async fn changes_accounts_as_the_typescript_does() {
     let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
     let cases = fixture["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 190);
+    assert_eq!(cases.len(), 192);
     let core = TestCore::new().await;
     let uploads = UploadStore::new(&core);
     let mcp_id = google_ads_context(BuiltinEnv::new(core.core.clone()), &[]).mcp_id;

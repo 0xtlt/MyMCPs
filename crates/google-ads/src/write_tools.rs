@@ -40,17 +40,21 @@ use crate::images::{IMAGE_SHAPES, SQUARE_LOGO_MIN_PIXELS, image_info, image_shap
 use crate::js::{self, Object};
 use crate::lookup::{
     AccountFacts, AdGroupFacts, ImageAssetFacts, account_facts, ad_facts, ad_group_facts,
-    campaign_facts, image_assets_by_id, keyword_facts, languages_by_code, locations_by_id,
+    campaign_asset_link_facts, campaign_facts, customer_asset_link_facts, image_assets_by_id,
+    keyword_facts, languages_by_code, locations_by_id,
 };
 use crate::read_tools::{customer_id_property, input_schema, properties};
 use crate::validators::{
     ADD_CAMPAIGN_IMAGES_VALIDATOR, ADD_KEYWORDS_VALIDATOR, CREATE_AD_GROUP_VALIDATOR,
     CREATE_CAMPAIGN_VALIDATOR, CREATE_DISPLAY_AD_VALIDATOR, CREATE_IMAGE_ASSET_VALIDATOR,
-    CREATE_IMAGE_UPLOAD_LINK_VALIDATOR, CREATE_SEARCH_AD_VALIDATOR, GOOGLE_ADS_BIDDING_STRATEGIES,
-    GOOGLE_ADS_CHANNELS, GOOGLE_ADS_MATCH_TYPES, GOOGLE_ADS_NEGATIVE_GEO_TARGET_TYPES,
-    GOOGLE_ADS_POSITIVE_GEO_TARGET_TYPES, GOOGLE_ADS_STATUSES, GoogleAdsKeyword,
+    CREATE_IMAGE_UPLOAD_LINK_VALIDATOR, CREATE_SEARCH_AD_VALIDATOR,
+    GOOGLE_ADS_ASSET_AUTOMATION_STATUSES, GOOGLE_ADS_ASSET_AUTOMATION_TYPES,
+    GOOGLE_ADS_ASSET_FIELD_TYPES, GOOGLE_ADS_ASSET_LINK_WRITE_LEVELS,
+    GOOGLE_ADS_BIDDING_STRATEGIES, GOOGLE_ADS_CHANNELS, GOOGLE_ADS_MATCH_TYPES,
+    GOOGLE_ADS_NEGATIVE_GEO_TARGET_TYPES, GOOGLE_ADS_POSITIVE_GEO_TARGET_TYPES,
+    GOOGLE_ADS_STATUSES, GoogleAdsAssetAutomationSetting, GoogleAdsKeyword,
     IMAGE_UPLOAD_REFERENCE_VALIDATOR, SET_AD_STATUS_VALIDATOR, SET_CAMPAIGN_STATUS_VALIDATOR,
-    UPDATE_AD_GROUP_VALIDATOR, UPDATE_CAMPAIGN_BUDGET_VALIDATOR,
+    UPDATE_AD_GROUP_VALIDATOR, UPDATE_ASSET_LINK_VALIDATOR, UPDATE_CAMPAIGN_BUDGET_VALIDATOR,
     UPDATE_CAMPAIGN_TARGETING_VALIDATOR, UPDATE_CAMPAIGN_VALIDATOR, UPDATE_KEYWORD_VALIDATOR,
     limits,
 };
@@ -1140,6 +1144,189 @@ struct UpdateCampaign {
     display_network: Option<bool>,
     positive_geo_target_type: Option<String>,
     negative_geo_target_type: Option<String>,
+    tracking_url_template: Option<String>,
+    final_url_suffix: Option<String>,
+    asset_automation_settings: Option<Vec<GoogleAdsAssetAutomationSetting>>,
+    excluded_parent_asset_field_types: Option<Vec<String>>,
+}
+
+fn automation_status_word(status: &str) -> &str {
+    match status {
+        "OPTED_IN" => "Opted in",
+        "OPTED_OUT" => "Opted out",
+        "" => "Default",
+        other => other,
+    }
+}
+
+struct CampaignTrackingAndAutomation {
+    fields: Object,
+    mask: Vec<&'static str>,
+    rows: Vec<ApprovalDetail>,
+}
+
+/// The changes to tracking URLs, campaign asset automation settings, and
+/// excluded parent asset field types, read against what the campaign has now.
+/// Nothing is read when none of them are passed.
+async fn campaign_tracking_and_automation(
+    context: &BuiltinToolContext,
+    customer: &str,
+    campaign_id: &str,
+    tracking_url_template: Option<&str>,
+    final_url_suffix: Option<&str>,
+    asset_automation_settings: Option<&[GoogleAdsAssetAutomationSetting]>,
+    excluded_parent_asset_field_types: Option<&[String]>,
+) -> BuiltinResult<Option<CampaignTrackingAndAutomation>> {
+    if tracking_url_template.is_none()
+        && final_url_suffix.is_none()
+        && asset_automation_settings.is_none()
+        && excluded_parent_asset_field_types.is_none()
+    {
+        return Ok(None);
+    }
+
+    if let Some(settings) = asset_automation_settings {
+        let mut seen: Vec<&str> = Vec::new();
+        for setting in settings {
+            if seen.contains(&setting.setting_type.as_str()) {
+                return Err(BuiltinError::tool(format!(
+                    "asset_automation_settings lists {} more than once",
+                    setting.setting_type
+                )));
+            }
+            seen.push(&setting.setting_type);
+        }
+    }
+
+    let found = search_google_ads(
+        context,
+        customer,
+        &format!(
+            "SELECT campaign.tracking_url_template, campaign.final_url_suffix, campaign.asset_automation_settings, campaign.excluded_parent_asset_field_types FROM campaign WHERE campaign.id = {campaign_id} LIMIT 1"
+        ),
+        1,
+    )
+    .await?;
+    let current = found.rows.first().and_then(|row| row.get("campaign"));
+
+    let mut fields = Object::new();
+    let mut mask = Vec::new();
+    let mut rows = Vec::new();
+
+    if let Some(template) = tracking_url_template {
+        let before = js::get(current, "trackingUrlTemplate")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("Not set");
+        fields = fields.text("trackingUrlTemplate", template);
+        mask.push("tracking_url_template");
+        rows.push(change(
+            "Tracking URL template",
+            if template.is_empty() {
+                "Cleared"
+            } else {
+                template
+            },
+            before,
+        ));
+    }
+
+    if let Some(suffix) = final_url_suffix {
+        let before = js::get(current, "finalUrlSuffix")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("Not set");
+        fields = fields.text("finalUrlSuffix", suffix);
+        mask.push("final_url_suffix");
+        rows.push(change(
+            "Final URL suffix",
+            if suffix.is_empty() { "Cleared" } else { suffix },
+            before,
+        ));
+    }
+
+    if let Some(requested) = asset_automation_settings {
+        // Repeated field: updating replaces the whole array, so preserve untouched
+        // settings verbatim and only update or append the requested types.
+        let mut merged: Vec<Value> = js::items(
+            js::get(current, "assetAutomationSettings"),
+            "asset automation settings that are not a list",
+        )?
+        .to_vec();
+
+        for setting in requested {
+            if let Some(existing) = merged.iter_mut().find(|entry| {
+                js::get(&**entry, "assetAutomationType").and_then(Value::as_str)
+                    == Some(setting.setting_type.as_str())
+            }) {
+                let before_word = automation_status_word(
+                    js::get(&*existing, "assetAutomationStatus")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                )
+                .to_owned();
+                let mut updated = existing.as_object().cloned().unwrap_or_default();
+                updated.insert(
+                    "assetAutomationType".to_owned(),
+                    Value::from(setting.setting_type.as_str()),
+                );
+                updated.insert(
+                    "assetAutomationStatus".to_owned(),
+                    Value::from(setting.status.as_str()),
+                );
+                *existing = Value::Object(updated);
+                rows.push(change(
+                    &format!("Automation ({})", setting.setting_type),
+                    automation_status_word(&setting.status),
+                    before_word,
+                ));
+            } else {
+                merged.push(json!({
+                    "assetAutomationType": setting.setting_type,
+                    "assetAutomationStatus": setting.status,
+                }));
+                rows.push(change(
+                    &format!("Automation ({})", setting.setting_type),
+                    automation_status_word(&setting.status),
+                    automation_status_word(""),
+                ));
+            }
+        }
+        fields = fields.set("assetAutomationSettings", Value::Array(merged));
+        mask.push("asset_automation_settings");
+    }
+
+    if let Some(excluded) = excluded_parent_asset_field_types {
+        let mut deduped: Vec<String> = Vec::new();
+        for kind in excluded {
+            if !deduped.contains(kind) {
+                deduped.push(kind.clone());
+            }
+        }
+        let before: Vec<String> = js::items(
+            js::get(current, "excludedParentAssetFieldTypes"),
+            "excluded parent asset field types that are not a list",
+        )?
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_owned))
+        .collect();
+        let format_list = |items: &[String]| {
+            if items.is_empty() {
+                "None".to_owned()
+            } else {
+                items.join(", ")
+            }
+        };
+        fields = fields.set("excludedParentAssetFieldTypes", json!(deduped));
+        mask.push("excluded_parent_asset_field_types");
+        rows.push(change(
+            "Excluded account-level assets",
+            format_list(&deduped),
+            format_list(&before),
+        ));
+    }
+
+    Ok(Some(CampaignTrackingAndAutomation { fields, mask, rows }))
 }
 
 async fn update_campaign(
@@ -1270,6 +1457,22 @@ async fn update_campaign(
         rows.extend(geo.rows);
     }
 
+    if let Some(extra) = campaign_tracking_and_automation(
+        &context,
+        &customer,
+        &campaign.id,
+        input.tracking_url_template.as_deref(),
+        input.final_url_suffix.as_deref(),
+        input.asset_automation_settings.as_deref(),
+        input.excluded_parent_asset_field_types.as_deref(),
+    )
+    .await?
+    {
+        fields = fields.spread(extra.fields);
+        mask.extend(extra.mask);
+        rows.extend(extra.rows);
+    }
+
     if mask.is_empty() {
         return Err(BuiltinError::tool("Pass at least one setting to change"));
     }
@@ -1313,7 +1516,7 @@ fn update_campaign_tool() -> Tool {
     write_tool(
         "update_campaign",
         format!(
-            "Change the settings of a campaign: its name, its bidding strategy and target, its start and end dates, for a Search campaign the extra networks it shows on, and who its locations reach (positive_geo_target_type, negative_geo_target_type). Only what you pass is changed. Its budget is changed with update_campaign_budget, its status with set_campaign_status, and its targeting with update_campaign_targeting. {MONEY}"
+            "Change the settings of a campaign: its name, its bidding strategy and target, its start and end dates, for a Search campaign the extra networks it shows on, who its locations reach (positive_geo_target_type, negative_geo_target_type), its tracking_url_template and final_url_suffix (pass \"\" to clear), its campaign-level asset_automation_settings (such as opting out of FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION or TEXT_ASSET_AUTOMATION; merged with existing settings), and excluded_parent_asset_field_types (such as [\"SITELINK\"] to stop inheriting account-level sitelinks, or [] to clear). Only what you pass is changed. Its budget is changed with update_campaign_budget, its status with set_campaign_status, and its targeting with update_campaign_targeting. {MONEY}"
         ),
         input_schema(
             properties([
@@ -1341,6 +1544,39 @@ fn update_campaign_tool() -> Tool {
                     },
                 }),
                 geo_target_type_properties(),
+                json!({
+                    "tracking_url_template": {
+                        "type": "string",
+                        "maxLength": limits::URL_LENGTH,
+                        "description": "Campaign tracking URL template (campaign.tracking_url_template), such as \"{lpurl}?utm_source=google&utm_medium=cpc\". Pass \"\" to clear.",
+                    },
+                    "final_url_suffix": {
+                        "type": "string",
+                        "maxLength": limits::URL_LENGTH,
+                        "description": "Query parameters appended to final URLs (campaign.final_url_suffix), without a leading \"?\", such as \"utm_source=google&utm_medium=cpc\". Pass \"\" to clear.",
+                    },
+                    "asset_automation_settings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": { "type": "string", "enum": GOOGLE_ADS_ASSET_AUTOMATION_TYPES },
+                                "status": { "type": "string", "enum": GOOGLE_ADS_ASSET_AUTOMATION_STATUSES },
+                            },
+                            "required": ["type", "status"],
+                        },
+                        "minItems": 1,
+                        "maxItems": GOOGLE_ADS_ASSET_AUTOMATION_TYPES.len(),
+                        "description": "Opt in or out of campaign-level asset automation types (campaign.asset_automation_settings), merged with existing settings so untouched types are preserved. In Google Ads API v25, Final URL expansion opt-out uses FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION with OPTED_OUT.",
+                    },
+                    "excluded_parent_asset_field_types": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": GOOGLE_ADS_ASSET_FIELD_TYPES },
+                        "minItems": 0,
+                        "maxItems": GOOGLE_ADS_ASSET_FIELD_TYPES.len(),
+                        "description": "Account-level asset field types this campaign will not inherit (campaign.excluded_parent_asset_field_types), such as [\"SITELINK\"] to block account-level sitelinks. Replaces the current list; pass [] to clear all exclusions.",
+                    },
+                }),
             ]),
             &["customer_id", "campaign_id"],
         ),
@@ -3063,6 +3299,179 @@ fn add_campaign_images_tool() -> Tool {
     )
 }
 
+#[derive(Debug, Deserialize)]
+struct UpdateAssetLink {
+    customer_id: String,
+    level: String,
+    campaign_id: Option<String>,
+    asset_id: String,
+    field_type: String,
+    status: String,
+}
+
+async fn update_asset_link(
+    input: UpdateAssetLink,
+    context: Arc<BuiltinToolContext>,
+) -> BuiltinResult<Plan> {
+    let customer = customer_of(&context, &input.customer_id)?;
+    let link = match (input.level.as_str(), input.campaign_id.as_deref()) {
+        ("account", Some(_)) => {
+            return Err(BuiltinError::tool(
+                "campaign_id is for the campaign level only",
+            ));
+        }
+        ("account", None) => {
+            customer_asset_link_facts(&context, &customer, &input.asset_id, &input.field_type)
+                .await?
+        }
+        ("campaign", Some(campaign_id)) => {
+            campaign_asset_link_facts(
+                &context,
+                &customer,
+                campaign_id,
+                &input.asset_id,
+                &input.field_type,
+            )
+            .await?
+        }
+        ("campaign", None) => {
+            return Err(BuiltinError::tool(
+                "campaign_id is required when level is campaign",
+            ));
+        }
+        _ => unreachable!("validated by UPDATE_ASSET_LINK_VALIDATOR"),
+    };
+
+    let mut details = vec![account_row(&link.account)];
+    if let Some(campaign) = &link.campaign {
+        details.push(campaign_row(&campaign.name, &campaign.status));
+    }
+    let asset_description = if link.source == "AUTOMATICALLY_CREATED" {
+        format!("{} (automatically created)", link.label)
+    } else {
+        link.label.clone()
+    };
+    details.push(row("Asset", asset_description));
+    details.push(row("Field type", link.field_type.clone()));
+    details.push(change(
+        "Status",
+        status_word(&input.status),
+        status_word(&link.status),
+    ));
+
+    let op_key = if input.level == "account" {
+        "customerAssetOperation"
+    } else {
+        "campaignAssetOperation"
+    };
+    let operation = if input.status == "REMOVED" {
+        json!({ op_key: { "remove": link.resource_name } })
+    } else {
+        json!({
+            op_key: {
+                "update": {
+                    "resourceName": link.resource_name,
+                    "status": input.status,
+                },
+                "updateMask": "status",
+            },
+        })
+    };
+
+    let summary = if input.status == "REMOVED" {
+        removed("asset link", &link.label, details)
+    } else {
+        ApprovalSummary {
+            title: format!(
+                "{} the {} asset link \"{}\"",
+                if input.status == "ENABLED" {
+                    "Enable"
+                } else {
+                    "Pause"
+                },
+                link.field_type,
+                link.label
+            ),
+            details,
+            warnings: None,
+        }
+    };
+
+    let level = input.level;
+    let campaign_id = link.campaign.map(|campaign| campaign.id);
+    let resource_name = link.resource_name;
+    let asset_id = link.asset_id;
+    let field_type = link.field_type;
+    let source = link.source;
+    let status = input.status;
+    Ok(Plan {
+        customer,
+        operations: vec![operation],
+        summary,
+        result: Box::new(move |_| {
+            let mut result = Object::new()
+                .text("level", level)
+                .text("resource_name", resource_name);
+            if let Some(campaign_id) = campaign_id {
+                result = result.text("campaign_id", campaign_id);
+            }
+            result
+                .text("asset_id", asset_id)
+                .text("field_type", field_type)
+                .set(
+                    "source",
+                    if source.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::from(source)
+                    },
+                )
+                .text("status", status)
+                .into_value()
+        }),
+    })
+}
+
+fn update_asset_link_tool() -> Tool {
+    write_tool(
+        "update_asset_link",
+        "Enable, pause, or remove an account-level (customer_asset) or campaign-level (campaign_asset) asset link, including automatically created assets such as dynamic sitelinks or callouts listed by list_asset_links. Pausing stops the asset from serving while keeping the link; removing permanently removes the link.",
+        input_schema(
+            properties([
+                customer_id_property(),
+                json!({
+                    "level": {
+                        "type": "string",
+                        "enum": GOOGLE_ADS_ASSET_LINK_WRITE_LEVELS,
+                        "description": "Whether the link lives on the account (customer_asset) or on a campaign (campaign_asset).",
+                    },
+                    "campaign_id": {
+                        "type": "string",
+                        "description": "Campaign ID. Required when level is campaign; leave out when level is account.",
+                    },
+                    "asset_id": {
+                        "type": "string",
+                        "description": "Asset ID, as returned by list_asset_links.",
+                    },
+                    "field_type": {
+                        "type": "string",
+                        "enum": GOOGLE_ADS_ASSET_FIELD_TYPES,
+                        "description": "Role of the asset link, such as SITELINK, CALLOUT, STRUCTURED_SNIPPET, or AD_IMAGE.",
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": GOOGLE_ADS_STATUSES,
+                        "description": "ENABLED, PAUSED, or REMOVED.",
+                    },
+                }),
+            ]),
+            &["customer_id", "level", "asset_id", "field_type", "status"],
+        ),
+        &UPDATE_ASSET_LINK_VALIDATOR,
+        update_asset_link,
+    )
+}
+
 /// The write tools, in the order agents list them. (`googleAdsWriteTools`)
 pub fn google_ads_write_tools() -> Vec<BuiltinTool<BuiltinToolContext>> {
     vec![
@@ -3081,5 +3490,6 @@ pub fn google_ads_write_tools() -> Vec<BuiltinTool<BuiltinToolContext>> {
         create_image_upload_link_tool(),
         create_image_asset_tool(),
         add_campaign_images_tool(),
+        update_asset_link_tool(),
     ]
 }

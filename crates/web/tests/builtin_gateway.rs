@@ -808,12 +808,12 @@ async fn google_ads_lists_no_write_tool_until_write_access_is_allowed() {
     };
 
     let read_only = names().await;
-    assert_eq!(read_only.len(), 13);
+    assert_eq!(read_only.len(), 14);
     assert!(!read_only.contains(&"google-ads__update_campaign_budget".to_string()));
 
     mcp.builtin_write_enabled = true;
     mcp.save(&**gateway.db()).await.unwrap();
-    assert_eq!(names().await.len(), 28);
+    assert_eq!(names().await.len(), 30);
     // Listing asks nothing of Google.
     assert!(google.requests().is_empty());
 }

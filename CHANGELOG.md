@@ -2,6 +2,13 @@
 
 Notable project changes are recorded here in English. Sections are organized by UTC merge date, newest first.
 
+## 2026-12-07
+
+### Added
+
+- **Google Ads**: `list_asset_links` inspects account-level (`customer_asset`) and campaign-level (`campaign_asset`) asset links, including automatically created assets (`source: AUTOMATICALLY_CREATED`) such as dynamic sitelinks, callouts, and structured snippets, with their URLs and tracking templates. `update_asset_link` enables, pauses, or removes account-level and campaign-level asset links.
+- **Google Ads**: `get_campaign` returns `tracking_url_template`, `final_url_suffix`, `asset_automation_settings`, and `excluded_parent_asset_field_types`, and `update_campaign` updates or clears them (`""` clears tracking fields, `[]` clears excluded parent asset types, and `asset_automation_settings` merges with existing settings so untouched automation types are preserved).
+
 ## 2026-12-05
 
 ### Changed

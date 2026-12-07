@@ -29,8 +29,8 @@ static EXPECTED: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(FIXTURE
 static DEFINITION: LazyLock<BuiltinMcpDefinition> = LazyLock::new(mymcps_google_ads::definition);
 
 /// The read tools, then the write tools.
-const READ_TOOLS: usize = 13;
-const TOOLS: usize = 28;
+const READ_TOOLS: usize = 14;
+const TOOLS: usize = 30;
 
 fn setting(key: &str) -> &'static BuiltinSettingField {
     DEFINITION

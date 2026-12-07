@@ -18,11 +18,12 @@ use crate::format::{customer_label, customer_number, from_micros, language_code,
 use crate::js::{self, Object};
 use crate::lookup::languages_by_code;
 use crate::validators::{
-    CAMPAIGN_VALIDATOR, GET_PERFORMANCE_VALIDATOR, GOOGLE_ADS_ASSET_TYPES, GOOGLE_ADS_DATE_RANGES,
-    GOOGLE_ADS_PERFORMANCE_LEVELS, GOOGLE_ADS_SEGMENTS, KEYWORD_IDEAS_VALIDATOR,
-    LIST_AD_GROUPS_VALIDATOR, LIST_ASSETS_VALIDATOR, LIST_CAMPAIGNS_VALIDATOR,
-    LIST_CHANGES_VALIDATOR, LIST_IN_CAMPAIGN_VALIDATOR, RUN_QUERY_VALIDATOR,
-    SEARCH_LOCATIONS_VALIDATOR, limits,
+    CAMPAIGN_VALIDATOR, GET_PERFORMANCE_VALIDATOR, GOOGLE_ADS_ASSET_FIELD_TYPES,
+    GOOGLE_ADS_ASSET_LINK_LEVELS, GOOGLE_ADS_ASSET_SOURCES, GOOGLE_ADS_ASSET_TYPES,
+    GOOGLE_ADS_DATE_RANGES, GOOGLE_ADS_PERFORMANCE_LEVELS, GOOGLE_ADS_SEGMENTS,
+    KEYWORD_IDEAS_VALIDATOR, LIST_AD_GROUPS_VALIDATOR, LIST_ASSET_LINKS_VALIDATOR,
+    LIST_ASSETS_VALIDATOR, LIST_CAMPAIGNS_VALIDATOR, LIST_CHANGES_VALIDATOR,
+    LIST_IN_CAMPAIGN_VALIDATOR, RUN_QUERY_VALIDATOR, SEARCH_LOCATIONS_VALIDATOR, limits,
 };
 
 const MONEY: &str = "Amounts are in the account's currency, which each result names.";
@@ -466,7 +467,7 @@ async fn get_campaign(input: GetCampaign, context: &BuiltinToolContext) -> Built
         context,
         &customer,
         &format!(
-            "SELECT campaign.id, campaign.name, campaign.status, campaign.primary_status, campaign.primary_status_reasons, campaign.advertising_channel_type, campaign.bidding_strategy_type, campaign.start_date_time, campaign.end_date_time, campaign.network_settings.target_google_search, campaign.network_settings.target_search_network, campaign.network_settings.target_content_network, campaign.geo_target_type_setting.positive_geo_target_type, campaign.geo_target_type_setting.negative_geo_target_type, campaign.target_spend.cpc_bid_ceiling_micros, campaign.maximize_conversions.target_cpa_micros, campaign.maximize_conversion_value.target_roas, campaign.contains_eu_political_advertising, campaign.optimization_score, campaign_budget.id, campaign_budget.amount_micros, campaign_budget.reference_count, customer.currency_code FROM campaign WHERE campaign.id = {campaign_id} LIMIT 1"
+            "SELECT campaign.id, campaign.name, campaign.status, campaign.primary_status, campaign.primary_status_reasons, campaign.advertising_channel_type, campaign.bidding_strategy_type, campaign.start_date_time, campaign.end_date_time, campaign.network_settings.target_google_search, campaign.network_settings.target_search_network, campaign.network_settings.target_content_network, campaign.geo_target_type_setting.positive_geo_target_type, campaign.geo_target_type_setting.negative_geo_target_type, campaign.tracking_url_template, campaign.final_url_suffix, campaign.asset_automation_settings, campaign.excluded_parent_asset_field_types, campaign.target_spend.cpc_bid_ceiling_micros, campaign.maximize_conversions.target_cpa_micros, campaign.maximize_conversion_value.target_roas, campaign.contains_eu_political_advertising, campaign.optimization_score, campaign_budget.id, campaign_budget.amount_micros, campaign_budget.reference_count, customer.currency_code FROM campaign WHERE campaign.id = {campaign_id} LIMIT 1"
         ),
         1,
     )
@@ -503,6 +504,26 @@ async fn get_campaign(input: GetCampaign, context: &BuiltinToolContext) -> Built
     let budget = row.get("campaignBudget");
     let networks = js::get(campaign, "networkSettings");
     let geo_target_types = js::get(campaign, "geoTargetTypeSetting");
+    let asset_automation_settings: Vec<Value> = js::items(
+        js::get(campaign, "assetAutomationSettings"),
+        "asset automation settings that are not a list",
+    )?
+    .iter()
+    .map(|setting| {
+        if setting.is_null() {
+            return Err(js::unreadable(
+                "an asset automation setting that is missing",
+            ));
+        }
+        Ok(Object::new()
+            .set("type", js::or_null(js::get(setting, "assetAutomationType")))
+            .set(
+                "status",
+                js::or_null(js::get(setting, "assetAutomationStatus")),
+            )
+            .into_value())
+    })
+    .collect::<BuiltinResult<_>>()?;
     let criteria = criteria
         .rows
         .iter()
@@ -619,6 +640,24 @@ async fn get_campaign(input: GetCampaign, context: &BuiltinToolContext) -> Built
                 )
                 .into_value(),
         )
+        .set(
+            "tracking_url_template",
+            js::or_null(js::get(campaign, "trackingUrlTemplate")),
+        )
+        .set(
+            "final_url_suffix",
+            js::or_null(js::get(campaign, "finalUrlSuffix")),
+        )
+        .set(
+            "asset_automation_settings",
+            Value::Array(asset_automation_settings),
+        )
+        .set(
+            "excluded_parent_asset_field_types",
+            js::defined(js::get(campaign, "excludedParentAssetFieldTypes"))
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        )
         .flag(
             "eu_political_ads",
             js::get(campaign, "containsEuPoliticalAdvertising").and_then(Value::as_str)
@@ -659,7 +698,7 @@ fn get_campaign_tool() -> Tool {
     BuiltinTool::new(
         "get_campaign",
         format!(
-            "Get one campaign in full: settings, budget, bidding, networks, who its locations reach (geo_target_type_setting), the locations and languages it targets, its negative keywords, and its ad groups. Criterion IDs are the ones update_campaign_targeting removes. {MONEY}"
+            "Get one campaign in full: settings, budget, bidding, networks, who its locations reach (geo_target_type_setting), tracking_url_template, final_url_suffix, asset_automation_settings, excluded_parent_asset_field_types, the locations and languages it targets, its negative keywords, and its ad groups. Criterion IDs are the ones update_campaign_targeting removes. {MONEY}"
         ),
         input_schema(
             properties([
@@ -1273,6 +1312,241 @@ fn list_assets_tool() -> Tool {
 }
 
 #[derive(Debug, Deserialize)]
+struct ListAssetLinks {
+    customer_id: String,
+    level: Option<String>,
+    campaign_id: Option<String>,
+    source: Option<String>,
+    field_type: Option<String>,
+    status: Option<String>,
+    limit: Option<usize>,
+}
+
+const ASSET_LINK_ASSET_QUERY_FIELDS: &str = "asset.id, asset.name, asset.type, asset.source, asset.final_urls, asset.tracking_url_template, asset.final_url_suffix, asset.sitelink_asset.link_text, asset.sitelink_asset.description1, asset.sitelink_asset.description2, asset.callout_asset.callout_text, asset.structured_snippet_asset.header, asset.structured_snippet_asset.values, asset.text_asset.text";
+
+fn asset_link_row(row: &GoogleAdsRow, level: &str) -> BuiltinResult<Value> {
+    let link = js::resource(
+        row,
+        if level == "account" {
+            "customerAsset"
+        } else {
+            "campaignAsset"
+        },
+    )?;
+    let asset = js::resource(row, "asset")?;
+    let mut listed = Object::new()
+        .text("level", level)
+        .set("resource_name", js::or_null(js::get(link, "resourceName")));
+    if level == "campaign" {
+        let campaign = js::resource(row, "campaign")?;
+        listed = listed
+            .text("campaign_id", js::string(js::get(campaign, "id")))
+            .field("campaign", js::get(campaign, "name"));
+    }
+    listed = listed
+        .text("asset_id", js::string(js::get(asset, "id")))
+        .set("asset_name", js::or_null(js::get(asset, "name")))
+        .set("asset_type", js::or_null(js::get(asset, "type")))
+        .set("field_type", js::or_null(js::get(link, "fieldType")))
+        .set("status", js::or_null(js::get(link, "status")))
+        .set("serving", js::or_null(js::get(link, "primaryStatus")))
+        .set("source", js::or_null(js::get(link, "source")))
+        .set("asset_source", js::or_null(js::get(asset, "source")))
+        .set(
+            "final_urls",
+            js::defined(js::get(asset, "finalUrls"))
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        )
+        .set(
+            "tracking_url_template",
+            js::or_null(js::get(asset, "trackingUrlTemplate")),
+        )
+        .set(
+            "final_url_suffix",
+            js::or_null(js::get(asset, "finalUrlSuffix")),
+        );
+
+    let sitelink = js::get(asset, "sitelinkAsset");
+    let snippet = js::get(asset, "structuredSnippetAsset");
+    if js::truthy(sitelink) {
+        listed = listed
+            .set("link_text", js::or_null(js::get(sitelink, "linkText")))
+            .set(
+                "description1",
+                js::or_null(js::get(sitelink, "description1")),
+            )
+            .set(
+                "description2",
+                js::or_null(js::get(sitelink, "description2")),
+            );
+    } else if js::truthy(snippet) {
+        listed = listed
+            .set("header", js::or_null(js::get(snippet, "header")))
+            .set(
+                "values",
+                js::defined(js::get(snippet, "values"))
+                    .cloned()
+                    .unwrap_or_else(|| json!([])),
+            );
+    } else {
+        let text = js::defined(js::get(js::get(asset, "calloutAsset"), "calloutText"))
+            .or_else(|| js::get(js::get(asset, "textAsset"), "text"));
+        listed = listed.set("text", js::or_null(text));
+    }
+    Ok(listed.into_value())
+}
+
+fn asset_link_query(
+    resource: &str,
+    extra_select: &str,
+    campaign_id: Option<&str>,
+    source: &str,
+    field_type: Option<&str>,
+    status: &str,
+    row_limit: usize,
+) -> String {
+    let where_clause = filters([
+        Some(if status == "ALL" {
+            format!("{resource}.status != 'REMOVED'")
+        } else {
+            format!("{resource}.status = '{status}'")
+        }),
+        campaign_id.map(|campaign_id| format!("campaign.id = {campaign_id}")),
+        (source != "ALL").then(|| format!("{resource}.source = '{source}'")),
+        field_type.map(|field_type| format!("{resource}.field_type = '{field_type}'")),
+    ]);
+    format!(
+        "SELECT {resource}.resource_name, {resource}.field_type, {resource}.status, {resource}.primary_status, {resource}.source, {extra_select}{ASSET_LINK_ASSET_QUERY_FIELDS} FROM {resource} WHERE {where_clause} LIMIT {row_limit}"
+    )
+}
+
+async fn list_asset_links(
+    input: ListAssetLinks,
+    context: &BuiltinToolContext,
+) -> BuiltinResult<Value> {
+    let requested_level = input.level.as_deref().unwrap_or("all");
+    if input.campaign_id.is_some() && requested_level == "account" {
+        return Err(BuiltinError::tool(
+            "campaign_id narrows the campaign level only",
+        ));
+    }
+    let level = if input.campaign_id.is_some() {
+        "campaign"
+    } else {
+        requested_level
+    };
+    let source = input.source.as_deref().unwrap_or("ALL");
+    let field_type = input.field_type.as_deref();
+    let status = input.status.as_deref().unwrap_or("ALL");
+    let limit = input.limit.unwrap_or(DEFAULT_ROWS);
+    let customer = customer_of(context, &input.customer_id)?;
+
+    let mut links = Vec::new();
+    let mut truncated = false;
+
+    if level == "account" || level == "all" {
+        let query = asset_link_query(
+            "customer_asset",
+            "",
+            None,
+            source,
+            field_type,
+            status,
+            limit + 1,
+        );
+        let found = search_google_ads(context, &customer, &query, limit).await?;
+        for row in &found.rows {
+            links.push(asset_link_row(row, "account")?);
+        }
+        truncated = found.truncated;
+    }
+
+    if level == "campaign" || level == "all" {
+        if links.len() < limit {
+            let remaining = limit - links.len();
+            let query = asset_link_query(
+                "campaign_asset",
+                "campaign.id, campaign.name, ",
+                input.campaign_id.as_deref(),
+                source,
+                field_type,
+                status,
+                remaining + 1,
+            );
+            let found = search_google_ads(context, &customer, &query, remaining).await?;
+            for row in &found.rows {
+                links.push(asset_link_row(row, "campaign")?);
+            }
+            truncated = truncated || found.truncated;
+        } else if !truncated {
+            let query = asset_link_query(
+                "campaign_asset",
+                "campaign.id, campaign.name, ",
+                input.campaign_id.as_deref(),
+                source,
+                field_type,
+                status,
+                1,
+            );
+            let probe = search_google_ads(context, &customer, &query, 1).await?;
+            truncated = !probe.rows.is_empty();
+        }
+    }
+
+    Ok(Object::new()
+        .set("asset_links", Value::Array(links))
+        .flag("truncated", truncated)
+        .into_value())
+}
+
+fn list_asset_links_tool() -> Tool {
+    BuiltinTool::new(
+        "list_asset_links",
+        "List account-level (customer_asset) and campaign-level (campaign_asset) asset links, including automatically created assets (source AUTOMATICALLY_CREATED) such as dynamic sitelinks, callouts, and structured snippets, with their field type, status, URLs, and tracking template. Use update_asset_link to pause, enable, or remove a link, or update_campaign (excluded_parent_asset_field_types, asset_automation_settings) to block inheritance or opt out of campaign automation. Note: Google Ads API v25 does not expose the account-level automated assets global toggle, which can only be switched off in the Google Ads web interface.",
+        input_schema(
+            properties([
+                customer_id_property(),
+                json!({
+                    "level": {
+                        "type": "string",
+                        "enum": GOOGLE_ADS_ASSET_LINK_LEVELS,
+                        "default": "all",
+                        "description": "Whether to list account-level links (customer_asset), campaign-level links (campaign_asset), or both.",
+                    },
+                }),
+                campaign_filter_property(),
+                json!({
+                    "source": {
+                        "type": "string",
+                        "enum": GOOGLE_ADS_ASSET_SOURCES,
+                        "default": "ALL",
+                        "description": "Only links from this source: ADVERTISER for assets you created, AUTOMATICALLY_CREATED for assets Google generated (such as dynamic sitelinks), or ALL.",
+                    },
+                    "field_type": {
+                        "type": "string",
+                        "enum": GOOGLE_ADS_ASSET_FIELD_TYPES,
+                        "description": "Only links for this role, such as SITELINK, CALLOUT, STRUCTURED_SNIPPET, or AD_IMAGE.",
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["ENABLED", "PAUSED", "ALL"],
+                        "default": "ALL",
+                        "description": "Only links with this status. ALL is enabled and paused ones.",
+                    },
+                }),
+                limit_property("asset links"),
+            ]),
+            &["customer_id"],
+        ),
+        &LIST_ASSET_LINKS_VALIDATOR,
+        |input: ListAssetLinks, context: Arc<BuiltinToolContext>| async move {
+            list_asset_links(input, &context).await
+        },
+    )
+}
+
+#[derive(Debug, Deserialize)]
 struct ListChanges {
     customer_id: String,
     days: Option<i64>,
@@ -1658,6 +1932,7 @@ pub fn google_ads_read_tools() -> Vec<BuiltinTool<BuiltinToolContext>> {
         list_search_terms_tool(),
         get_performance_tool(),
         list_assets_tool(),
+        list_asset_links_tool(),
         list_changes_tool(),
         search_locations_tool(),
         generate_keyword_ideas_tool(),

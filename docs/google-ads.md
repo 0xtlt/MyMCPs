@@ -108,13 +108,14 @@ Read tools:
 | ------------------------ | ----------------------------------------------------------------------------------------- |
 | `list_accounts`          | The accounts the sign-in opens, and the client accounts of its manager accounts           |
 | `list_campaigns`         | Campaigns with status, type, bidding, daily budget, and figures over a period             |
-| `get_campaign`           | One campaign in full: settings, budget, networks, geo target types, locations, negative keywords, ad groups |
+| `get_campaign`           | One campaign in full: settings, budget, networks, geo target types, tracking template, final URL suffix, asset automation settings, excluded parent asset types, locations, negative keywords, ad groups |
 | `list_ad_groups`         | Ad groups with status, default bid, and figures                                           |
 | `list_ads`               | Ads with their texts, landing page, Google's review, ad strength, and figures             |
 | `list_keywords`          | Keywords with match type, bid, quality score, and figures                                 |
 | `list_search_terms`      | What people searched for before seeing the ads, with figures                              |
 | `get_performance`        | Figures by account, campaign, or ad group, by day, week, month, device, or network        |
 | `list_assets`            | Images with their size and a link to view them, and texts, sitelinks, and callouts        |
+| `list_asset_links`       | Account-level (`customer_asset`) and campaign-level (`campaign_asset`) asset links, including automatically created assets (`AUTOMATICALLY_CREATED`) such as dynamic sitelinks, with URLs and tracking templates |
 | `list_changes`           | What was changed in the last 30 days, by whom, and through which tool                     |
 | `search_locations`       | Location IDs for countries, regions, cities, and postal codes, by name                    |
 | `generate_keyword_ideas` | Keyword ideas with monthly searches, competition, and bid ranges                          |
@@ -127,7 +128,7 @@ Write tools, available with [write access](#write-access):
 | Tool                           | Does                                                                                  |
 | ------------------------------ | ------------------------------------------------------------------------------------- |
 | `create_campaign`              | Creates a Search or Display campaign with its budget, bidding, locations, and dates   |
-| `update_campaign`              | Changes a name, the bidding strategy and its target, the dates, the extra networks, or the geo target types |
+| `update_campaign`              | Changes a name, bidding, dates, extra networks, geo target types, tracking template, final URL suffix, campaign asset automation settings, or excluded parent asset field types |
 | `update_campaign_budget`       | Sets the average amount a campaign spends a day                                       |
 | `set_campaign_status`          | Enables, pauses, or removes a campaign                                                |
 | `update_campaign_targeting`    | Adds and removes locations, languages, and negative keywords; sets the geo target types |
@@ -141,6 +142,7 @@ Write tools, available with [write access](#write-access):
 | `create_image_upload_link`     | Returns a temporary link to upload one image                                          |
 | `create_image_asset`           | Adds an uploaded image to the assets of an account                                    |
 | `add_campaign_images`          | Shows image assets beside the text ads of a Search campaign                           |
+| `update_asset_link`            | Enables, pauses, or removes an account-level or campaign-level asset link (including automatically created assets) |
 
 Bidding strategies are `MAXIMIZE_CLICKS` (with an optional `max_cpc`), `MAXIMIZE_CONVERSIONS` (with an optional `target_cpa`), `MAXIMIZE_CONVERSION_VALUE` (with an optional `target_roas`), and `MANUAL_CPC`.
 
@@ -165,7 +167,7 @@ With Explorer access, Google does not answer `generate_keyword_ideas`: Keyword P
 - **Languages.** Since September 2026, Google no longer takes a language for Search campaigns: their ads follow the language of their own text and landing page. `languages` is for Display campaigns.
 - **Editing ads.** The texts and images of an ad are not changed in place: create a new ad, then pause or remove the old one.
 - **Keywords.** The text and match type of a keyword cannot be changed: remove it and add another.
-- **Extensions.** Sitelinks, callouts, and other text assets can be listed but not created. Images are the only assets the tools add.
+- **Extensions and automated assets.** Sitelinks, callouts, and other text assets can be listed (`list_assets`, `list_asset_links`) and their account- or campaign-level links enabled, paused, or removed (`update_asset_link`), including automatically created assets (`source: AUTOMATICALLY_CREATED`). Campaigns can also opt out of campaign-level `asset_automation_settings` (such as `FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION` or `TEXT_ASSET_AUTOMATION`) and block account-level asset inheritance via `excluded_parent_asset_field_types` (such as `["SITELINK"]`) in `update_campaign`. Google Ads API v25 does not expose the account-level automated assets global toggle (such as turning off Dynamic Sitelinks account-wide): that switch can only be changed in the Google Ads web interface. Images are the only assets the tools create.
 - **EU political advertising.** Google requires every campaign to say whether it carries political advertising aimed at the European Union. `create_campaign` declares that it does not, unless `eu_political_ads` is set. If an older campaign of the account has not declared it, Google blocks every change until it has: declare it in Google Ads.
 - **API version.** The MCP uses version 25 of the Google Ads API, which Google plans to retire in August 2027. A later release of MyMCPs moves to a newer version before then.
 - **Terms.** Your use of the API is covered by Google's [Google Ads API Terms and Conditions](https://developers.google.com/google-ads/api/docs/api-policy/terms).
