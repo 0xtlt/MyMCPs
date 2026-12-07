@@ -469,10 +469,268 @@ async fn replay(core: &TestCore, case: &Value) -> Result<(), String> {
 }
 
 #[tokio::test]
+async fn gets_campaign_tracking_and_automation_settings() {
+    let google = Google::new(FakeGoogleAds::responding(|request| {
+        if request.query().contains(" FROM campaign ") {
+            let mut row = fixtures::campaign();
+            row["campaign"]["trackingUrlTemplate"] =
+                json!("{lpurl}?utm_source=google&utm_medium=cpc");
+            row["campaign"]["finalUrlSuffix"] = json!("utm_campaign=paris-12");
+            row["campaign"]["assetAutomationSettings"] = json!([
+                {
+                    "assetAutomationType": "TEXT_ASSET_AUTOMATION",
+                    "assetAutomationStatus": "OPTED_OUT",
+                },
+                {
+                    "assetAutomationType": "FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION",
+                    "assetAutomationStatus": "OPTED_OUT",
+                },
+            ]);
+            row["campaign"]["excludedParentAssetFieldTypes"] = json!(["SITELINK", "CALLOUT"]);
+            return Some(google_json(&json!({ "results": [row] }), 200));
+        }
+        None
+    }))
+    .await;
+
+    let data = google
+        .call(
+            "get_campaign",
+            json!({ "customer_id": GOOGLE_ADS_CUSTOMER, "campaign_id": "111" }),
+            &[],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        data["tracking_url_template"],
+        "{lpurl}?utm_source=google&utm_medium=cpc"
+    );
+    assert_eq!(data["final_url_suffix"], "utm_campaign=paris-12");
+    assert_eq!(
+        data["asset_automation_settings"],
+        json!([
+            { "type": "TEXT_ASSET_AUTOMATION", "status": "OPTED_OUT" },
+            { "type": "FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION", "status": "OPTED_OUT" },
+        ])
+    );
+    assert_eq!(
+        data["excluded_parent_asset_field_types"],
+        json!(["SITELINK", "CALLOUT"])
+    );
+    let query = &google.fake.queries()[0];
+    assert!(query.contains("campaign.tracking_url_template"));
+    assert!(query.contains("campaign.final_url_suffix"));
+    assert!(query.contains("campaign.asset_automation_settings"));
+    assert!(query.contains("campaign.excluded_parent_asset_field_types"));
+}
+
+#[tokio::test]
+async fn lists_account_and_campaign_asset_links_including_automatically_created_sitelinks() {
+    let google = Google::new(FakeGoogleAds::responding(|request| {
+        let query = request.query();
+        if query.contains(" FROM customer_asset ") {
+            return Some(google_json(
+                &json!({
+                    "results": [{
+                        "customerAsset": {
+                            "resourceName": format!("customers/{GOOGLE_ADS_CUSTOMER}/customerAssets/501~SITELINK"),
+                            "fieldType": "SITELINK",
+                            "status": "ENABLED",
+                            "primaryStatus": "ELIGIBLE",
+                            "source": "AUTOMATICALLY_CREATED",
+                        },
+                        "asset": {
+                            "id": "501",
+                            "type": "SITELINK",
+                            "source": "AUTOMATICALLY_CREATED",
+                            "finalUrls": ["https://acme.example/qui-sommes-nous"],
+                            "trackingUrlTemplate": "{lpurl}?src=auto",
+                            "sitelinkAsset": {
+                                "linkText": "Qui sommes-nous",
+                                "description1": "Notre histoire",
+                                "description2": "Depuis 2010",
+                            },
+                        },
+                    }],
+                }),
+                200,
+            ));
+        }
+        if query.contains(" FROM campaign_asset ") {
+            return Some(google_json(
+                &json!({
+                    "results": [
+                        {
+                            "campaignAsset": {
+                                "resourceName": format!("customers/{GOOGLE_ADS_CUSTOMER}/campaignAssets/111~602~CALLOUT"),
+                                "fieldType": "CALLOUT",
+                                "status": "PAUSED",
+                                "primaryStatus": "PAUSED",
+                                "source": "ADVERTISER",
+                            },
+                            "campaign": { "id": "111", "name": "Spring sale" },
+                            "asset": {
+                                "id": "602",
+                                "name": "Free shipping",
+                                "type": "CALLOUT",
+                                "source": "ADVERTISER",
+                                "calloutAsset": { "calloutText": "Livraison gratuite" },
+                            },
+                        },
+                        {
+                            "campaignAsset": {
+                                "resourceName": format!("customers/{GOOGLE_ADS_CUSTOMER}/campaignAssets/111~603~STRUCTURED_SNIPPET"),
+                                "fieldType": "STRUCTURED_SNIPPET",
+                                "status": "ENABLED",
+                                "primaryStatus": "ELIGIBLE",
+                                "source": "AUTOMATICALLY_CREATED",
+                            },
+                            "campaign": { "id": "111", "name": "Spring sale" },
+                            "asset": {
+                                "id": "603",
+                                "type": "STRUCTURED_SNIPPET",
+                                "source": "AUTOMATICALLY_CREATED",
+                                "structuredSnippetAsset": {
+                                    "header": "Services",
+                                    "values": ["Estimation", "Vente", "Location"],
+                                },
+                            },
+                        },
+                    ],
+                }),
+                200,
+            ));
+        }
+        None
+    }))
+    .await;
+
+    let all = google
+        .call(
+            "list_asset_links",
+            json!({ "customer_id": GOOGLE_ADS_CUSTOMER }),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(all["truncated"], false);
+    assert_eq!(
+        all["asset_links"],
+        json!([
+            {
+                "level": "account",
+                "resource_name": format!("customers/{GOOGLE_ADS_CUSTOMER}/customerAssets/501~SITELINK"),
+                "asset_id": "501",
+                "asset_name": null,
+                "asset_type": "SITELINK",
+                "field_type": "SITELINK",
+                "status": "ENABLED",
+                "serving": "ELIGIBLE",
+                "source": "AUTOMATICALLY_CREATED",
+                "asset_source": "AUTOMATICALLY_CREATED",
+                "final_urls": ["https://acme.example/qui-sommes-nous"],
+                "tracking_url_template": "{lpurl}?src=auto",
+                "final_url_suffix": null,
+                "link_text": "Qui sommes-nous",
+                "description1": "Notre histoire",
+                "description2": "Depuis 2010",
+            },
+            {
+                "level": "campaign",
+                "resource_name": format!("customers/{GOOGLE_ADS_CUSTOMER}/campaignAssets/111~602~CALLOUT"),
+                "campaign_id": "111",
+                "campaign": "Spring sale",
+                "asset_id": "602",
+                "asset_name": "Free shipping",
+                "asset_type": "CALLOUT",
+                "field_type": "CALLOUT",
+                "status": "PAUSED",
+                "serving": "PAUSED",
+                "source": "ADVERTISER",
+                "asset_source": "ADVERTISER",
+                "final_urls": [],
+                "tracking_url_template": null,
+                "final_url_suffix": null,
+                "text": "Livraison gratuite",
+            },
+            {
+                "level": "campaign",
+                "resource_name": format!("customers/{GOOGLE_ADS_CUSTOMER}/campaignAssets/111~603~STRUCTURED_SNIPPET"),
+                "campaign_id": "111",
+                "campaign": "Spring sale",
+                "asset_id": "603",
+                "asset_name": null,
+                "asset_type": "STRUCTURED_SNIPPET",
+                "field_type": "STRUCTURED_SNIPPET",
+                "status": "ENABLED",
+                "serving": "ELIGIBLE",
+                "source": "AUTOMATICALLY_CREATED",
+                "asset_source": "AUTOMATICALLY_CREATED",
+                "final_urls": [],
+                "tracking_url_template": null,
+                "final_url_suffix": null,
+                "header": "Services",
+                "values": ["Estimation", "Vente", "Location"],
+            },
+        ])
+    );
+
+    // Passing campaign_id queries only campaign_asset with campaign.id filter.
+    let by_campaign = google
+        .call(
+            "list_asset_links",
+            json!({
+                "customer_id": GOOGLE_ADS_CUSTOMER,
+                "campaign_id": "111",
+                "source": "AUTOMATICALLY_CREATED",
+                "field_type": "SITELINK",
+                "status": "ENABLED",
+            }),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_campaign["asset_links"].as_array().unwrap().len(), 2);
+    let last_query = google.fake.queries().last().unwrap().clone();
+    assert!(last_query.contains("FROM campaign_asset"));
+    assert!(last_query.contains("campaign.id = 111"));
+    assert!(last_query.contains("campaign_asset.source = 'AUTOMATICALLY_CREATED'"));
+    assert!(last_query.contains("campaign_asset.field_type = 'SITELINK'"));
+    assert!(last_query.contains("campaign_asset.status = 'ENABLED'"));
+
+    // Limit reached exactly on customer_asset probes campaign_asset to set truncated=true.
+    let limited = google
+        .call(
+            "list_asset_links",
+            json!({ "customer_id": GOOGLE_ADS_CUSTOMER, "limit": 1 }),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(limited["asset_links"].as_array().unwrap().len(), 1);
+    assert_eq!(limited["truncated"], true);
+
+    // Refuses campaign_id with level=account.
+    let bad = google
+        .call(
+            "list_asset_links",
+            json!({
+                "customer_id": GOOGLE_ADS_CUSTOMER,
+                "level": "account",
+                "campaign_id": "111",
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(refused(bad), "campaign_id narrows the campaign level only");
+}
+
+#[tokio::test]
 async fn answers_as_the_typescript_does() {
     let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
     let cases = fixture["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 79);
+    assert_eq!(cases.len(), 80);
     let core = TestCore::new().await;
 
     let mut differences = Vec::new();

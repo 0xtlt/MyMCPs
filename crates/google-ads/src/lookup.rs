@@ -425,6 +425,101 @@ pub struct ImageAssetFacts {
     pub height: f64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssetLinkFacts {
+    pub resource_name: String,
+    pub asset_id: String,
+    pub field_type: String,
+    pub status: String,
+    pub source: String,
+    pub asset_type: String,
+    pub label: String,
+    pub campaign: Option<AdGroupCampaign>,
+    pub account: AccountFacts,
+}
+
+const ASSET_LINK_ASSET_FIELDS: &str = "asset.id, asset.name, asset.type, asset.sitelink_asset.link_text, asset.callout_asset.callout_text, asset.structured_snippet_asset.header, asset.text_asset.text";
+
+fn asset_link_label(asset: Option<&Value>, asset_id: &str) -> String {
+    let text = js::defined(js::get(js::get(asset, "sitelinkAsset"), "linkText"))
+        .or_else(|| js::defined(js::get(js::get(asset, "calloutAsset"), "calloutText")))
+        .or_else(|| js::defined(js::get(js::get(asset, "structuredSnippetAsset"), "header")))
+        .or_else(|| js::defined(js::get(js::get(asset, "textAsset"), "text")))
+        .or_else(|| js::defined(js::get(asset, "name")))
+        .filter(|value| js::truthy(Some(value)));
+    text.map_or_else(|| format!("Asset {asset_id}"), vine::js::to_string)
+}
+
+fn asset_link_of(
+    customer: &str,
+    row: &GoogleAdsRow,
+    link_resource: &str,
+    with_campaign: bool,
+) -> BuiltinResult<AssetLinkFacts> {
+    let link = js::resource(row, link_resource)?;
+    let asset = js::resource(row, "asset")?;
+    let asset_id = text(js::get(asset, "id"));
+    let campaign = if with_campaign {
+        let campaign = js::resource(row, "campaign")?;
+        Some(AdGroupCampaign {
+            id: text(js::get(campaign, "id")),
+            name: text(js::get(campaign, "name")),
+            status: text(js::get(campaign, "status")),
+            channel: text(js::get(campaign, "advertisingChannelType")),
+        })
+    } else {
+        None
+    };
+    Ok(AssetLinkFacts {
+        resource_name: text(js::get(link, "resourceName")),
+        label: asset_link_label(Some(asset), &asset_id),
+        asset_id,
+        field_type: text(js::get(link, "fieldType")),
+        status: text(js::get(link, "status")),
+        source: text_or(js::get(link, "source"), ""),
+        asset_type: text_or(js::get(asset, "type"), ""),
+        campaign,
+        account: account_of(customer, row),
+    })
+}
+
+pub async fn customer_asset_link_facts(
+    context: &BuiltinToolContext,
+    customer: &str,
+    asset_id: &str,
+    field_type: &str,
+) -> BuiltinResult<AssetLinkFacts> {
+    let row = only(
+        context,
+        customer,
+        &format!(
+            "SELECT customer_asset.resource_name, customer_asset.field_type, customer_asset.status, customer_asset.source, {ASSET_LINK_ASSET_FIELDS}, {ACCOUNT_FIELDS} FROM customer_asset WHERE asset.id = {asset_id} AND customer_asset.field_type = '{field_type}' LIMIT 1"
+        ),
+        &format!("There is no account-level {field_type} link for asset {asset_id}"),
+    )
+    .await?;
+    asset_link_of(customer, &row, "customerAsset", false)
+}
+
+pub async fn campaign_asset_link_facts(
+    context: &BuiltinToolContext,
+    customer: &str,
+    campaign_id: &str,
+    asset_id: &str,
+    field_type: &str,
+) -> BuiltinResult<AssetLinkFacts> {
+    let row = only(
+        context,
+        customer,
+        &format!(
+            "SELECT campaign_asset.resource_name, campaign_asset.field_type, campaign_asset.status, campaign_asset.source, {ASSET_LINK_ASSET_FIELDS}, {CAMPAIGN_FIELDS}, {ACCOUNT_FIELDS} FROM campaign_asset WHERE campaign.id = {campaign_id} AND asset.id = {asset_id} AND campaign_asset.field_type = '{field_type}' LIMIT 1"
+        ),
+        &format!("There is no {field_type} link for asset {asset_id} in campaign {campaign_id}"),
+    )
+    .await?;
+    asset_link_of(customer, &row, "campaignAsset", true)
+}
+
 /// The image assets behind these IDs, in the order given. Fails for one that is not an image of the account.
 pub async fn image_assets_by_id(
     context: &BuiltinToolContext,

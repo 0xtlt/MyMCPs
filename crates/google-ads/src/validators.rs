@@ -85,6 +85,65 @@ pub const GOOGLE_ADS_NEGATIVE_GEO_TARGET_TYPES: [&str; 2] = ["PRESENCE", "PRESEN
 pub const GOOGLE_ADS_PERFORMANCE_LEVELS: [&str; 3] = ["account", "campaign", "ad_group"];
 pub const GOOGLE_ADS_SEGMENTS: [&str; 5] = ["date", "week", "month", "device", "network"];
 pub const GOOGLE_ADS_ASSET_TYPES: [&str; 5] = ["IMAGE", "TEXT", "SITELINK", "CALLOUT", "ALL"];
+/// Campaign-level automated asset opt-in/out types (`campaign.asset_automation_settings`).
+pub const GOOGLE_ADS_ASSET_AUTOMATION_TYPES: [&str; 13] = [
+    "TEXT_ASSET_AUTOMATION",
+    "FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION",
+    "GENERATE_VERTICAL_YOUTUBE_VIDEOS",
+    "GENERATE_SHORTER_YOUTUBE_VIDEOS",
+    "GENERATE_LANDING_PAGE_PREVIEW",
+    "GENERATE_LANDING_PAGE_TEXT",
+    "GENERATE_ENHANCED_YOUTUBE_VIDEOS",
+    "GENERATE_IMAGE_ENHANCEMENT",
+    "GENERATE_IMAGE_EXTRACTION",
+    "GENERATE_DESIGN_VERSIONS_FOR_IMAGES",
+    "GENERATE_VIDEOS_FROM_OTHER_ASSETS",
+    "GENERATE_ANIMATED_IMAGES_FROM_OTHER_ASSETS",
+    "AUTOMATED_VIDEO_CRAWL",
+];
+pub const GOOGLE_ADS_ASSET_AUTOMATION_STATUSES: [&str; 2] = ["OPTED_IN", "OPTED_OUT"];
+/// Role an asset takes on an account or campaign (`AssetFieldType`), or excluded from inheritance.
+pub const GOOGLE_ADS_ASSET_FIELD_TYPES: &[&str] = &[
+    "HEADLINE",
+    "DESCRIPTION",
+    "MANDATORY_AD_TEXT",
+    "MARKETING_IMAGE",
+    "MEDIA_BUNDLE",
+    "YOUTUBE_VIDEO",
+    "BOOK_ON_GOOGLE",
+    "LEAD_FORM",
+    "PROMOTION",
+    "CALLOUT",
+    "STRUCTURED_SNIPPET",
+    "SITELINK",
+    "MOBILE_APP",
+    "HOTEL_CALLOUT",
+    "CALL",
+    "PRICE",
+    "LONG_HEADLINE",
+    "BUSINESS_NAME",
+    "SQUARE_MARKETING_IMAGE",
+    "PORTRAIT_MARKETING_IMAGE",
+    "LOGO",
+    "LANDSCAPE_LOGO",
+    "VIDEO",
+    "CALL_TO_ACTION_SELECTION",
+    "AD_IMAGE",
+    "BUSINESS_LOGO",
+    "HOTEL_PROPERTY",
+    "DEMAND_GEN_CAROUSEL_CARD",
+    "BUSINESS_MESSAGE",
+    "TALL_PORTRAIT_MARKETING_IMAGE",
+    "RELATED_YOUTUBE_VIDEOS",
+    "LANDING_PAGE_PREVIEW",
+    "LONG_DESCRIPTION",
+    "CALL_TO_ACTION",
+    "CLASSIC_DISPLAY_IMAGE",
+    "TEXT_DISCLAIMER",
+];
+pub const GOOGLE_ADS_ASSET_LINK_LEVELS: [&str; 3] = ["account", "campaign", "all"];
+pub const GOOGLE_ADS_ASSET_LINK_WRITE_LEVELS: [&str; 2] = ["account", "campaign"];
+pub const GOOGLE_ADS_ASSET_SOURCES: [&str; 3] = ["ADVERTISER", "AUTOMATICALLY_CREATED", "ALL"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -113,6 +172,14 @@ pub struct GoogleAdsKeyword {
     pub match_type: GoogleAdsMatchType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cpc: Option<f64>,
+}
+
+/// One campaign asset automation setting, as [`asset_automation_settings`] hands it to a tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoogleAdsAssetAutomationSetting {
+    #[serde(rename = "type")]
+    pub setting_type: String,
+    pub status: String,
 }
 
 fn js_regex(expression: &str, flags: &str) -> JsRegex {
@@ -361,6 +428,82 @@ pub fn web_address() -> VineArgument {
     line(limits::URL_LENGTH).use_rule(web_address_rule())
 }
 
+fn single_line_rule() -> Rule {
+    vine::rule(|value, field| {
+        if value
+            .as_str()
+            .is_some_and(|written| written.chars().any(char::is_control))
+        {
+            field.report("{{ field }} must be a single line of text", "line");
+        }
+    })
+}
+
+/// One line of text that also accepts `""` to clear a setting.
+pub fn clearable_line(max: usize) -> VineArgument {
+    text(max)
+        .parse(move |value, _| match value {
+            Some(Value::String(written)) if vine::js::utf16_len(&written) <= max => {
+                Some(Value::String(vine::js::trim(&written).to_owned()))
+            }
+            Some(Value::Null) | None => None,
+            other => other,
+        })
+        .use_rule(single_line_rule())
+}
+
+fn asset_automation_setting(value: &Value) -> Option<Value> {
+    let written = value.as_object()?;
+    let kind = written.get("type").and_then(Value::as_str)?;
+    let status = written.get("status").and_then(Value::as_str)?;
+    if !GOOGLE_ADS_ASSET_AUTOMATION_TYPES.contains(&kind)
+        || !GOOGLE_ADS_ASSET_AUTOMATION_STATUSES.contains(&status)
+    {
+        return None;
+    }
+    let mut setting = Map::new();
+    setting.insert("type".to_owned(), Value::from(kind));
+    setting.insert("status".to_owned(), Value::from(status));
+    Some(Value::Object(setting))
+}
+
+/// Campaign automated asset settings, each with an `AssetAutomationType` and `OPTED_IN`/`OPTED_OUT`.
+pub fn asset_automation_settings() -> VineArgument {
+    let max = GOOGLE_ADS_ASSET_AUTOMATION_TYPES.len();
+    list(ListOptions {
+        min: 1,
+        max,
+        sentence: format!(
+            "{{{{ field }}}} must be a list of 1 to {max} settings such as {{\"type\": \"FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION\", \"status\": \"OPTED_OUT\"}}, with a type among {} and a status among {}",
+            GOOGLE_ADS_ASSET_AUTOMATION_TYPES.join(", "),
+            GOOGLE_ADS_ASSET_AUTOMATION_STATUSES.join(", "),
+        ),
+        item: Arc::new(asset_automation_setting),
+        schema: json!({ "type": "object" }),
+    })
+}
+
+/// Asset field types blocked from inheriting from the account into a campaign.
+/// An empty list `[]` clears all exclusions.
+pub fn excluded_parent_asset_field_types() -> VineArgument {
+    let max = GOOGLE_ADS_ASSET_FIELD_TYPES.len();
+    list(ListOptions {
+        min: 0,
+        max,
+        sentence: format!(
+            "{{{{ field }}}} must be a list of 0 to {max} asset field types among {}",
+            GOOGLE_ADS_ASSET_FIELD_TYPES.join(", "),
+        ),
+        item: Arc::new(|value| {
+            let kind = value.as_str()?;
+            GOOGLE_ADS_ASSET_FIELD_TYPES
+                .contains(&kind)
+                .then(|| Value::from(kind))
+        }),
+        schema: json!({ "type": "string", "enum": GOOGLE_ADS_ASSET_FIELD_TYPES }),
+    })
+}
+
 /// One part of the path an ad shows after its domain: no space and no slash.
 pub fn display_path() -> VineArgument {
     let length = limits::PATH_LENGTH;
@@ -471,6 +614,18 @@ pub static LIST_ASSETS_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
     TOOL_VINE.create(vine::object! {
         "customer_id" => customer_id(),
         "type" => choice(GOOGLE_ADS_ASSET_TYPES).optional(),
+        "limit" => rows(),
+    })
+});
+
+pub static LIST_ASSET_LINKS_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
+    TOOL_VINE.create(vine::object! {
+        "customer_id" => customer_id(),
+        "level" => choice(GOOGLE_ADS_ASSET_LINK_LEVELS).optional(),
+        "campaign_id" => id("a campaign").optional(),
+        "source" => choice(GOOGLE_ADS_ASSET_SOURCES).optional(),
+        "field_type" => choice(GOOGLE_ADS_ASSET_FIELD_TYPES.iter().copied()).optional(),
+        "status" => choice(["ENABLED", "PAUSED", "ALL"]).optional(),
         "limit" => rows(),
     })
 });
@@ -626,6 +781,10 @@ pub static UPDATE_CAMPAIGN_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
         "display_network" => boolean().optional(),
         "positive_geo_target_type" => choice(GOOGLE_ADS_POSITIVE_GEO_TARGET_TYPES).optional(),
         "negative_geo_target_type" => choice(GOOGLE_ADS_NEGATIVE_GEO_TARGET_TYPES).optional(),
+        "tracking_url_template" => clearable_line(limits::URL_LENGTH).optional(),
+        "final_url_suffix" => clearable_line(limits::URL_LENGTH).optional(),
+        "asset_automation_settings" => asset_automation_settings().optional(),
+        "excluded_parent_asset_field_types" => excluded_parent_asset_field_types().optional(),
     })
 });
 
@@ -782,5 +941,16 @@ pub static ADD_CAMPAIGN_IMAGES_VALIDATOR: LazyLock<Validator> = LazyLock::new(||
         "customer_id" => customer_id(),
         "campaign_id" => id("a campaign"),
         "asset_ids" => ids("image assets", limits::IMAGES),
+    })
+});
+
+pub static UPDATE_ASSET_LINK_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
+    TOOL_VINE.create(vine::object! {
+        "customer_id" => customer_id(),
+        "level" => choice(GOOGLE_ADS_ASSET_LINK_WRITE_LEVELS),
+        "campaign_id" => id("a campaign").optional(),
+        "asset_id" => id("an asset"),
+        "field_type" => choice(GOOGLE_ADS_ASSET_FIELD_TYPES.iter().copied()),
+        "status" => choice(GOOGLE_ADS_STATUSES),
     })
 });

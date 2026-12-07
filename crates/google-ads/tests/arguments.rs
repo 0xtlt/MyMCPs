@@ -17,14 +17,14 @@ use mymcps_google_ads::validators::{
     ADD_CAMPAIGN_IMAGES_VALIDATOR, ADD_KEYWORDS_VALIDATOR, CAMPAIGN_VALIDATOR,
     CREATE_AD_GROUP_VALIDATOR, CREATE_CAMPAIGN_VALIDATOR, CREATE_DISPLAY_AD_VALIDATOR,
     CREATE_IMAGE_ASSET_VALIDATOR, CREATE_IMAGE_UPLOAD_LINK_VALIDATOR, CREATE_SEARCH_AD_VALIDATOR,
-    GET_PERFORMANCE_VALIDATOR, GOOGLE_ADS_FAILURE_VALIDATOR, GOOGLE_ADS_MUTATION_VALIDATOR,
-    GOOGLE_ADS_ROWS_VALIDATOR, GoogleAdsKeyword, GoogleAdsMatchType,
+    GET_PERFORMANCE_VALIDATOR, GOOGLE_ADS_ASSET_AUTOMATION_TYPES, GOOGLE_ADS_FAILURE_VALIDATOR,
+    GOOGLE_ADS_MUTATION_VALIDATOR, GOOGLE_ADS_ROWS_VALIDATOR, GoogleAdsKeyword, GoogleAdsMatchType,
     IMAGE_UPLOAD_REFERENCE_VALIDATOR, KEYWORD_IDEAS_VALIDATOR, LIST_AD_GROUPS_VALIDATOR,
-    LIST_ASSETS_VALIDATOR, LIST_CAMPAIGNS_VALIDATOR, LIST_CHANGES_VALIDATOR,
-    LIST_IN_CAMPAIGN_VALIDATOR, RUN_QUERY_VALIDATOR, SEARCH_LOCATIONS_VALIDATOR,
-    SET_AD_STATUS_VALIDATOR, SET_CAMPAIGN_STATUS_VALIDATOR, UPDATE_AD_GROUP_VALIDATOR,
-    UPDATE_CAMPAIGN_BUDGET_VALIDATOR, UPDATE_CAMPAIGN_TARGETING_VALIDATOR,
-    UPDATE_CAMPAIGN_VALIDATOR, UPDATE_KEYWORD_VALIDATOR,
+    LIST_ASSET_LINKS_VALIDATOR, LIST_ASSETS_VALIDATOR, LIST_CAMPAIGNS_VALIDATOR,
+    LIST_CHANGES_VALIDATOR, LIST_IN_CAMPAIGN_VALIDATOR, RUN_QUERY_VALIDATOR,
+    SEARCH_LOCATIONS_VALIDATOR, SET_AD_STATUS_VALIDATOR, SET_CAMPAIGN_STATUS_VALIDATOR,
+    UPDATE_AD_GROUP_VALIDATOR, UPDATE_ASSET_LINK_VALIDATOR, UPDATE_CAMPAIGN_BUDGET_VALIDATOR,
+    UPDATE_CAMPAIGN_TARGETING_VALIDATOR, UPDATE_CAMPAIGN_VALIDATOR, UPDATE_KEYWORD_VALIDATOR,
 };
 use mymcps_vine as vine;
 use serde::Deserialize;
@@ -354,5 +354,162 @@ fn takes_only_the_geo_target_types_google_has() {
             &targeting("negative_geo_target_type", "SEARCH_INTEREST")
         ),
         "negative_geo_target_type must be one of: PRESENCE, PRESENCE_OR_INTEREST"
+    );
+}
+
+#[test]
+fn validates_campaign_tracking_and_automation_arguments() {
+    let base = || json!({ "customer_id": "1234567890", "campaign_id": "111" });
+
+    // Setting and explicitly clearing tracking_url_template and final_url_suffix.
+    let mut set = base();
+    set["tracking_url_template"] = json!(" {lpurl}?utm_source=google&utm_medium=cpc ");
+    set["final_url_suffix"] = json!(" utm_campaign=spring ");
+    let parsed: Value = tool_input(&UPDATE_CAMPAIGN_VALIDATOR, &set).unwrap();
+    assert_eq!(
+        parsed["tracking_url_template"],
+        "{lpurl}?utm_source=google&utm_medium=cpc"
+    );
+    assert_eq!(parsed["final_url_suffix"], "utm_campaign=spring");
+
+    let mut clear = base();
+    clear["tracking_url_template"] = json!("");
+    clear["final_url_suffix"] = json!("   ");
+    let cleared: Value = tool_input(&UPDATE_CAMPAIGN_VALIDATOR, &clear).unwrap();
+    assert_eq!(cleared["tracking_url_template"], "");
+    assert_eq!(cleared["final_url_suffix"], "");
+
+    // Omitted / null leaves them absent (untouched).
+    let mut omitted = base();
+    omitted["tracking_url_template"] = Value::Null;
+    let parsed: Value = tool_input(&UPDATE_CAMPAIGN_VALIDATOR, &omitted).unwrap();
+    assert!(parsed.get("tracking_url_template").is_none());
+    assert!(parsed.get("final_url_suffix").is_none());
+
+    // Control chars and over-length values are refused.
+    let mut multiline = base();
+    multiline["tracking_url_template"] = json!("{lpurl}?a=1\nb=2");
+    assert_eq!(
+        refusal(&UPDATE_CAMPAIGN_VALIDATOR, &multiline),
+        "tracking_url_template must be a single line of text"
+    );
+    let mut too_long = base();
+    too_long["final_url_suffix"] = json!("a".repeat(2049));
+    assert_eq!(
+        refusal(&UPDATE_CAMPAIGN_VALIDATOR, &too_long),
+        "final_url_suffix must be text of at most 2048 characters"
+    );
+
+    // Every official v25 asset automation type is accepted with OPTED_IN / OPTED_OUT.
+    for kind in GOOGLE_ADS_ASSET_AUTOMATION_TYPES {
+        let mut call = base();
+        call["asset_automation_settings"] = json!([{ "type": kind, "status": "OPTED_OUT" }]);
+        let parsed: Value = tool_input(&UPDATE_CAMPAIGN_VALIDATOR, &call).unwrap();
+        assert_eq!(
+            parsed["asset_automation_settings"],
+            json!([{ "type": kind, "status": "OPTED_OUT" }])
+        );
+    }
+
+    // Legacy / invalid types and statuses are refused.
+    for bad in [
+        json!([{ "type": "DYNAMIC_SITELINK", "status": "OPTED_OUT" }]),
+        json!([{ "type": "TEXT_ASSET_AUTOMATION", "status": "DISABLED" }]),
+        json!([]),
+    ] {
+        let mut call = base();
+        call["asset_automation_settings"] = bad;
+        let error = refusal(&UPDATE_CAMPAIGN_VALIDATOR, &call);
+        assert!(error.contains("asset_automation_settings"), "{error}");
+    }
+
+    // excluded_parent_asset_field_types accepts field types and empty [] to clear.
+    let mut exclude = base();
+    exclude["excluded_parent_asset_field_types"] = json!(["SITELINK", "CALLOUT"]);
+    let parsed: Value = tool_input(&UPDATE_CAMPAIGN_VALIDATOR, &exclude).unwrap();
+    assert_eq!(
+        parsed["excluded_parent_asset_field_types"],
+        json!(["SITELINK", "CALLOUT"])
+    );
+
+    let mut clear_excluded = base();
+    clear_excluded["excluded_parent_asset_field_types"] = json!([]);
+    let parsed: Value = tool_input(&UPDATE_CAMPAIGN_VALIDATOR, &clear_excluded).unwrap();
+    assert_eq!(parsed["excluded_parent_asset_field_types"], json!([]));
+
+    let mut bad_excluded = base();
+    bad_excluded["excluded_parent_asset_field_types"] = json!(["DYNAMIC_SITELINK"]);
+    assert!(
+        refusal(&UPDATE_CAMPAIGN_VALIDATOR, &bad_excluded)
+            .contains("excluded_parent_asset_field_types")
+    );
+}
+
+#[test]
+fn validates_asset_link_list_and_update_arguments() {
+    let valid_list = json!({
+        "customer_id": "123-456-7890",
+        "level": "account",
+        "source": "AUTOMATICALLY_CREATED",
+        "field_type": "SITELINK",
+        "status": "ENABLED",
+        "limit": 50,
+    });
+    let parsed: Value = tool_input(&LIST_ASSET_LINKS_VALIDATOR, &valid_list).unwrap();
+    assert_eq!(parsed["source"], "AUTOMATICALLY_CREATED");
+    assert_eq!(parsed["field_type"], "SITELINK");
+
+    assert_eq!(
+        refusal(
+            &LIST_ASSET_LINKS_VALIDATOR,
+            &json!({ "customer_id": "1234567890", "source": "AUTO" })
+        ),
+        "source must be one of: ADVERTISER, AUTOMATICALLY_CREATED, ALL"
+    );
+    assert!(
+        refusal(
+            &LIST_ASSET_LINKS_VALIDATOR,
+            &json!({ "customer_id": "1234567890", "field_type": "DYNAMIC_SITELINK" })
+        )
+        .contains("field_type must be one of:")
+    );
+
+    let valid_update = json!({
+        "customer_id": "1234567890",
+        "level": "campaign",
+        "campaign_id": 111,
+        "asset_id": 501,
+        "field_type": "SITELINK",
+        "status": "PAUSED",
+    });
+    let parsed: Value = tool_input(&UPDATE_ASSET_LINK_VALIDATOR, &valid_update).unwrap();
+    assert_eq!(parsed["campaign_id"], "111");
+    assert_eq!(parsed["asset_id"], "501");
+
+    assert_eq!(
+        refusal(
+            &UPDATE_ASSET_LINK_VALIDATOR,
+            &json!({
+                "customer_id": "1234567890",
+                "level": "all",
+                "asset_id": "501",
+                "field_type": "SITELINK",
+                "status": "PAUSED",
+            })
+        ),
+        "level must be one of: account, campaign"
+    );
+    assert_eq!(
+        refusal(
+            &UPDATE_ASSET_LINK_VALIDATOR,
+            &json!({
+                "customer_id": "1234567890",
+                "level": "account",
+                "asset_id": "501",
+                "field_type": "SITELINK",
+                "status": "OPTED_OUT",
+            })
+        ),
+        "status must be one of: ENABLED, PAUSED, REMOVED"
     );
 }
