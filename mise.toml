@@ -7,13 +7,13 @@
 # crates/xtask/tests/container_image.rs fails until they agree.
 
 [tools]
-rust = { version = "1.99.1", profile = "minimal", components = "clippy,rustfmt" }
+rust = { version = "1.100.1", profile = "minimal", components = "clippy,rustfmt" }
 # Runs npm MCPs, and the tests that start a real Node.
-node = "26.13.0"
+node = "26.14.0"
 # The advisory check of the Security workflow, as the prebuilt binary of its
 # release: nothing is compiled. The repository releases several tools, each
 # under tags of its own.
-"github:rustsec/rustsec" = { version = "0.22.2", version_prefix = "cargo-audit/v", bin = "cargo-audit" }
+"github:rustsec/rustsec" = { version = "0.23.0", version_prefix = "cargo-audit/v", bin = "cargo-audit" }
 
 # The commands CI runs, with the same flags. Arguments after the task name go
 # to cargo: `mise run test -p mymcps-core`. The root manifest is a virtual

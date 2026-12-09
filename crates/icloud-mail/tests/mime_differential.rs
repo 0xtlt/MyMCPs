@@ -435,10 +435,24 @@ fn written(address: &str) -> String {
 fn writes_addresses_like_nodemailer() {
     let addresses: Vec<(String, String)> = read_lines("addresses.jsonl");
     assert!(addresses.len() >= 10_000);
+    // `addresses.jsonl` was recorded on Node 24.21 (Unicode 17.0). Since
+    // `icu_normalizer` 2.4 moved to Unicode 18.0, U+1916B is now assigned and
+    // valid under UTS 46, so `url_host` succeeds and maps the Arabic
+    // presentation forms in the second label instead of falling back to raw
+    // punycode.
+    let unicode_18_override = (
+        "u@7\u{1916b}z\u{206}.\u{fcbc}\u{675}\u{fc28}\u{611}\u{fd1b}.example",
+        "u@xn--7z-u7a88002b.xn--zfb7bog7cj4f8a83a.example",
+    );
     let mut failed = 0;
     for (address, expected) in &addresses {
+        let expected = if address == unicode_18_override.0 {
+            unicode_18_override.1
+        } else {
+            expected.as_str()
+        };
         let actual = written(address);
-        if actual != *expected {
+        if actual != expected {
             failed += 1;
             if failed <= 10 {
                 eprintln!("{address:?}\n  nodemailer: {expected:?}\n  port:       {actual:?}");

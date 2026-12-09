@@ -19,7 +19,7 @@ permissions:
 env:
   # The Rust toolchain of the project: the one the Dockerfile compiles the
   # image with (crates/xtask checks that they agree).
-  RUST_TOOLCHAIN: 1.99.1
+  RUST_TOOLCHAIN: 1.100.1
 
 jobs:
   # Compiles and packages the `mymcp` CLI binary with a read-only token and no
@@ -160,7 +160,7 @@ jobs:
           Compress-Archive -Path "target/$env:TARGET/release/mymcp.exe" -DestinationPath "dist/$asset" -Force
 
       - name: Upload packaged CLI artifact
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mymcp-${{ matrix.target }}
           path: dist/*
@@ -180,7 +180,7 @@ jobs:
       RELEASE_TAG: ${{ inputs.release_tag }}
     steps:
       - name: Download packaged CLI artifacts
-        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: mymcp-*
           merge-multiple: true
