@@ -2,6 +2,17 @@
 
 Notable project changes are recorded here in English. Sections are organized by UTC merge date, newest first.
 
+## 2026-12-09
+
+### Changed
+
+- **Image and toolchains**: updated to Rust 1.100.1 (was 1.99.1), Node.js 26.14.0 (was 26.13.0), Tailscale v1.106.4 (was v1.104.4), the latest Debian `trixie-slim` runtime digest, and `cargo-audit` 0.23.0 in `mise.toml`.
+- **Dependencies and CI**: updated Rust workspace dependencies (`fancy-regex` 0.21.0, `qrcode` 0.15.0, `tokio-tungstenite` 0.30.0, `prismsdk` 0.7.3, `http` 1.6.0, `rustls` 0.23.48, `icu_collator` 2.4.1, `icu_normalizer` 2.4.0, `ipnet` 2.12.3, `sha2` 0.11.3, `hyper` 1.13.1, `serde` 1.0.230, and latest compatible patches) and GitHub Actions (`actions/upload-artifact` v7.0.2, `actions/download-artifact` v8.0.2, `taiki-e/install-action` v2.90.17, `github/codeql-action` v4.39.5).
+
+### Fixed
+
+- **Dashboard**: placed dialogs and popovers now stay within the viewport when their content resizes (`prismsdk` 0.7.3).
+
 ## 2026-12-07
 
 ### Added

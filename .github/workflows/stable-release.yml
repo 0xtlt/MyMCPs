@@ -25,7 +25,7 @@ env:
   # The Rust toolchain of the project: the one the Dockerfile compiles the
   # image with (crates/xtask checks that they agree). Every job that runs
   # cargo installs it and makes it the default first.
-  RUST_TOOLCHAIN: 1.99.1
+  RUST_TOOLCHAIN: 1.100.1
 
 jobs:
   # Compiles and runs dependency code, so it only gets a read-only token and
@@ -59,7 +59,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-audit
           fallback: none

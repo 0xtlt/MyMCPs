@@ -29,7 +29,7 @@ Accounts, teams, and permissions work as they do in Coolify, with one difference
 
 ## Run locally
 
-You need a C compiler, and [mise](https://mise.jdx.dev/) with [rustup](https://rustup.rs/): `mise install` sets up the versions the releases are built with, listed in `mise.toml` (Rust 1.99.1, Node.js 26.13.0 for npm-based MCPs, and cargo-audit).
+You need a C compiler, and [mise](https://mise.jdx.dev/) with [rustup](https://rustup.rs/): `mise install` sets up the versions the releases are built with, listed in `mise.toml` (Rust 1.100.1, Node.js 26.14.0 for npm-based MCPs, and cargo-audit).
 
 ```bash
 mise install
@@ -37,7 +37,7 @@ cp .env.example .env
 mise run dev
 ```
 
-Without mise, use Rust 1.99.1 and, to run npm-based MCPs, Node.js 24 with its npm, and the cargo commands below.
+Without mise, use Rust 1.100.1 and, to run npm-based MCPs, Node.js 26 with its npm, and the cargo commands below.
 
 npm-based MCPs run in a sandbox that needs Linux: see [npm MCPs and their sandbox](#npm-mcps-and-their-sandbox). On macOS or Windows, set `NPM_SANDBOX=off` in `.env` to run them without one while you develop.
 
