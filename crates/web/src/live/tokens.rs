@@ -1829,7 +1829,7 @@ impl Render for TokensScreen {
         let mut content = div().flex_col().gap(24.).child(header);
         if let Some(error) = &self.error {
             content = content.child(banner(Tone::Critical, error.clone(), None));
-            return app_screen(&viewer, "/tokens", title, content);
+            return app_screen(&viewer, "/tokens", title, content, cx);
         }
         if let Some(created) = &self.created {
             content = content.child(created_banner(created));
@@ -1844,7 +1844,7 @@ impl Render for TokensScreen {
         content = content
             .child(gateway_card(self, cx))
             .child(token_list(self, cx));
-        app_screen(&viewer, "/tokens", title, content)
+        app_screen(&viewer, "/tokens", title, content, cx)
     }
 }
 

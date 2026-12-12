@@ -9,7 +9,10 @@ use axum::response::IntoResponse;
 use mymcps_core::models::{McpStatus, User};
 use prism::prelude::*;
 use prism::ui::{self, Theme};
-use prism::{ClickEvent, Color, Div, Handler, Menu, MenuItem, Params, adaptive, rgb, rgba, svg};
+use prism::{
+    BackEvent, ClickEvent, Color, Div, Edges, EntityId, Handler, Menu, MenuItem, Params, adaptive,
+    rgb, rgba, svg,
+};
 use serde_json::{Map, json};
 
 use crate::auth::{Auth, CurrentUser};
@@ -27,8 +30,20 @@ font-display:swap;src:url(\"{mono}\") format(\"woff2\")}";
 
 /// The few rules the screens need that a node style cannot say: the fixed
 /// layout of a table (`.table`: its fixed columns keep their width, the
-/// others share the rest and cut their text), and the header row of one.
-pub const APP_CSS: &str = ":is(#prism-root,body) [data-table] .prism-table{table-layout:fixed;border-collapse:separate;border-spacing:0}\
+/// others share the rest and cut their text), the header row of one, the
+/// navigation drawer of a narrow window (`.sidebar` as a popover in
+/// `app.css`: on the left edge, the full height, sliding in over a dim), and
+/// the Large controls of a narrow window.
+pub const APP_CSS: &str = "body dialog.prism-overlay-box:has([data-nav-drawer]){inset:0 auto 0 0;margin:0;width:min(280px,calc(100vw - 48px));max-width:none;height:auto;max-height:none;\
+overflow:hidden;background:#0b0f12;border-right:1px solid #252d33;box-shadow:0 0 2px rgb(11 15 18/20%),0 4px 8px rgb(11 15 18/6%),0 12px 24px rgb(11 15 18/8%),0 32px 64px rgb(11 15 18/12%);\
+animation:mm-drawer-in .18s cubic-bezier(.2,0,0,1)}\
+body dialog.prism-overlay-box:has([data-nav-drawer])::backdrop{background:rgb(11 15 18/55%);-webkit-backdrop-filter:none;backdrop-filter:none;animation:mm-fade-in .18s ease-out}\
+html:has(dialog[open] [data-nav-drawer]){overflow:hidden}\
+@keyframes mm-drawer-in{from{translate:-100% 0}}@keyframes mm-fade-in{from{opacity:0}}\
+@media (prefers-reduced-motion:reduce){body dialog.prism-overlay-box:has([data-nav-drawer]),body dialog.prism-overlay-box:has([data-nav-drawer])::backdrop{animation:none}}\
+@media not all and (min-width:768px){:is(#prism-root,body) [data-page-header]>:not(:first-child){min-height:44px}\
+:is(#prism-root,body) [data-section=decision]>[role]{flex:1 1 0;min-height:44px}}\
+:is(#prism-root,body) [data-table] .prism-table{table-layout:fixed;border-collapse:separate;border-spacing:0}\
 :is(#prism-root,body) [data-table] .prism-table th{height:40px;padding-top:0;padding-bottom:0;background:#fafbfb;border-bottom:1px solid #eceff1;white-space:nowrap;overflow:hidden}\
 :is(#prism-root,body) [data-table] .prism-table td{height:56px;overflow:hidden}\
 :is(#prism-root,body) [data-table] .prism-table :is(th,td):first-child{padding-left:20px}\
@@ -46,6 +61,8 @@ body .prism-menu [data-role=destructive]:is(:hover,:focus){background:#ffe8e6}\
 body .prism-menu [role=separator]{margin:4px -4px;background:#eceff1}\
 body .prism-menu .prism-menu-group{padding:6px 8px 2px;font-size:11px;line-height:16px;font-weight:500;color:#66727a;opacity:1}\
 @media (prefers-color-scheme:dark){:is(#prism-root,body) [data-panel]{box-shadow:inset 0 0 0 1px #252d33}\
+body dialog.prism-overlay-box:has([data-nav-drawer]){background:#050708;border-right-color:#1b2228}\
+body dialog.prism-overlay-box:has([data-nav-drawer])::backdrop{background:rgb(5 7 8/72%)}\
 :is(#prism-root,body) [data-table] .prism-table th{background:#171d22;border-bottom-color:#252d33}\
 body .prism-menu{background:#20272d;color:#f4f6f7;box-shadow:0 0 0 1px #2f3940,0 6px 12px rgb(0 0 0/30%)}\
 body .prism-menu [role^=menuitem]:is(:hover,:focus){background:#2f3940}\
@@ -464,14 +481,16 @@ pub fn empty_state(
 }
 
 /// The title of a page, the sentence under it, and its actions on the
-/// right (`.page-header`).
+/// right (`.page-header`). In a narrow window the actions go under the
+/// title, as wide as the page.
 pub fn page_header(title: impl Into<String>, subtitle: impl Into<String>) -> Div {
     div()
         .attr("data-page-header", "")
-        .flex_row()
-        .items_start()
-        .gap(24.)
+        .flex_col()
+        .items_stretch()
+        .gap(20.)
         .min_w(0.)
+        .at_width(MOBILE_WIDTH, |s| s.flex_row().items_start().gap(24.))
         .child(
             div()
                 .flex_col()
@@ -806,7 +825,99 @@ fn switch_team(viewer: &Viewer, team_id: i64) -> Handler<ClickEvent> {
     })
 }
 
-fn nav_item(current: &str, path: &str, icon_name: &str, label_: &str, count: Option<i64>) -> Div {
+/// Under this width, in CSS pixels, the navigation leaves the frame: a top
+/// bar takes its place and opens it as a drawer (the 48rem of `app.css`).
+pub const MOBILE_WIDTH: f32 = 768.;
+
+/// The navigation drawer of a narrow window, open over the screen whose
+/// menu button opened it: every other screen, the one a link of the drawer
+/// opens among them, shows it closed.
+#[derive(Default)]
+struct NavDrawer {
+    over: Option<EntityId>,
+}
+
+/// Opens the drawer over the screen `over`.
+fn open_drawer(over: EntityId) -> Handler<ClickEvent> {
+    Rc::new(move |_: &ClickEvent, cx: &mut App| {
+        cx.update_global(|drawer: &mut NavDrawer| drawer.over = Some(over))
+    })
+}
+
+/// Closes the drawer, if it is open.
+fn close_drawer(cx: &mut App) {
+    if cx
+        .try_global::<NavDrawer>()
+        .is_some_and(|drawer| drawer.over.is_some())
+    {
+        cx.update_global(|drawer: &mut NavDrawer| drawer.over = None);
+    }
+}
+
+/// What a click in the drawer does: close it, then what `handler` does.
+fn closing(handler: Handler<ClickEvent>) -> Handler<ClickEvent> {
+    Rc::new(move |event: &ClickEvent, cx: &mut App| {
+        close_drawer(cx);
+        handler(event, cx)
+    })
+}
+
+/// A navigation entry of the drawer: like [`nav_link_to`], once the drawer
+/// is closed.
+fn drawer_link_to(element: Div, path: &str) -> Div {
+    let target = path.to_string();
+    if is_screen(path) {
+        element
+            .link_root(path)
+            .on_click(Rc::new(move |_: &ClickEvent, cx: &mut App| {
+                close_drawer(cx);
+                cx.navigate_root(target.clone());
+            }))
+    } else {
+        element.link(path).on_click(closing(open(target)))
+    }
+}
+
+/// Where the navigation is drawn: in the frame of a wide window, or in the
+/// drawer of a narrow one, open over the screen it names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavPlace {
+    Frame,
+    Drawer(EntityId),
+}
+
+impl NavPlace {
+    fn link(self, element: Div, path: &str) -> Div {
+        match self {
+            NavPlace::Frame => nav_link_to(element, path),
+            NavPlace::Drawer(_) => drawer_link_to(element, path),
+        }
+    }
+
+    fn handler(self, handler: Handler<ClickEvent>) -> Handler<ClickEvent> {
+        match self {
+            NavPlace::Frame => handler,
+            NavPlace::Drawer(_) => closing(handler),
+        }
+    }
+
+    /// The height of an entry: taller in the drawer, under a finger.
+    fn row_height(self) -> f32 {
+        match self {
+            NavPlace::Frame => 32.,
+            NavPlace::Drawer(_) => 40.,
+        }
+    }
+}
+
+fn nav_item(
+    place: NavPlace,
+    current: &str,
+    path: &str,
+    icon_name: &str,
+    label_: &str,
+    count: Option<i64>,
+) -> Div {
     let selected = if path == "/" {
         current == "/"
     } else {
@@ -820,7 +931,7 @@ fn nav_item(current: &str, path: &str, icon_name: &str, label_: &str, count: Opt
         .flex_shrink_0()
         .gap(8.)
         .w_full()
-        .h(32.)
+        .h(place.row_height())
         .px(8.)
         .rounded(8.)
         .group()
@@ -882,7 +993,7 @@ fn nav_item(current: &str, path: &str, icon_name: &str, label_: &str, count: Opt
                     ),
             )
         });
-    nav_link_to(item, path)
+    place.link(item, path)
 }
 
 fn nav_section(title: &str) -> Div {
@@ -905,7 +1016,7 @@ fn nav_section(title: &str) -> Div {
 
 /// The team the person works in, and the menu that takes them to another
 /// of theirs or to the form that makes a new one.
-fn team_switcher(viewer: &Viewer) -> Option<Div> {
+fn team_switcher(viewer: &Viewer, place: NavPlace) -> Option<Div> {
     let team = viewer.team()?;
     let mut menu = Menu::titled("Teams");
     for membership in &viewer.page.teams {
@@ -914,12 +1025,12 @@ fn team_switcher(viewer: &Viewer) -> Option<Div> {
         menu = menu.item(if is_current {
             item
         } else {
-            item.on_select(switch_team(viewer, membership.team.id))
+            item.on_select(place.handler(switch_team(viewer, membership.team.id)))
         });
     }
     let menu = menu
         .separator()
-        .item(MenuItem::new("Create team").on_select(open("/teams/new")));
+        .item(MenuItem::new("Create team").on_select(place.handler(open("/teams/new"))));
     Some(
         div()
             .attr("data-team-switcher", team.team.id.to_string())
@@ -928,7 +1039,7 @@ fn team_switcher(viewer: &Viewer) -> Option<Div> {
             .flex_shrink_0()
             .gap(8.)
             .w_full()
-            .h(32.)
+            .h(place.row_height())
             .px(8.)
             .rounded(8.)
             .group()
@@ -957,30 +1068,31 @@ fn team_switcher(viewer: &Viewer) -> Option<Div> {
 }
 
 /// The logo and the wordmark on the dark frame, linking home.
-fn logo_on_frame() -> Div {
-    link_to(
-        div()
-            .attr("data-logo", "")
-            .flex_row()
-            .items_center()
-            .gap(10.)
-            .accessibility_label("MyMCPs home")
-            .child(
-                svg(crate::views::icon::logo_document("#fafbfb", "#395667"))
-                    .w(28.)
-                    .h(28.),
-            )
-            .child(
-                text("MyMCPs")
-                    .text_size(16.)
-                    .line_height(24.)
-                    .semibold()
-                    .nowrap()
-                    .text_color(color::on_frame_active())
-                    .accessibility_hidden(),
-            ),
-        "/",
-    )
+fn logo_on_frame(place: NavPlace) -> Div {
+    let logo = div()
+        .attr("data-logo", "")
+        .flex_row()
+        .items_center()
+        .gap(10.)
+        .accessibility_label("MyMCPs home")
+        .child(
+            svg(crate::views::icon::logo_document("#fafbfb", "#395667"))
+                .w(28.)
+                .h(28.),
+        )
+        .child(
+            text("MyMCPs")
+                .text_size(16.)
+                .line_height(24.)
+                .semibold()
+                .nowrap()
+                .text_color(color::on_frame_active())
+                .accessibility_hidden(),
+        );
+    match place {
+        NavPlace::Frame => link_to(logo, "/"),
+        NavPlace::Drawer(_) => drawer_link_to(logo, "/"),
+    }
 }
 
 fn gateway_card(viewer: &Viewer) -> Option<Div> {
@@ -1053,7 +1165,7 @@ fn gateway_card(viewer: &Viewer) -> Option<Div> {
     )
 }
 
-fn nav_user(viewer: &Viewer, user: &User) -> Div {
+fn nav_user(viewer: &Viewer, user: &User, place: NavPlace) -> Div {
     div()
         .attr("data-nav-user", "")
         .flex_row()
@@ -1123,16 +1235,20 @@ fn nav_user(viewer: &Viewer, user: &User) -> Div {
                         .text_color(color::icon_on_frame())
                         .group_hover(|s| s.text_color(color::on_frame_active())),
                 )
-                .on_click(log_out(viewer)),
+                .on_click(place.handler(log_out(viewer))),
         )
 }
 
 /// The navigation (`.sidebar`): the logo, the entries in a column that
 /// scrolls on its own when the window is short, then the gateway and who
-/// is signed in, always in view.
-fn sidebar(viewer: &Viewer, user: &User, current: &str) -> Div {
+/// is signed in, always in view. In the frame of a wide window, or in the
+/// drawer of a narrow one, with its close button.
+fn sidebar(viewer: &Viewer, user: &User, current: &str, place: NavPlace, safe: Edges) -> Div {
     let page = &viewer.page;
     let admin = viewer.is_admin();
+    let item = |path: &str, icon_name: &str, label_: &str, count: Option<i64>| {
+        nav_item(place, current, path, icon_name, label_, count)
+    };
     let nav = div()
         .attr("data-nav-list", "")
         .flex_col()
@@ -1140,29 +1256,18 @@ fn sidebar(viewer: &Viewer, user: &User, current: &str) -> Div {
         .pb(16.)
         .accessibility_role(prism::Role::Navigation)
         .accessibility_label("Main navigation")
-        .when_some(team_switcher(viewer), |nav, switcher| nav.child(switcher))
-        .child(nav_item(current, "/", "house", "Home", None))
-        .child(nav_section("Gateway"))
-        .child(nav_item(current, "/mcps", "plug", "MCPs", None))
-        .child(nav_item(
-            current,
-            "/tokens",
-            "key-round",
-            "Access tokens",
-            None,
-        ))
-        .when(admin, |nav| {
-            nav.child(nav_item(
-                current,
-                "/credentials",
-                "lock",
-                "Credentials",
-                None,
-            ))
-            .child(nav_item(current, "/tailnets", "network", "Tailnets", None))
+        .when_some(team_switcher(viewer, place), |nav, switcher| {
+            nav.child(switcher)
         })
-        .child(nav_item(
-            current,
+        .child(item("/", "house", "Home", None))
+        .child(nav_section("Gateway"))
+        .child(item("/mcps", "plug", "MCPs", None))
+        .child(item("/tokens", "key-round", "Access tokens", None))
+        .when(admin, |nav| {
+            nav.child(item("/credentials", "lock", "Credentials", None))
+                .child(item("/tailnets", "network", "Tailnets", None))
+        })
+        .child(item(
             "/approvals",
             "shield-check",
             "Approvals",
@@ -1170,65 +1275,216 @@ fn sidebar(viewer: &Viewer, user: &User, current: &str) -> Div {
         ))
         .when(admin, |nav| {
             nav.child(nav_section("Observability"))
-                .child(nav_item(current, "/logs", "scroll-text", "Logs", None))
-                .child(nav_item(
-                    current,
-                    "/analytics",
-                    "chart-column",
-                    "Analytics",
-                    None,
-                ))
+                .child(item("/logs", "scroll-text", "Logs", None))
+                .child(item("/analytics", "chart-column", "Analytics", None))
         })
         .child(nav_section("Instance"))
-        .child(nav_item(current, "/team", "users", "Team", None))
+        .child(item("/team", "users", "Team", None))
         .when(page.super_admin, |nav| {
-            nav.child(nav_item(current, "/users", "user", "Users", None))
+            nav.child(item("/users", "user", "Users", None))
         })
-        .child(nav_item(current, "/settings", "settings", "Settings", None));
+        .child(item("/settings", "settings", "Settings", None));
 
-    div()
+    let header = div()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_shrink_0()
+        .pl(8.)
+        .pb(12.)
+        .h(44.)
+        .child(logo_on_frame(place))
+        .when(matches!(place, NavPlace::Drawer(_)), |header| {
+            header.child(
+                frame_button("x", "Close navigation")
+                    .attr("data-action", "close-navigation")
+                    .on_click(Rc::new(|_: &ClickEvent, cx: &mut App| close_drawer(cx))),
+            )
+        });
+    let column = div()
         .attr("data-sidebar", "")
         .flex_col()
-        .w(248.)
         .flex_shrink_0()
         .h_full()
         .min_h(0.)
-        .pt(16.)
-        .px(8.)
-        .pb(8.)
+        .bg(color::frame());
+    match place {
+        NavPlace::Frame => column.w(248.).pt(16.).px(8.).pb(8.),
+        // The drawer reaches the edges of the window: its content keeps
+        // clear of what the system draws there.
+        NavPlace::Drawer(_) => column
+            .attr("data-nav-drawer", "")
+            .w_full()
+            .pt(12. + safe.top)
+            .pl(8. + safe.left)
+            .pr(8.)
+            .pb(8. + safe.bottom),
+    }
+    .child(header)
+    // The entries take the height left and scroll inside it: without
+    // `min_h(0)` a column keeps the height of its content and the
+    // footer pushes the list out of sight.
+    .child(scroll().flex_1().min_h(0.).child(nav))
+    .when_some(gateway_card(viewer), |sidebar, card| sidebar.child(card))
+    .child(nav_user(viewer, user, place))
+}
+
+/// A round 44px button on the dark frame (`.icon-button--on-frame
+/// .icon-button--lg`), named for screen readers by `label_`.
+fn frame_button(icon_name: &str, label_: impl Into<String>) -> Div {
+    div()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(44.)
+        .rounded(999.)
+        .group()
+        .hover(|s| s.bg(color::frame_selected()))
+        .cursor(prism::Cursor::Pointer)
+        .accessibility_role(prism::Role::Button)
+        .accessibility_label(label_.into())
+        .child(
+            icon(icon_name, 20.)
+                .text_color(color::icon_on_frame())
+                .group_hover(|s| s.text_color(color::on_frame_active())),
+        )
+}
+
+/// The approvals that wait, in the top bar: a shortcut to their page with
+/// their count, amber as what waits for the person (`.badge--warning`).
+fn approvals_shortcut(count: i64) -> Div {
+    let shown = if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    };
+    nav_link_to(
+        frame_button("shield-check", format!("Approvals, {count} waiting"))
+            .attr("data-topbar-approvals", count.to_string())
+            .child(
+                div()
+                    .absolute()
+                    .top(5.)
+                    .right(3.)
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .min_w(18.)
+                    .h(18.)
+                    .px(5.)
+                    .rounded(999.)
+                    .bg(rgb(0xf2a20c))
+                    .border(2.)
+                    .border_color(color::frame())
+                    .accessibility_hidden()
+                    .child(
+                        text(shown)
+                            .text_size(10.)
+                            .line_height(12.)
+                            .semibold()
+                            .tabular_nums()
+                            .nowrap()
+                            .text_color(rgb(0x0b0f12)),
+                    ),
+            ),
+        "/approvals",
+    )
+}
+
+/// Who is signed in, in the top bar: their initials, a link to the
+/// settings (`.topbar__account`).
+fn account_shortcut(user: &User) -> Div {
+    nav_link_to(
+        div()
+            .attr("data-topbar-account", "")
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .size(44.)
+            .rounded(999.)
+            .accessibility_label("Settings")
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .size(28.)
+                    .rounded(8.)
+                    .bg(color::frame_selected())
+                    .accessibility_hidden()
+                    .child(
+                        text(user.initials())
+                            .text_size(11.)
+                            .line_height(16.)
+                            .medium()
+                            .text_color(color::on_frame_active()),
+                    ),
+            ),
+        "/settings",
+    )
+}
+
+/// The bar of a narrow window in place of the sidebar (`.topbar`): the
+/// button that opens the navigation, the logo in the middle, then the
+/// approvals that wait and who is signed in.
+fn topbar(viewer: &Viewer, user: &User, over: EntityId, safe: Edges) -> Div {
+    let pending = viewer.page.pending_approvals;
+    let side = || div().flex_row().items_center().flex_1().min_w(0.).gap(4.);
+    div()
+        .attr("data-topbar", "")
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(8.)
+        .h(56. + safe.top)
+        .pt(safe.top)
+        .pl(6. + safe.left)
+        .pr(6. + safe.right)
         .bg(color::frame())
         .child(
-            div()
-                .flex_row()
-                .items_center()
-                .flex_shrink_0()
-                .pl(8.)
-                .pb(12.)
-                .h(44.)
-                .child(logo_on_frame()),
+            side().child(
+                frame_button("menu", "Open navigation")
+                    .attr("data-action", "open-navigation")
+                    .on_click(open_drawer(over)),
+            ),
         )
-        // The entries take the height left and scroll inside it: without
-        // `min_h(0)` a column keeps the height of its content and the
-        // footer pushes the list out of sight.
-        .child(scroll().flex_1().min_h(0.).child(nav))
-        .when_some(gateway_card(viewer), |sidebar, card| sidebar.child(card))
-        .child(nav_user(viewer, user))
+        .child(logo_on_frame(NavPlace::Frame))
+        .child(
+            side()
+                .justify_end()
+                .when(pending > 0, |side| side.child(approvals_shortcut(pending)))
+                .child(account_shortcut(user)),
+        )
 }
 
 /// A screen of a signed-in person: the navigation on the dark frame, and
 /// `content` in the rounded panel that scrolls, as `app_page` lays out the
-/// pages the server draws (`.app`, `.panel`, `.page`).
-pub fn app_screen(viewer: &Viewer, current: &str, title: &str, content: Div) -> prism::Screen {
+/// pages the server draws (`.app`, `.panel`, `.page`). Under
+/// [`MOBILE_WIDTH`] a top bar takes the place of the navigation and opens
+/// it as a drawer.
+pub fn app_screen<T: 'static>(
+    viewer: &Viewer,
+    current: &str,
+    title: &str,
+    content: Div,
+    cx: &Context<T>,
+) -> prism::Screen {
     let Some(user) = viewer.user() else {
         return screen(title.to_string()).child(div());
     };
+    let narrow = cx.viewport().0 < MOBILE_WIDTH;
+    let safe = cx.safe_area();
+    let me = cx.entity().id();
     let page = div()
         .attr("data-page-body", "")
         .flex_col()
-        .gap(24.)
+        .gap(20.)
         .w_full()
         .max_w(1280.)
         .mx_auto()
+        .at_width(MOBILE_WIDTH, |s| s.gap(24.))
         .when(!viewer.page.app_url_configured, |page| {
             page.child(banner(
                 Tone::Warning,
@@ -1243,30 +1499,57 @@ pub fn app_screen(viewer: &Viewer, current: &str, title: &str, content: Div) -> 
         .attr("data-panel", "")
         .flex_1()
         .min_w(0.)
-        .h_full()
+        .min_h(0.)
         .clip()
         .rounded(20.)
         .bg(color::canvas())
-        .child(scroll().size_full().child(div().p(32.).child(page)));
-    screen(title.to_string()).child(
-        div()
-            .attr(
-                "data-screen",
-                if current == "/" {
-                    "home"
-                } else {
-                    current.trim_start_matches('/')
-                },
+        .ml(8. + safe.left)
+        .mr(8. + safe.right)
+        .mb(8. + safe.bottom)
+        .at_width(MOBILE_WIDTH, |s| s.h_full().ml(0.).mr(0.).mb(0.))
+        .child(
+            scroll().size_full().child(
+                div()
+                    .px(16.)
+                    .py(24.)
+                    .at_width(MOBILE_WIDTH, |s| s.p(32.))
+                    .child(page),
+            ),
+        );
+    let frame = div()
+        .attr(
+            "data-screen",
+            if current == "/" {
+                "home"
+            } else {
+                current.trim_start_matches('/')
+            },
+        )
+        .flex_col()
+        .size_full()
+        .bg(color::frame())
+        .at_width(MOBILE_WIDTH, |s| s.flex_row().pt(8.).pr(8.).pb(8.));
+    let frame = if narrow {
+        let open = cx
+            .try_global::<NavDrawer>()
+            .is_some_and(|drawer| drawer.over == Some(me));
+        let place = NavPlace::Drawer(me);
+        frame
+            .child(topbar(viewer, user, me, safe))
+            .child(panel)
+            .child(
+                dialog(sidebar(viewer, user, current, place, safe))
+                    .bare()
+                    .backdrop(prism::Backdrop::Dim)
+                    .open(open)
+                    .on_dismiss(Rc::new(|_: &BackEvent, cx: &mut App| close_drawer(cx))),
             )
-            .flex_row()
-            .size_full()
-            .pt(8.)
-            .pr(8.)
-            .pb(8.)
-            .bg(color::frame())
-            .child(sidebar(viewer, user, current))
-            .child(panel),
-    )
+    } else {
+        frame
+            .child(sidebar(viewer, user, current, NavPlace::Frame, safe))
+            .child(panel)
+    };
+    screen(title.to_string()).child(frame)
 }
 
 /// The title of a column, as the pages write it (`.table th`).

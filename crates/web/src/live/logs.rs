@@ -13,9 +13,9 @@ use serde_json::{Map, Value, json};
 
 use crate::live::bridge::Viewer;
 use crate::live::chrome::{
-    Look, Tone, app_screen, badge, banner, card, card_header, cell_text, chip, code_block, color,
-    empty_state, icon_button, key_value, link_pill, live_switch, page_button, page_header, pill,
-    second, show_flashes, table_heading, value_text,
+    Look, MOBILE_WIDTH, Tone, app_screen, badge, banner, card, card_header, cell_text, chip,
+    code_block, color, empty_state, icon_button, key_value, link_pill, live_switch, page_button,
+    page_header, pill, second, show_flashes, table_heading, value_text,
 };
 use crate::live::viewer;
 use crate::routes::logs::{
@@ -724,6 +724,7 @@ impl Render for LogsScreen {
                 "/logs",
                 "Logs",
                 content.child(banner(Tone::Critical, error, None)),
+                cx,
             );
         };
         if logs.logging_off {
@@ -805,19 +806,27 @@ impl Render for LogsScreen {
                 .child(footer(self, &logs, cx))
         };
         content = content.child(match self.request.log_id {
-            // The list and the details of a call side by side.
+            // The list and the details of a call side by side. A narrow
+            // window has room for one column: the details come first.
             Some(_) => div()
                 .grid()
-                .grid_cols([
-                    prism::minmax(0., prism::fr(1.)),
-                    prism::GridTrack::from(440.),
-                ])
+                .cols(1)
+                .at_width(MOBILE_WIDTH, |s| {
+                    s.grid_cols([
+                        prism::minmax(0., prism::fr(1.)),
+                        prism::GridTrack::from(440.),
+                    ])
+                })
                 .items_start()
                 .gap(16.)
                 .child(list)
-                .child(details(logs.selected.as_ref(), &logs, cx)),
+                .child(
+                    details(logs.selected.as_ref(), &logs, cx)
+                        .order(-1)
+                        .at_width(MOBILE_WIDTH, |s| s.order(0)),
+                ),
             None => list,
         });
-        app_screen(&viewer, "/logs", "Logs", content)
+        app_screen(&viewer, "/logs", "Logs", content, cx)
     }
 }

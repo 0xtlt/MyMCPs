@@ -181,6 +181,13 @@ admins (`PageContext::super_admin`), whatever they are in the team: anyone else 
 On desktop the panel scrolls and the frame stays put; on mobile the document scrolls under a
 sticky top bar.
 
+Live screens follow the same switch: `app_screen` (`crates/web/src/live/chrome.rs`) reads the
+window width and, below `MOBILE_WIDTH` (768px), draws a 56px top bar (menu button, logo, pending
+approvals, account) over the panel and puts the navigation in a drawer: a modal dialog 280px
+wide that the backdrop, Escape and any navigation close. Grids of a live screen take one column
+by default and their desktop columns with `.at_width(MOBILE_WIDTH, |s| ...)`, so a phone never
+gets them side by side.
+
 Auth screens (sign in, sign up, authorize, onboarding, import of a backup, invite, errors
 without a session). The subtitle of the sign-in card and the footnote say whether registration
 is open (`PageContext::registration_open`); the sign-in card then has a tertiary

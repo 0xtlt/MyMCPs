@@ -16,8 +16,9 @@ use serde_json::{Map, Value};
 
 use crate::live::bridge::Viewer;
 use crate::live::chrome::{
-    Look, Tone, app_screen, badge, card, card_header, chip, color, empty_state, icon, link_pill,
-    link_to, mcp_status_badge, page_header, plain_badge, show_flashes, tile, token_state_badge,
+    Look, MOBILE_WIDTH, Tone, app_screen, badge, card, card_header, chip, color, empty_state, icon,
+    link_pill, link_to, mcp_status_badge, page_header, plain_badge, show_flashes, tile,
+    token_state_badge,
 };
 use crate::live::viewer;
 use crate::routes::analytics::resolve_time_zone;
@@ -296,11 +297,14 @@ fn kpi(label: &str, value: Option<String>, lead: Lead, footer: &str) -> Div {
 
 fn kpis(home: &Home) -> Div {
     let columns = if home.team.is_some() { 4 } else { 3 };
+    // A narrow window shows four figures two by two, three one under the
+    // other (`.grid--4.grid--keep-2`, `.grid--3`).
     let mut row = div()
         .attr("data-section", "kpis")
         .grid()
-        .grid_cols([prism::repeat(columns, prism::minmax(0., prism::fr(1.)))])
-        .gap(16.)
+        .cols(if columns == 4 { 2 } else { 1 })
+        .gap(12.)
+        .at_width(MOBILE_WIDTH, move |s| s.cols(columns).gap(16.))
         .child(kpi(
             "MCPs",
             Some(number(home.mcps.len() as i64)),
@@ -1085,7 +1089,7 @@ impl Render for HomeScreen {
         };
         let Some(home) = self.home.clone() else {
             let error = self.error.clone().unwrap_or_default();
-            return app_screen(&viewer, "/", "Home", div().child(text(error)));
+            return app_screen(&viewer, "/", "Home", div().child(text(error)), cx);
         };
         let empty = home.mcps.is_empty();
         let mut content = div().flex_col().gap(24.);
@@ -1124,12 +1128,16 @@ impl Render for HomeScreen {
             content = content.child(kpis(&home));
             content = content.child(match activity_card(&home) {
                 // The main card and a 360px column of side cards (`.overview`).
+                // In a narrow window the side cards go under it.
                 Some(activity) => div()
                     .grid()
-                    .grid_cols([
-                        prism::minmax(0., prism::fr(1.)),
-                        prism::GridTrack::from(360.),
-                    ])
+                    .cols(1)
+                    .at_width(MOBILE_WIDTH, |s| {
+                        s.grid_cols([
+                            prism::minmax(0., prism::fr(1.)),
+                            prism::GridTrack::from(360.),
+                        ])
+                    })
                     .items_start()
                     .gap(16.)
                     .child(activity)
@@ -1143,14 +1151,15 @@ impl Render for HomeScreen {
                     ),
                 None => div()
                     .grid()
-                    .grid_cols([prism::repeat(2, prism::minmax(0., prism::fr(1.)))])
+                    .cols(1)
+                    .at_width(MOBILE_WIDTH, |s| s.cols(2))
                     .items_start()
                     .gap(16.)
                     .child(mcps_card(&home))
                     .child(tokens_card(&home)),
             });
         }
-        app_screen(&viewer, "/", "Home", content)
+        app_screen(&viewer, "/", "Home", content, cx)
     }
 }
 

@@ -31,8 +31,8 @@ use crate::auth::{CurrentTeam, CurrentUser};
 use crate::input::{Input, normalize_body};
 use crate::live::bridge::{Answer, Viewer};
 use crate::live::chrome::{
-    Look, Tone, app_screen, badge, banner, card, color, empty_state, icon, icon_button, link_to,
-    mcp_status_badge, page_header, pill, plain_badge, switch, tile,
+    Look, MOBILE_WIDTH, Tone, app_screen, badge, banner, card, color, empty_state, icon,
+    icon_button, link_to, mcp_status_badge, page_header, pill, plain_badge, switch, tile,
 };
 use crate::live::flashes;
 use crate::live::kit::{self, Need, Refusal};
@@ -871,14 +871,13 @@ pub(crate) fn secret_box(
         )
 }
 
-/// Two fields side by side, each taking half.
+/// Two fields side by side, each taking half; one under the other in a
+/// narrow window (`.grid--2`).
 pub(crate) fn pair(left: Div, right: Div) -> Div {
     div()
         .grid()
-        .grid_cols([
-            prism::minmax(0., prism::fr(1.)),
-            prism::minmax(0., prism::fr(1.)),
-        ])
+        .cols(1)
+        .at_width(MOBILE_WIDTH, |s| s.cols(2))
         .items_start()
         .gap(16.)
         .child(left)
@@ -985,16 +984,15 @@ pub(crate) fn option_card(
         .on_click(on_click)
 }
 
-/// A row of option cards, each taking an equal share.
+/// A row of option cards, each taking an equal share; one under the other
+/// in a narrow window, where two of them do not fit (`.option-cards`).
 pub(crate) fn option_cards(cards: Vec<Div>) -> Div {
-    let tracks: Vec<prism::GridTrack> = cards
-        .iter()
-        .map(|_| prism::minmax(0., prism::fr(1.)))
-        .collect();
+    let columns = u16::try_from(cards.len()).unwrap_or(u16::MAX);
     let mut row = div()
         .accessibility_role(prism::Role::RadioGroup)
         .grid()
-        .grid_cols(tracks)
+        .cols(1)
+        .at_width(MOBILE_WIDTH, move |s| s.cols(columns))
         .gap(8.);
     for card in cards {
         row = row.child(card);
@@ -1316,11 +1314,8 @@ impl McpFormScreen {
                 let mut grid = div()
                     .attr("data-section", "templates")
                     .grid()
-                    .grid_cols([
-                        prism::minmax(0., prism::fr(1.)),
-                        prism::minmax(0., prism::fr(1.)),
-                        prism::minmax(0., prism::fr(1.)),
-                    ])
+                    .cols(1)
+                    .at_width(MOBILE_WIDTH, |s| s.cols(3))
                     .gap(16.);
                 for template in templates {
                     grid = grid.child(template_card(template, cx));
@@ -2268,7 +2263,7 @@ impl Render for McpFormScreen {
                         .flex_row()
                         .child(link_to(pill("Back to MCPs", Look::Secondary, None), &list)),
                 );
-            return app_screen(&viewer, "/mcps", "MCPs", content);
+            return app_screen(&viewer, "/mcps", "MCPs", content, cx);
         }
         match self.mode.clone() {
             Mode::Gallery => {
@@ -2296,7 +2291,7 @@ impl Render for McpFormScreen {
                             .child(header),
                     )
                     .child(self.gallery(cx));
-                app_screen(&viewer, "/mcps", "Add an MCP", content)
+                app_screen(&viewer, "/mcps", "Add an MCP", content, cx)
             }
             Mode::Create(template) => {
                 let values = &self.form.values;
@@ -2335,7 +2330,7 @@ impl Render for McpFormScreen {
                             .child(header),
                     )
                     .child(self.form_card(cx));
-                app_screen(&viewer, "/mcps", &title, content)
+                app_screen(&viewer, "/mcps", &title, content, cx)
             }
             Mode::Edit(mcp) => {
                 let title = format!("Edit {}", mcp.name);
@@ -2386,7 +2381,7 @@ impl Render for McpFormScreen {
                             .child(header),
                     )
                     .child(self.form_card(cx));
-                app_screen(&viewer, "/mcps", &title, content)
+                app_screen(&viewer, "/mcps", &title, content, cx)
             }
         }
     }
