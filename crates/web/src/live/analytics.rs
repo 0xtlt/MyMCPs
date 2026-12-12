@@ -14,9 +14,9 @@ use serde_json::{Map, Value};
 
 use crate::live::bridge::Viewer;
 use crate::live::chrome::{
-    Look, Tone, app_screen, banner, card, card_header, cell_text, chip, color, empty_state, field,
-    icon_button, input_box, kpi_card, link_pill, live_switch, page_header, pill, show_flashes,
-    table_heading,
+    Look, MOBILE_WIDTH, Tone, app_screen, banner, card, card_header, cell_text, chip, color,
+    empty_state, field, icon_button, input_box, kpi_card, link_pill, live_switch, page_header,
+    pill, show_flashes, table_heading,
 };
 use crate::live::viewer;
 use crate::routes::analytics::{
@@ -321,7 +321,8 @@ fn custom_form(
     let invalid = error.is_some();
     let grid = div()
         .grid()
-        .grid_cols([prism::repeat(4, prism::minmax(0., prism::fr(1.)))])
+        .cols(2)
+        .at_width(MOBILE_WIDTH, |s| s.cols(4))
         .gap(12.)
         .child(input(
             "startDate",
@@ -423,8 +424,10 @@ fn kpis(analytics: &Analytics) -> Div {
     div()
         .attr("data-section", "kpis")
         .grid()
-        .grid_cols([prism::repeat(4, prism::minmax(0., prism::fr(1.)))])
-        .gap(16.)
+        // Two by two in a narrow window (`.grid--4.grid--keep-2`).
+        .cols(2)
+        .gap(12.)
+        .at_width(MOBILE_WIDTH, |s| s.cols(4).gap(16.))
         .child(kpi_card("Tool calls", Some(number(metrics.total))))
         .child(kpi_card(
             "Success rate",
@@ -578,6 +581,7 @@ impl Render for AnalyticsScreen {
                 "/analytics",
                 "Analytics",
                 content.child(banner(Tone::Critical, error, None)),
+                cx,
             );
         };
         if analytics.logging_off {
@@ -616,7 +620,8 @@ impl Render for AnalyticsScreen {
                 div()
                     .attr("data-section", "rankings")
                     .grid()
-                    .grid_cols([prism::repeat(3, prism::minmax(0., prism::fr(1.)))])
+                    .cols(1)
+                    .at_width(MOBILE_WIDTH, |s| s.cols(3))
                     .items_start()
                     .gap(16.)
                     .child(ranking("top-mcps", "Top MCPs", &analytics.top_mcps, false))
@@ -634,6 +639,6 @@ impl Render for AnalyticsScreen {
                     )),
             );
         }
-        app_screen(&viewer, "/analytics", "Analytics", content)
+        app_screen(&viewer, "/analytics", "Analytics", content, cx)
     }
 }

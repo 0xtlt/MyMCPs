@@ -948,7 +948,7 @@ impl Render for TailnetsScreen {
             content = content.child(banner(Tone::Critical, error.clone(), None));
         }
         if denied {
-            return app_screen(&viewer, "/tailnets", title, content);
+            return app_screen(&viewer, "/tailnets", title, content, cx);
         }
         if !self.tailnets.enabled {
             content = content.child(off_banner());
@@ -966,7 +966,7 @@ impl Render for TailnetsScreen {
         } else {
             tailnets_table(self, cx)
         });
-        app_screen(&viewer, "/tailnets", title, content)
+        app_screen(&viewer, "/tailnets", title, content, cx)
     }
 }
 

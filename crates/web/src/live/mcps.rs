@@ -21,9 +21,9 @@ use crate::auth::{Auth, CurrentTeam};
 use crate::input::Input;
 use crate::live::bridge::{Answer, Viewer};
 use crate::live::chrome::{
-    Look, Tone, app_screen, badge, banner, card, cell_text, chip, color, empty_state, icon,
-    icon_button, link_pill, mcp_status_badge, open, page_header, pill, plain_badge, show_flashes,
-    switch, table_heading as heading, tile,
+    Look, MOBILE_WIDTH, Tone, app_screen, badge, banner, card, cell_text, chip, color, empty_state,
+    icon, icon_button, link_pill, mcp_status_badge, open, page_header, pill, plain_badge,
+    show_flashes, switch, table_heading as heading, tile,
 };
 use crate::live::viewer;
 use crate::mcp_view::{McpView, NO_APP_URL, ROWS_PER_PAGE, auth_display, href};
@@ -759,6 +759,7 @@ impl Render for McpsScreen {
                 "/mcps",
                 "MCPs",
                 div().child(banner(Tone::Critical, error, None)),
+                cx,
             );
         };
         let admin = viewer.is_admin();
@@ -801,7 +802,7 @@ impl Render for McpsScreen {
                     ))
                 }),
             );
-            return app_screen(&viewer, "/mcps", "MCPs", content.child(empty));
+            return app_screen(&viewer, "/mcps", "MCPs", content.child(empty), cx);
         }
 
         let matching = registry.matching(&self.query);
@@ -840,12 +841,16 @@ impl Render for McpsScreen {
                         ),
                     ),
                 ),
+                cx,
             );
         }
 
+        // A narrow window scrolls the table rather than cut the names and
+        // endpoints down to a letter.
+        let narrow = cx.viewport().0 < MOBILE_WIDTH;
         let mut table = table()
             .w_full()
-            .min_w(680.)
+            .min_w(if narrow { 880. } else { 680. })
             .cell_padding(10., 8.)
             .separators()
             .separator_color(color::border_secondary())
@@ -948,6 +953,6 @@ impl Render for McpsScreen {
                 .child(scroll_x().child(div().attr("data-table", "mcps").w_full().child(table)))
                 .child(footer),
         );
-        app_screen(&viewer, "/mcps", "MCPs", content)
+        app_screen(&viewer, "/mcps", "MCPs", content, cx)
     }
 }

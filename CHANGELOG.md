@@ -2,6 +2,12 @@
 
 Notable project changes are recorded here in English. Sections are organized by UTC merge date, newest first.
 
+## 2026-12-12
+
+### Fixed
+
+- **Dashboard**: the live pages now fit a phone screen. Under 768px wide, a compact top bar (menu, logo, pending approvals, account) replaces the sidebar, which opens as a navigation drawer that the backdrop, Escape or any navigation closes. The team switcher of the drawer lists the teams and "Create team" inside the drawer. Approvals become a list, grids and forms stack in one column, and log details show above the list. The desktop layout is unchanged.
+
 ## 2026-12-09
 
 ### Changed

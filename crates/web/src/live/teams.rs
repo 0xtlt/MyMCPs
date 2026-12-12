@@ -1099,6 +1099,7 @@ impl Render for TeamScreen {
                 self.path,
                 "Team",
                 div().child(banner(Tone::Critical, error, None)),
+                cx,
             );
         };
         let role = data.membership.role;
@@ -1151,7 +1152,7 @@ impl Render for TeamScreen {
         let open = overlay.is_some();
         let close = cx.listener(|this, _, _| this.close());
         content = content.child(modal(cx, overlay.unwrap_or_else(div), open, close));
-        app_screen(&viewer, self.path, "Team", content)
+        app_screen(&viewer, self.path, "Team", content, cx)
     }
 }
 
@@ -1454,6 +1455,7 @@ impl Render for UsersScreen {
                 "/users",
                 "Users",
                 div().child(banner(Tone::Critical, error, None)),
+                cx,
             );
         };
         let me = viewer.user().map_or(0, |user| user.id);
@@ -1578,7 +1580,7 @@ impl Render for UsersScreen {
             .child(header)
             .child(table_card("users", "Accounts", subtitle, table))
             .child(modal(cx, overlay.unwrap_or_else(div), open, close));
-        app_screen(&viewer, "/users", "Users", content)
+        app_screen(&viewer, "/users", "Users", content, cx)
     }
 }
 

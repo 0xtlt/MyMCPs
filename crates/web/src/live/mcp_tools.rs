@@ -560,7 +560,7 @@ impl Render for ToolsScreen {
                 self.error.clone().unwrap_or_else(|| NOT_FOUND.into()),
                 None,
             ));
-            return app_screen(&viewer, "/mcps", &title, content);
+            return app_screen(&viewer, "/mcps", &title, content, cx);
         };
         content = content.child(banners(&page));
         if page.tools.is_empty() {
@@ -583,12 +583,12 @@ impl Render for ToolsScreen {
                     )),
                 ),
             );
-            return app_screen(&viewer, "/mcps", &title, content);
+            return app_screen(&viewer, "/mcps", &title, content, cx);
         }
         content = content
             .child(self.toolbar(cx))
             .child(self.tools_card(&page, cx));
-        app_screen(&viewer, "/mcps", &title, content)
+        app_screen(&viewer, "/mcps", &title, content, cx)
     }
 }
 

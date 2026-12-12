@@ -18,8 +18,8 @@ use crate::auth::{Auth, CurrentUser};
 use crate::input::Input;
 use crate::live::bridge::{Answer, Viewer};
 use crate::live::chrome::{
-    Look, Tone, app_screen, banner, card, card_header, cell_text, color, empty_state, field,
-    icon_button, input_box, page_header, pill, show_flashes, table_heading, tile,
+    Look, MOBILE_WIDTH, Tone, app_screen, banner, card, card_header, cell_text, color, empty_state,
+    field, icon_button, input_box, page_header, pill, show_flashes, table_heading, tile,
 };
 use crate::live::viewer;
 use crate::mcp_view::PublicApp;
@@ -731,7 +731,7 @@ impl Render for CredentialsScreen {
             content = content.child(banner(Tone::Critical, error.clone(), None));
         }
         if denied {
-            return app_screen(&viewer, "/credentials", title, content);
+            return app_screen(&viewer, "/credentials", title, content, cx);
         }
         let list = if self.rows.is_empty() {
             card().attr("data-section", "credentials").child(
@@ -753,18 +753,26 @@ impl Render for CredentialsScreen {
         };
         content = content.child(match self.form.clone() {
             // The list and the form side by side; the form keeps its width.
+            // A narrow window has room for one column: the form comes first.
             Some(form) => div()
                 .grid()
-                .grid_cols([
-                    prism::minmax(0., prism::fr(1.)),
-                    prism::GridTrack::from(400.),
-                ])
+                .cols(1)
+                .at_width(MOBILE_WIDTH, |s| {
+                    s.grid_cols([
+                        prism::minmax(0., prism::fr(1.)),
+                        prism::GridTrack::from(400.),
+                    ])
+                })
                 .items_start()
                 .gap(16.)
                 .child(list)
-                .child(form_panel(&form, self.redirect_uri.as_deref(), cx)),
+                .child(
+                    form_panel(&form, self.redirect_uri.as_deref(), cx)
+                        .order(-1)
+                        .at_width(MOBILE_WIDTH, |s| s.order(0)),
+                ),
             None => list,
         });
-        app_screen(&viewer, "/credentials", title, content)
+        app_screen(&viewer, "/credentials", title, content, cx)
     }
 }

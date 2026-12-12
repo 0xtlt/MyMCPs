@@ -1359,6 +1359,7 @@ impl Render for SettingsScreen {
                 "/settings",
                 "Settings",
                 div().child(banner(Tone::Critical, error, None)),
+                cx,
             );
         };
         let mut content = div().flex_col().gap(32.).child(page_header(
@@ -1378,7 +1379,7 @@ impl Render for SettingsScreen {
         let open = overlay.is_some();
         let close = cx.listener(|this, _, _| this.close());
         content = content.child(modal(cx, overlay.unwrap_or_else(div), open, close));
-        app_screen(&viewer, "/settings", "Settings", content)
+        app_screen(&viewer, "/settings", "Settings", content, cx)
     }
 }
 

@@ -21,9 +21,9 @@ use crate::auth::Auth;
 use crate::input::Input;
 use crate::live::bridge::{Answer, Viewer};
 use crate::live::chrome::{
-    Look, Tone, app_screen, badge, banner, card, card_header, cell_text, code_block, color,
-    empty_state, icon, icon_button, key_value, link_pill, link_to, minute, open, page_header, pill,
-    second, show_flashes, table_heading, tile, value_text,
+    Look, MOBILE_WIDTH, Tone, app_screen, badge, banner, card, card_header, cell_text, code_block,
+    color, empty_state, icon, icon_button, key_value, link_pill, link_to, minute, open,
+    page_header, pill, second, show_flashes, table_heading, tile, value_text,
 };
 use crate::live::viewer;
 use crate::routes::analytics::Zone;
@@ -343,25 +343,15 @@ fn call_cell(approval: &ApprovalView) -> Div {
         )
 }
 
-fn approval_row(
+/// What a row offers: the page of the request, and the menu that decides it
+/// while it waits.
+fn row_actions(
     approval: &ApprovalView,
     listing: Listing,
     viewer: &Viewer,
     screen: &ApprovalsScreen,
-    zone: Zone,
     cx: &mut Context<ApprovalsScreen>,
-) -> prism::TableRow {
-    let until = match (listing, approval.state) {
-        (Listing::Past, ApprovalState::Denied | ApprovalState::Used) => {
-            cell_text("—").text_color(color::text_tertiary())
-        }
-        _ => time_text(approval.expires_at, zone, false)
-            .w_full()
-            .text_size(13.)
-            .line_height(20.)
-            .truncate()
-            .text_color(color::text_secondary()),
-    };
+) -> Div {
     let review = link_pill(
         if listing == Listing::Waiting {
             "Review"
@@ -417,6 +407,37 @@ fn approval_row(
                 .on_click_menu(menu),
         );
     }
+    actions
+}
+
+/// Whether a request of `listing` has a time it waits or expires until: a
+/// request denied or run has none.
+fn has_until(approval: &ApprovalView, listing: Listing) -> bool {
+    !matches!(
+        (listing, approval.state),
+        (Listing::Past, ApprovalState::Denied | ApprovalState::Used)
+    )
+}
+
+fn approval_row(
+    approval: &ApprovalView,
+    listing: Listing,
+    viewer: &Viewer,
+    screen: &ApprovalsScreen,
+    zone: Zone,
+    cx: &mut Context<ApprovalsScreen>,
+) -> prism::TableRow {
+    let until = if has_until(approval, listing) {
+        time_text(approval.expires_at, zone, false)
+            .w_full()
+            .text_size(13.)
+            .line_height(20.)
+            .truncate()
+            .text_color(color::text_secondary())
+    } else {
+        cell_text("—").text_color(color::text_tertiary())
+    };
+    let actions = row_actions(approval, listing, viewer, screen, cx);
     prism::row()
         .key(approval.id.clone())
         .child(cell(
@@ -433,6 +454,69 @@ fn approval_row(
         .child(cell(until))
         .child(cell(div().flex_row().child(state_badge(approval.state))))
         .child(cell(actions))
+}
+
+/// A request in the list of a narrow window, where the columns of the table
+/// do not fit: the call, when it was asked and until when it waits, then its
+/// status and its actions.
+fn approval_item(
+    approval: &ApprovalView,
+    listing: Listing,
+    viewer: &Viewer,
+    screen: &ApprovalsScreen,
+    zone: Zone,
+    cx: &mut Context<ApprovalsScreen>,
+) -> Div {
+    let until_label = if listing == Listing::Waiting {
+        "Waits until"
+    } else {
+        "Expires"
+    };
+    let mut times = div()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x(8.)
+        .min_w(0.)
+        .child(times_text(format!(
+            "Asked {}",
+            minute(approval.created_at, zone)
+        )));
+    if has_until(approval, listing) {
+        times = times.child(times_text(format!(
+            "{until_label} {}",
+            minute(approval.expires_at, zone)
+        )));
+    }
+    div()
+        .key(approval.id.clone())
+        .attr("data-approval-item", approval.id.clone())
+        .flex_col()
+        .gap(10.)
+        .min_w(0.)
+        .px(20.)
+        .py(14.)
+        .child(call_cell(approval).attr("data-approval", approval.id.clone()))
+        .child(times)
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(8.)
+                .min_w(0.)
+                .child(state_badge(approval.state))
+                .child(row_actions(approval, listing, viewer, screen, cx)),
+        )
+}
+
+/// A time of an [`approval_item`], under its call.
+fn times_text(value: String) -> prism::Text {
+    text(value)
+        .text_size(12.)
+        .line_height(16.)
+        .tabular_nums()
+        .text_color(color::text_secondary())
 }
 
 fn listing_card(
@@ -452,6 +536,19 @@ fn listing_card(
         ));
     }
     let zone = viewer.zone();
+    // The table needs 760 points: a narrow window lists the requests.
+    if cx.viewport().0 < MOBILE_WIDTH {
+        let mut list = div().attr("data-list", listing.id()).flex_col();
+        for (index, approval) in requests.iter().enumerate() {
+            let item = approval_item(approval, listing, viewer, screen, zone, cx);
+            list = list.child(if index == 0 {
+                item
+            } else {
+                item.border_top(1., color::border_secondary())
+            });
+        }
+        return card.child(list);
+    }
     let mut table = table()
         .w_full()
         .min_w(760.)
@@ -493,7 +590,7 @@ impl Render for ApprovalsScreen {
         if !past.is_empty() {
             content = content.child(listing_card(Listing::Past, &past, &viewer, self, cx));
         }
-        app_screen(&viewer, "/approvals", "Approvals", content)
+        app_screen(&viewer, "/approvals", "Approvals", content, cx)
     }
 }
 
@@ -778,7 +875,10 @@ fn request_facts(approval: &ApprovalView, zone: Zone) -> Div {
     let mut facts = div()
         .attr("data-section", "request")
         .grid()
-        .grid_cols([prism::repeat(2, prism::minmax(0., prism::fr(1.)))])
+        // One fact under the other in a narrow window: two by two, values
+        // such as tool names break in the middle.
+        .cols(1)
+        .at_width(MOBILE_WIDTH, |s| s.cols(2))
         .gap(16.)
         .child(key_value(
             "MCP",
@@ -868,7 +968,7 @@ impl Render for ApprovalScreen {
                     Look::Secondary,
                     None,
                 )));
-            return app_screen(&viewer, "/approvals", "Approval request", content);
+            return app_screen(&viewer, "/approvals", "Approval request", content, cx);
         };
         let zone = viewer.zone();
         let approval = &detail.approval;
@@ -981,6 +1081,6 @@ impl Render for ApprovalScreen {
             );
         }
         content = content.child(request_card);
-        app_screen(&viewer, "/approvals", "Approval request", content)
+        app_screen(&viewer, "/approvals", "Approval request", content, cx)
     }
 }

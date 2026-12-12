@@ -314,7 +314,7 @@ impl Render for SetupScreen {
         };
         let path = "/settings/two-factor";
         let Some(secret) = self.secret.clone() else {
-            return app_screen(&viewer, path, "Authenticator app", div());
+            return app_screen(&viewer, path, "Authenticator app", div(), cx);
         };
         let account = viewer
             .user()
@@ -428,7 +428,7 @@ impl Render for SetupScreen {
                     .child(body)
                     .child(footer),
             );
-        app_screen(&viewer, path, "Authenticator app", content)
+        app_screen(&viewer, path, "Authenticator app", content, cx)
     }
 }
 
@@ -659,6 +659,7 @@ impl Render for RecoveryCodesScreen {
                 .max_w(720.)
                 .child(header)
                 .child(section),
+            cx,
         )
     }
 }
