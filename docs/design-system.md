@@ -184,7 +184,9 @@ sticky top bar.
 Live screens follow the same switch: `app_screen` (`crates/web/src/live/chrome.rs`) reads the
 window width and, below `MOBILE_WIDTH` (768px), draws a 56px top bar (menu button, logo, pending
 approvals, account) over the panel and puts the navigation in a drawer: a modal dialog 280px
-wide that the backdrop, Escape and any navigation close. Grids of a live screen take one column
+wide that the backdrop, Escape and any navigation close. A `Menu` opens beneath that modal
+dialog, out of reach: in the drawer the team switcher unfolds the teams and "Create team" in the
+drawer itself. Grids of a live screen take one column
 by default and their desktop columns with `.at_width(MOBILE_WIDTH, |s| ...)`, so a phone never
 gets them side by side.
 

@@ -1003,6 +1003,47 @@ async fn lists_what_waits_apart_from_what_was_decided() {
     assert!(screens::text(waiting).starts_with("Waiting for a decision 1 request "));
 }
 
+/// On a phone the table does not fit: each request is an item of a list,
+/// under the top bar that replaces the sidebar.
+#[tokio::test]
+async fn lists_the_requests_of_a_phone_one_under_the_other() {
+    let gateway = crm_gateway().await;
+    let admin = create_admin(&gateway).await;
+    let request = waiting_request(&gateway, admin.id).await;
+
+    let html = gateway
+        .get("/approvals")
+        .login_as(&admin)
+        .cookie("prism_vw", "390x844")
+        .send()
+        .await
+        .text();
+
+    let waiting = screens::element(&html, "data-section", "waiting");
+    assert!(screens::find(waiting, "data-table", "waiting").is_none());
+    let item = screens::element(waiting, "data-approval-item", &request.public_id);
+    assert!(item.contains(&format!("href=\"{}\"", page_of(&request))));
+    assert!(screens::text(item).contains("Asked "));
+    assert!(screens::text(item).contains("Waits until "));
+    // The top bar's shortcut to the requests that wait is a link.
+    let shortcut = screens::element(&html, "data-topbar-approvals", "1");
+    assert!(shortcut.starts_with("<a "), "{shortcut}");
+    assert!(!shortcut.contains("role=\"button\""), "{shortcut}");
+    assert!(screens::find(&html, "data-sidebar", "").is_none());
+
+    // A wide window keeps the table.
+    let html = gateway
+        .get("/approvals")
+        .login_as(&admin)
+        .cookie("prism_vw", "1280x800")
+        .send()
+        .await
+        .text();
+    let waiting = screens::element(&html, "data-section", "waiting");
+    assert!(screens::find(waiting, "data-table", "waiting").is_some());
+    assert!(screens::find(waiting, "data-approval-item", &request.public_id).is_none());
+}
+
 #[tokio::test]
 async fn shows_an_empty_list_until_a_call_asks() {
     let gateway = crm_gateway().await;

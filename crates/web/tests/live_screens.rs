@@ -15,6 +15,7 @@ use mymcps_web::input::Input;
 use mymcps_web::session::{SESSION_COOKIE, Session};
 use mymcps_web::testing::factories::{
     create_admin, create_invite, create_mcp, create_member, create_member_with, create_super_admin,
+    create_team, join_team,
 };
 use mymcps_web::testing::screens::{attribute, element, is_live, text};
 use mymcps_web::testing::{TestApp, session_for};
@@ -275,10 +276,21 @@ async fn open_socket(
     user: &mymcps_core::models::User,
     path: &str,
 ) -> Socket {
+    open_socket_sized(app, address, user, path, (1440, 900)).await
+}
+
+/// [`open_socket`] from a window of `width` × `height` CSS pixels.
+async fn open_socket_sized(
+    app: &TestApp,
+    address: std::net::SocketAddr,
+    user: &mymcps_core::models::User,
+    path: &str,
+    (width, height): (u32, u32),
+) -> Socket {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     let path: String = url::form_urlencoded::byte_serialize(path.as_bytes()).collect();
-    let mut request = format!("ws://{address}/ws?path={path}&tz=0&w=1440&h=900&dpr=1")
+    let mut request = format!("ws://{address}/ws?path={path}&tz=0&w={width}&h={height}&dpr=1")
         .into_client_request()
         .unwrap();
     let headers = request.headers_mut();
@@ -368,6 +380,72 @@ fn operations(said: &str) -> Vec<serde_json::Value> {
         .filter_map(Result::ok)
         .flat_map(|frame| frame["p"].as_array().cloned().unwrap_or_default())
         .collect()
+}
+
+/// Whether the session popped a menu up over the page.
+fn pops_a_menu_up(said: &str) -> bool {
+    operations(said).iter().any(|op| op["op"] == "popup")
+}
+
+/// A phone's drawer is a modal dialog, above everything else: a menu would
+/// open beneath it, out of reach. The team switcher of the drawer unfolds
+/// the teams in the drawer itself, and a choice works from there.
+#[tokio::test]
+async fn the_drawer_of_a_phone_lists_the_teams_in_itself() {
+    let app = TestApp::new().await;
+    let member = create_member(&app).await;
+    let research = create_team(&app, "Research").await;
+    join_team(&app, research.id, &member, TeamRole::Member).await;
+    let address = app.listen().await;
+
+    // A wide window: the sidebar's switcher pops its menu up, as it did.
+    let mut socket = open_socket(&app, address, &member, "/").await;
+    let said = read_until_quiet(&mut socket).await;
+    let switcher = node_with_attribute(&said, "data-team-switcher", "1");
+    send_event(
+        &mut socket,
+        serde_json::json!({"t": "click", "id": switcher}),
+    )
+    .await;
+    let said = read_until_quiet(&mut socket).await;
+    assert!(pops_a_menu_up(&said), "{said}");
+    assert!(!said.contains("\"data-team-option\""));
+
+    // A phone: the menu button opens the drawer, its teams folded.
+    let mut socket = open_socket_sized(&app, address, &member, "/", (390, 844)).await;
+    let said = read_until_quiet(&mut socket).await;
+    let menu_button = node_with_attribute(&said, "data-action", "open-navigation");
+    send_event(
+        &mut socket,
+        serde_json::json!({"t": "click", "id": menu_button}),
+    )
+    .await;
+    let said = read_until_quiet(&mut socket).await;
+    let switcher = node_with_attribute(&said, "data-team-switcher", "1");
+    node_with_attribute(&said, "data-drawer-teams", "closed");
+    assert!(!said.contains("\"data-team-option\""));
+
+    // Its switcher unfolds the teams and the way to a new one in the
+    // drawer, and pops no menu up.
+    send_event(
+        &mut socket,
+        serde_json::json!({"t": "click", "id": switcher}),
+    )
+    .await;
+    let said = read_until_quiet(&mut socket).await;
+    assert!(!pops_a_menu_up(&said), "{said}");
+    node_with_attribute(&said, "data-drawer-teams", "open");
+    node_with_attribute(&said, "data-team-option", "1");
+    let other = node_with_attribute(&said, "data-team-option", &research.id.to_string());
+    node_with_attribute(&said, "data-action", "create-team");
+    assert!(said.contains("/teams/new"), "{said}");
+
+    // Another team: the member works in it from then on.
+    send_event(&mut socket, serde_json::json!({"t": "click", "id": other})).await;
+    let said = read_until_quiet(&mut socket).await;
+    assert!(said.contains("\"call\":\"set_cookie\""), "{said}");
+    let stored = User::find(&*app.core.db, member.id).await.unwrap().unwrap();
+    assert_eq!(stored.current_team_id, Some(research.id));
 }
 
 /// `/ws` is behind no guard of the routes, and a client names the screen

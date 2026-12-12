@@ -125,6 +125,7 @@ pub fn web_app(state: &AppState) -> WebApp {
     let config = &state.core.config;
     let app = Application::new().title("MyMCPs").web_app(|cx| {
         prism::ui::set_theme(cx, chrome::theme());
+        chrome::close_drawer_when_wide(cx);
         Router::new()
             .header(false)
             .route("/", home::build)

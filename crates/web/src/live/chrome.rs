@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use axum::extract::{OriginalUri, State};
 use axum::response::IntoResponse;
-use mymcps_core::models::{McpStatus, User};
+use mymcps_core::models::{McpStatus, Membership, User};
 use prism::prelude::*;
 use prism::ui::{self, Theme};
 use prism::{
@@ -831,16 +831,23 @@ pub const MOBILE_WIDTH: f32 = 768.;
 
 /// The navigation drawer of a narrow window, open over the screen whose
 /// menu button opened it: every other screen, the one a link of the drawer
-/// opens among them, shows it closed.
+/// opens among them, shows it closed. `teams`: whether it lists the teams
+/// of the person under the one they work in.
 #[derive(Default)]
 struct NavDrawer {
     over: Option<EntityId>,
+    teams: bool,
 }
 
-/// Opens the drawer over the screen `over`.
+/// Opens the drawer over the screen `over`, its teams folded.
 fn open_drawer(over: EntityId) -> Handler<ClickEvent> {
     Rc::new(move |_: &ClickEvent, cx: &mut App| {
-        cx.update_global(|drawer: &mut NavDrawer| drawer.over = Some(over))
+        cx.update_global(|drawer: &mut NavDrawer| {
+            *drawer = NavDrawer {
+                over: Some(over),
+                teams: false,
+            }
+        })
     })
 }
 
@@ -848,10 +855,28 @@ fn open_drawer(over: EntityId) -> Handler<ClickEvent> {
 fn close_drawer(cx: &mut App) {
     if cx
         .try_global::<NavDrawer>()
-        .is_some_and(|drawer| drawer.over.is_some())
+        .is_some_and(|drawer| drawer.over.is_some() || drawer.teams)
     {
-        cx.update_global(|drawer: &mut NavDrawer| drawer.over = None);
+        cx.update_global(|drawer: &mut NavDrawer| *drawer = NavDrawer::default());
     }
+}
+
+/// Unfolds the teams of the drawer, or folds them.
+fn toggle_drawer_teams() -> Handler<ClickEvent> {
+    Rc::new(|_: &ClickEvent, cx: &mut App| {
+        cx.update_global(|drawer: &mut NavDrawer| drawer.teams = !drawer.teams)
+    })
+}
+
+/// Closes the drawer once the window is wide: the sidebar is back in the
+/// frame, and a window narrowed again later shows the drawer closed, not
+/// as it was left.
+pub fn close_drawer_when_wide(cx: &mut App) {
+    cx.on_resize(|(width, _), cx| {
+        if width >= MOBILE_WIDTH {
+            close_drawer(cx);
+        }
+    });
 }
 
 /// What a click in the drawer does: close it, then what `handler` does.
@@ -879,25 +904,25 @@ fn drawer_link_to(element: Div, path: &str) -> Div {
 }
 
 /// Where the navigation is drawn: in the frame of a wide window, or in the
-/// drawer of a narrow one, open over the screen it names.
+/// drawer of a narrow one, its teams unfolded or not.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NavPlace {
     Frame,
-    Drawer(EntityId),
+    Drawer { teams: bool },
 }
 
 impl NavPlace {
     fn link(self, element: Div, path: &str) -> Div {
         match self {
             NavPlace::Frame => nav_link_to(element, path),
-            NavPlace::Drawer(_) => drawer_link_to(element, path),
+            NavPlace::Drawer { .. } => drawer_link_to(element, path),
         }
     }
 
     fn handler(self, handler: Handler<ClickEvent>) -> Handler<ClickEvent> {
         match self {
             NavPlace::Frame => handler,
-            NavPlace::Drawer(_) => closing(handler),
+            NavPlace::Drawer { .. } => closing(handler),
         }
     }
 
@@ -905,7 +930,7 @@ impl NavPlace {
     fn row_height(self) -> f32 {
         match self {
             NavPlace::Frame => 32.,
-            NavPlace::Drawer(_) => 40.,
+            NavPlace::Drawer { .. } => 40.,
         }
     }
 }
@@ -1015,9 +1040,13 @@ fn nav_section(title: &str) -> Div {
 }
 
 /// The team the person works in, and the menu that takes them to another
-/// of theirs or to the form that makes a new one.
+/// of theirs or to the form that makes a new one. In the drawer, the teams
+/// unfold under it instead ([`drawer_team_switcher`]).
 fn team_switcher(viewer: &Viewer, place: NavPlace) -> Option<Div> {
     let team = viewer.team()?;
+    if let NavPlace::Drawer { teams } = place {
+        return Some(drawer_team_switcher(viewer, team, teams));
+    }
     let mut menu = Menu::titled("Teams");
     for membership in &viewer.page.teams {
         let is_current = membership.team.id == team.team.id;
@@ -1025,12 +1054,12 @@ fn team_switcher(viewer: &Viewer, place: NavPlace) -> Option<Div> {
         menu = menu.item(if is_current {
             item
         } else {
-            item.on_select(place.handler(switch_team(viewer, membership.team.id)))
+            item.on_select(switch_team(viewer, membership.team.id))
         });
     }
     let menu = menu
         .separator()
-        .item(MenuItem::new("Create team").on_select(place.handler(open("/teams/new"))));
+        .item(MenuItem::new("Create team").on_select(open("/teams/new")));
     Some(
         div()
             .attr("data-team-switcher", team.team.id.to_string())
@@ -1039,7 +1068,7 @@ fn team_switcher(viewer: &Viewer, place: NavPlace) -> Option<Div> {
             .flex_shrink_0()
             .gap(8.)
             .w_full()
-            .h(place.row_height())
+            .h(32.)
             .px(8.)
             .rounded(8.)
             .group()
@@ -1067,6 +1096,124 @@ fn team_switcher(viewer: &Viewer, place: NavPlace) -> Option<Div> {
     )
 }
 
+/// The team switcher of the drawer. The drawer is a modal dialog, above
+/// the rest of the page: a menu would open beneath it, out of reach, so
+/// the button unfolds the teams in the drawer itself, under the one the
+/// person works in, with the link to the form that makes a new one. A
+/// choice closes the drawer.
+fn drawer_team_switcher(viewer: &Viewer, team: &Membership, unfolded: bool) -> Div {
+    let row = || {
+        div()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .gap(8.)
+            .w_full()
+            .h(40.)
+            .px(8.)
+            .rounded(8.)
+            .group()
+            .hover(|s| s.bg(color::frame_hover()))
+    };
+    let label_ = |name: String, color_: Color| {
+        text(name)
+            .text_size(13.)
+            .line_height(20.)
+            .medium()
+            .flex_1()
+            .min_w(0.)
+            .truncate()
+            .text_color(color_)
+            .accessibility_hidden()
+    };
+    let button = row()
+        .attr("data-team-switcher", team.team.id.to_string())
+        .cursor(prism::Cursor::Pointer)
+        .accessibility_role(prism::Role::Button)
+        .accessibility_label(format!("Team: {}. Switch team", team.team.name))
+        .accessibility_expanded(unfolded)
+        .accessibility_controls("drawer-teams")
+        .child(
+            icon("chevrons-up-down", 16.)
+                .text_color(color::icon_on_frame())
+                .group_hover(|s| s.text_color(color::on_frame_active())),
+        )
+        .child(
+            label_(team.team.name.clone(), color::on_frame())
+                .group_hover(|s| s.text_color(color::on_frame_active())),
+        )
+        .child(
+            icon(
+                if unfolded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                16.,
+            )
+            .text_color(color::icon_on_frame())
+            .accessibility_hidden(),
+        )
+        .on_click(toggle_drawer_teams());
+    let switcher = div()
+        .attr(
+            "data-drawer-teams",
+            if unfolded { "open" } else { "closed" },
+        )
+        .flex_col()
+        .flex_shrink_0()
+        .gap(2.)
+        .w_full()
+        .child(button);
+    if !unfolded {
+        return switcher;
+    }
+    let mut list = div()
+        .id("drawer-teams")
+        .attr("data-team-list", "")
+        .flex_col()
+        .gap(2.)
+        .w_full()
+        .pl(16.)
+        .pb(8.);
+    for membership in &viewer.page.teams {
+        let name = membership.team.name.clone();
+        list = list.child(if membership.team.id == team.team.id {
+            row()
+                .attr("data-team-option", membership.team.id.to_string())
+                .accessibility_label(format!("{name}, current team"))
+                .accessibility_current(true)
+                .child(icon("check", 16.).text_color(color::on_frame_active()))
+                .child(label_(name, color::on_frame_active()))
+        } else {
+            row()
+                .attr("data-team-option", membership.team.id.to_string())
+                .cursor(prism::Cursor::Pointer)
+                .accessibility_role(prism::Role::Button)
+                .accessibility_label(format!("Switch to {name}"))
+                .child(div().size(16.).flex_shrink_0())
+                .child(
+                    label_(name, color::on_frame())
+                        .group_hover(|s| s.text_color(color::on_frame_active())),
+                )
+                .on_click(closing(switch_team(viewer, membership.team.id)))
+        });
+    }
+    let create = row()
+        .attr("data-action", "create-team")
+        .accessibility_label("Create team")
+        .child(
+            icon("plus", 16.)
+                .text_color(color::icon_on_frame())
+                .group_hover(|s| s.text_color(color::on_frame_active())),
+        )
+        .child(
+            label_("Create team".into(), color::on_frame())
+                .group_hover(|s| s.text_color(color::on_frame_active())),
+        );
+    switcher.child(list.child(drawer_link_to(create, "/teams/new")))
+}
+
 /// The logo and the wordmark on the dark frame, linking home.
 fn logo_on_frame(place: NavPlace) -> Div {
     let logo = div()
@@ -1091,7 +1238,7 @@ fn logo_on_frame(place: NavPlace) -> Div {
         );
     match place {
         NavPlace::Frame => link_to(logo, "/"),
-        NavPlace::Drawer(_) => drawer_link_to(logo, "/"),
+        NavPlace::Drawer { .. } => drawer_link_to(logo, "/"),
     }
 }
 
@@ -1294,7 +1441,7 @@ fn sidebar(viewer: &Viewer, user: &User, current: &str, place: NavPlace, safe: E
         .pb(12.)
         .h(44.)
         .child(logo_on_frame(place))
-        .when(matches!(place, NavPlace::Drawer(_)), |header| {
+        .when(matches!(place, NavPlace::Drawer { .. }), |header| {
             header.child(
                 frame_button("x", "Close navigation")
                     .attr("data-action", "close-navigation")
@@ -1312,7 +1459,7 @@ fn sidebar(viewer: &Viewer, user: &User, current: &str, place: NavPlace, safe: E
         NavPlace::Frame => column.w(248.).pt(16.).px(8.).pb(8.),
         // The drawer reaches the edges of the window: its content keeps
         // clear of what the system draws there.
-        NavPlace::Drawer(_) => column
+        NavPlace::Drawer { .. } => column
             .attr("data-nav-drawer", "")
             .w_full()
             .pt(12. + safe.top)
@@ -1332,6 +1479,12 @@ fn sidebar(viewer: &Viewer, user: &User, current: &str, place: NavPlace, safe: E
 /// A round 44px button on the dark frame (`.icon-button--on-frame
 /// .icon-button--lg`), named for screen readers by `label_`.
 fn frame_button(icon_name: &str, label_: impl Into<String>) -> Div {
+    frame_icon(icon_name, label_).accessibility_role(prism::Role::Button)
+}
+
+/// The look of a [`frame_button`], without its role: a link takes it and
+/// stays a link to screen readers.
+fn frame_icon(icon_name: &str, label_: impl Into<String>) -> Div {
     div()
         .flex_row()
         .items_center()
@@ -1342,7 +1495,6 @@ fn frame_button(icon_name: &str, label_: impl Into<String>) -> Div {
         .group()
         .hover(|s| s.bg(color::frame_selected()))
         .cursor(prism::Cursor::Pointer)
-        .accessibility_role(prism::Role::Button)
         .accessibility_label(label_.into())
         .child(
             icon(icon_name, 20.)
@@ -1360,7 +1512,7 @@ fn approvals_shortcut(count: i64) -> Div {
         count.to_string()
     };
     nav_link_to(
-        frame_button("shield-check", format!("Approvals, {count} waiting"))
+        frame_icon("shield-check", format!("Approvals, {count} waiting"))
             .attr("data-topbar-approvals", count.to_string())
             .child(
                 div()
@@ -1530,10 +1682,11 @@ pub fn app_screen<T: 'static>(
         .bg(color::frame())
         .at_width(MOBILE_WIDTH, |s| s.flex_row().pt(8.).pr(8.).pb(8.));
     let frame = if narrow {
-        let open = cx
-            .try_global::<NavDrawer>()
-            .is_some_and(|drawer| drawer.over == Some(me));
-        let place = NavPlace::Drawer(me);
+        let drawer = cx.try_global::<NavDrawer>();
+        let open = drawer.is_some_and(|drawer| drawer.over == Some(me));
+        let place = NavPlace::Drawer {
+            teams: open && drawer.is_some_and(|drawer| drawer.teams),
+        };
         frame
             .child(topbar(viewer, user, me, safe))
             .child(panel)

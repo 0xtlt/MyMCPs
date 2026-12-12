@@ -489,6 +489,7 @@ fn approval_item(
         )));
     }
     div()
+        .key(approval.id.clone())
         .attr("data-approval-item", approval.id.clone())
         .flex_col()
         .gap(10.)
