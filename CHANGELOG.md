@@ -4,6 +4,10 @@ Notable project changes are recorded here in English. Sections are organized by 
 
 ## 2026-12-12
 
+### Changed
+
+- Released version [0.8.1](https://github.com/0xtlt/MyMCPs/releases/tag/v0.8.1).
+
 ### Fixed
 
 - **Dashboard**: the live pages now fit a phone screen. Under 768px wide, a compact top bar (menu, logo, pending approvals, account) replaces the sidebar, which opens as a navigation drawer that the backdrop, Escape or any navigation closes. The team switcher of the drawer lists the teams and "Create team" inside the drawer. Approvals become a list, grids and forms stack in one column, and log details show above the list. The desktop layout is unchanged.
