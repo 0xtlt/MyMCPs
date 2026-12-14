@@ -30,7 +30,7 @@ set -eu
 
 HEADSCALE_TAG="${HEADSCALE_TAG:-v0.26.1}"
 TAILSCALE_TAG="${TAILSCALE_TAG:-v1.106.4}"
-NODE_IMAGE="${NODE_IMAGE:-node:26.14.0-trixie-slim}"
+NODE_IMAGE="${NODE_IMAGE:-node:26.15.0-trixie-slim}"
 MCP_PORT=8931
 SUFFIX="tailnet.test"
 DEVICE_NAME="e2e-device"
