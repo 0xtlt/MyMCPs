@@ -1,0 +1,70 @@
+name: Feature request
+description: Suggest an improvement, new built-in integration, or capability.
+title: "[Feature]: "
+labels:
+  - enhancement
+  - needs-triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to suggest an improvement, new built-in integration, or capability.
+        Search existing issues first and keep the request focused on one proposal.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and did not find a duplicate.
+          required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of the project does this affect?
+      options:
+        - Web dashboard (crates/web)
+        - MCP gateway and protocol (crates/gateway, crates/mcp)
+        - Auth, OAuth, passkeys, or tokens (crates/mcp-auth)
+        - Upstream MCPs and npm sandbox (crates/upstream, crates/node, crates/sandbox)
+        - Built-in MCPs (strava, icloud-mail, gmail, google-ads, google-search-console)
+        - CLI (mymcp / crates/mymcp)
+        - Tailnet or networking (crates/tailnet, crates/net)
+        - Core, storage, or backups (crates/core)
+        - Docker, Coolify, CI, or release tooling
+        - Docs
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What problem are you trying to solve, or what limitation are you hitting?
+      placeholder: Explain the workflow, integration, or gateway limitation you are running into.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the improvement or capability you would like to see.
+      placeholder: Describe the desired UI, CLI, gateway, or built-in MCP behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Have you considered other approaches or workarounds?
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Add any other context, protocol references, or screenshots (drag and drop supported).

@@ -1,0 +1,118 @@
+name: Bug report
+description: Report broken behavior, regressions, crashes, or reliability issues.
+title: "[Bug]: "
+labels:
+  - bug
+  - needs-triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for broken behavior, regressions, crashes, or reliability problems.
+        For security vulnerabilities, follow [SECURITY.md](https://github.com/0xtlt/MyMCPs/blob/main/SECURITY.md).
+        Search existing issues first and keep the report focused on one problem.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and did not find a duplicate.
+          required: true
+        - label: I included enough detail to reproduce or investigate the problem.
+          required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of the project is affected?
+      options:
+        - Web dashboard (crates/web)
+        - MCP gateway and protocol (crates/gateway, crates/mcp)
+        - Auth, OAuth, passkeys, or tokens (crates/mcp-auth)
+        - Upstream MCPs and npm sandbox (crates/upstream, crates/node, crates/sandbox)
+        - Built-in MCPs (strava, icloud-mail, gmail, google-ads, google-search-console)
+        - CLI (mymcp / crates/mymcp)
+        - Tailnet or networking (crates/tailnet, crates/net)
+        - Core, storage, or backups (crates/core)
+        - Docker, Coolify, CI, or release tooling
+        - Docs
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Provide a minimal, deterministic repro.
+      placeholder: |
+        1. Start MyMCPs with ...
+        2. Configure an upstream MCP or connect a client to `/mcp`
+        3. Invoke ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      placeholder: The MCP client receives the tool list and completes the call.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      placeholder: The gateway returns HTTP 500 and drops the upstream session.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: impact
+    attributes:
+      label: Impact
+      description: How bad is this in practice?
+      options:
+        - Blocks work completely
+        - Major degradation or frequent failure
+        - Minor bug or occasional failure
+        - Cosmetic issue
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Release version, container tag, `mymcp` CLI version, or commit SHA if known.
+      placeholder: v0.8.1 / main @ abc1234
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Deployment method, OS, Docker/Node/Rust version, browser, and MCP client if relevant.
+      placeholder: Docker on Ubuntu 24.04, Node 26, Chrome 135, MCP Inspector
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or stack traces
+      description: Paste the most relevant output only. Redact secrets, tokens, and credentials.
+      render: shell
+
+  - type: textarea
+    id: attachments
+    attributes:
+      label: Screenshots, recordings, or supporting files
+      description: Drag and drop screenshots, short recordings, or sanitized log files here. Redact secrets, tokens, and credentials before uploading.
+
+  - type: textarea
+    id: workaround
+    attributes:
+      label: Workaround
+      description: If you found a temporary workaround, include it.
+      placeholder: Switching to manual bearer tokens avoids the OAuth failure.
