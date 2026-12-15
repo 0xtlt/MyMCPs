@@ -243,6 +243,7 @@ async fn registers_the_figma_mcp_with_an_allowlisted_client_name_and_loopback_re
 
     let registered = registration.json();
     assert_eq!(registered["client_name"], "Codex");
+    assert_eq!(registered["token_endpoint_auth_method"], "none");
     assert_eq!(
         registered["redirect_uris"],
         json!(["http://localhost:45873/callback"])
@@ -762,4 +763,232 @@ async fn marks_only_auto_http_mcps_as_requiring_oauth_after_an_unauthorized_resp
         decrypt(&core, &saved.oauth_access_token).as_deref(),
         Some("rejected-access-token")
     );
+}
+
+const META_ADS_SCOPES: [&str; 10] = [
+    "ads_management",
+    "ads_read",
+    "catalog_management",
+    "business_management",
+    "pages_show_list",
+    "pages_manage_ads",
+    "facebook_branded_content_ads_brand",
+    "instagram_basic",
+    "instagram_branded_content_ads_brand",
+    "ads_mcp_management",
+];
+
+fn meta_ads_oauth_server(call: &Call) -> CannedResponse {
+    match call.url.as_str() {
+        "https://mcp.facebook.com/.well-known/oauth-protected-resource/ads" => {
+            json_response(json!({
+                "resource": "https://mcp.facebook.com/ads",
+                "authorization_servers": ["https://www.facebook.com/ads"],
+                "scopes_supported": META_ADS_SCOPES,
+                "bearer_methods_supported": ["header"],
+            }))
+        }
+        "https://www.facebook.com/.well-known/oauth-authorization-server/ads" => {
+            json_response(json!({
+                "issuer": "https://www.facebook.com/ads",
+                "authorization_endpoint": "https://www.facebook.com/v27.0/dialog/oauth",
+                "token_endpoint": "https://graph.facebook.com/v27.0/oauth/access_token",
+                "response_types_supported": ["code"],
+                "grant_types_supported": ["authorization_code"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none"],
+                "scopes_supported": META_ADS_SCOPES,
+                "registration_endpoint": "https://mcp.facebook.com/.well-known/register/ads",
+                "logo_uri": "https://www.facebook.com/images/icons/meta_icon.png",
+            }))
+        }
+        "https://mcp.facebook.com/.well-known/register/ads" => json_status(
+            400,
+            json!({
+                "error": "invalid_client_metadata",
+                "error_description": "Dynamic registration is not available for this client.",
+            }),
+        ),
+        "https://graph.facebook.com/v27.0/oauth/access_token" => json_response(json!({
+            "access_token": "meta-access-token",
+            "token_type": "bearer",
+            "expires_in": 5183944,
+        })),
+        _ => not_found(),
+    }
+}
+
+#[tokio::test]
+async fn meta_ads_mcp_sends_supported_grant_types_and_guides_to_custom_client_when_dcr_is_rejected()
+{
+    let core = TestCore::with_config(|config| config.app_url = Some(PUBLIC_APP_URL.into())).await;
+    let (upstream, calls) = upstream(&core, meta_ads_oauth_server);
+    let mut mcp = create_mcp(&core, |mcp| {
+        mcp.name = "Meta Ads".into();
+        mcp.http_url = Some("https://mcp.facebook.com/ads".into());
+        mcp.status = McpStatus::Draft;
+    })
+    .await;
+    let session = MemorySession::new();
+
+    let error = upstream
+        .start_oauth_flow(&session, &mut mcp)
+        .await
+        .unwrap_err();
+
+    let registration = &calls.to("https://mcp.facebook.com/.well-known/register/ads")[0];
+    let body = registration.json();
+    assert_eq!(body["client_name"], "MyMCPs");
+    assert_eq!(body["grant_types"], json!(["authorization_code"]));
+    assert_eq!(body["response_types"], json!(["code"]));
+    assert_eq!(body["token_endpoint_auth_method"], "none");
+    assert_eq!(
+        body["redirect_uris"],
+        json!(["https://mymcps.example/mcps/oauth/callback"])
+    );
+    assert_eq!(body["scope"], META_ADS_SCOPES.join(" "));
+
+    assert_eq!(
+        error.to_string(),
+        "This OAuth provider rejected automatic client registration (Dynamic registration is not available for this client.). Create an OAuth client there with the redirect URI https://mymcps.example/mcps/oauth/callback, then enter its Client ID (leave Client Secret blank) under Custom OAuth client"
+    );
+    assert!(session.pending().is_empty());
+    assert_eq!(mcp.oauth_client_id, None);
+}
+
+#[tokio::test]
+async fn meta_ads_mcp_connects_with_custom_public_client_id_and_pkce_without_client_secret() {
+    let core = TestCore::with_config(|config| config.app_url = Some(PUBLIC_APP_URL.into())).await;
+    let (upstream, calls) = upstream(&core, meta_ads_oauth_server);
+    let mut mcp = create_mcp(&core, |mcp| {
+        mcp.name = "Meta Ads".into();
+        mcp.http_url = Some("https://mcp.facebook.com/ads".into());
+        mcp.oauth_client_id = Some("123456789012345".into());
+        mcp.status = McpStatus::Draft;
+    })
+    .await;
+    let session = MemorySession::new();
+
+    let redirect = upstream.start_oauth_flow(&session, &mut mcp).await.unwrap();
+    let authorization_url = Url::parse(&redirect).unwrap();
+
+    assert!(
+        calls
+            .to("https://mcp.facebook.com/.well-known/register/ads")
+            .is_empty()
+    );
+    assert_eq!(origin(&authorization_url), "https://www.facebook.com");
+    assert_eq!(authorization_url.path(), "/v27.0/dialog/oauth");
+    assert_eq!(
+        query(&authorization_url, "response_type").as_deref(),
+        Some("code")
+    );
+    assert_eq!(
+        query(&authorization_url, "client_id").as_deref(),
+        Some("123456789012345")
+    );
+    assert_eq!(
+        query(&authorization_url, "redirect_uri").as_deref(),
+        Some("https://mymcps.example/mcps/oauth/callback")
+    );
+    assert_eq!(
+        query(&authorization_url, "code_challenge_method").as_deref(),
+        Some("S256")
+    );
+    assert!(
+        query(&authorization_url, "code_challenge")
+            .as_deref()
+            .is_some_and(|challenge| !challenge.is_empty())
+    );
+    assert_eq!(
+        query(&authorization_url, "resource").as_deref(),
+        Some("https://mcp.facebook.com/ads")
+    );
+    assert_eq!(
+        query(&authorization_url, "scope").as_deref(),
+        Some(META_ADS_SCOPES.join(" ").as_str())
+    );
+    assert_eq!(mcp.entered_oauth_client(), Some("123456789012345"));
+
+    let state = query(&authorization_url, "state");
+    let oauth = read_oauth_session(&session, state.as_deref()).unwrap();
+    upstream
+        .exchange_authorization_code(&mut mcp, &oauth, "meta-auth-code", None)
+        .await
+        .unwrap();
+
+    let token_request = &calls.to("https://graph.facebook.com/v27.0/oauth/access_token")[0];
+    assert_eq!(
+        token_request.form("grant_type").as_deref(),
+        Some("authorization_code")
+    );
+    assert_eq!(
+        token_request.form("client_id").as_deref(),
+        Some("123456789012345")
+    );
+    assert_eq!(token_request.form("client_secret"), None);
+    assert_eq!(token_request.header("authorization"), None);
+    assert_eq!(
+        token_request.form("code").as_deref(),
+        Some("meta-auth-code")
+    );
+    assert_eq!(token_request.form("code_verifier"), oauth.code_verifier);
+    assert_eq!(
+        token_request.form("redirect_uri").as_deref(),
+        Some("https://mymcps.example/mcps/oauth/callback")
+    );
+    assert_eq!(
+        token_request.form("resource").as_deref(),
+        Some("https://mcp.facebook.com/ads")
+    );
+    assert_eq!(
+        decrypt(&core, &mcp.oauth_access_token).as_deref(),
+        Some("meta-access-token")
+    );
+    assert_eq!(decrypt(&core, &mcp.oauth_refresh_token), None);
+    assert_eq!(mcp.oauth_token_type.as_deref(), Some("Bearer"));
+    assert_eq!(mcp.entered_oauth_client(), Some("123456789012345"));
+}
+
+#[tokio::test]
+async fn falls_back_to_metadata_document_when_dynamic_registration_is_rejected() {
+    let core = TestCore::with_config(|config| config.app_url = Some(PUBLIC_APP_URL.into())).await;
+    let (upstream, calls) = upstream(&core, |call| {
+        if call.url.contains("/.well-known/oauth-protected-resource") {
+            return json_response(json!({
+                "resource": "https://api.example/v1/mcp",
+                "authorization_servers": ["https://api.example"],
+            }));
+        }
+        match call.url.as_str() {
+            "https://api.example/.well-known/oauth-authorization-server" => {
+                let mut metadata = authorization_server("https://api.example");
+                metadata["client_id_metadata_document_supported"] = json!(true);
+                json_response(metadata)
+            }
+            "https://api.example/register" => json_status(
+                400,
+                json!({
+                    "error": "invalid_client_metadata",
+                    "error_description": "Dynamic registration is not available for this client.",
+                }),
+            ),
+            _ => not_found(),
+        }
+    });
+    let mut mcp = draft_mcp(&core).await;
+
+    let redirect = upstream
+        .start_oauth_flow(&MemorySession::new(), &mut mcp)
+        .await
+        .unwrap();
+    let redirect = Url::parse(&redirect).unwrap();
+
+    assert_eq!(calls.to("https://api.example/register").len(), 1);
+    assert_eq!(
+        query(&redirect, "client_id").as_deref(),
+        Some(CLIENT_DOCUMENT)
+    );
+    assert_eq!(mcp.oauth_client_id.as_deref(), Some(CLIENT_DOCUMENT));
+    assert_eq!(mcp.oauth_client_auth_method.as_deref(), Some("none"));
 }

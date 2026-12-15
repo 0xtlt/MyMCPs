@@ -18,9 +18,9 @@ use mymcps_core::{Config, Timestamp};
 use mymcps_mcp_auth::{
     AuthorizationServerMetadata, AuthorizationServerMetadataOptions, ClientAuthMethod,
     ExchangeAuthorizationOptions, HttpFetch, HttpFetchError, HttpRequest, HttpResponse,
-    OAuthClientInformationMixed, OAuthMetadata, OAuthProtectedResourceMetadata, OAuthServerInfo,
-    ProtectedResourceMetadataOptions, RefreshAuthorizationOptions, RegisterClientOptions,
-    ServerInfoOptions, StartAuthorizationOptions, check_resource_allowed,
+    OAuthClientInformationMixed, OAuthErrorKind, OAuthMetadata, OAuthProtectedResourceMetadata,
+    OAuthServerInfo, ProtectedResourceMetadataOptions, RefreshAuthorizationOptions,
+    RegisterClientOptions, ServerInfoOptions, StartAuthorizationOptions, check_resource_allowed,
     discover_authorization_server_metadata, discover_oauth_protected_resource_metadata,
     discover_oauth_server_info, exchange_authorization, refresh_authorization, register_client,
     resource_url_from_server_url, select_client_auth_method, start_authorization,
@@ -475,6 +475,82 @@ fn ask_google_for_offline_access(authorization_url: &mut Url) {
             authorization_url.query_pairs_mut().append_pair(name, value);
         }
     }
+}
+
+/// `grant_types` requested during RFC 7591 dynamic client registration.
+/// Only asks for `refresh_token` when the provider either omits
+/// `grant_types_supported` or explicitly lists it.
+fn registration_grant_types(metadata: &AuthorizationServerMetadata) -> Vec<&'static str> {
+    match metadata.grant_types_supported() {
+        Some(supported)
+            if !supported.is_empty() && !supported.iter().any(|grant| grant == "refresh_token") =>
+        {
+            vec!["authorization_code"]
+        }
+        // When `grant_types_supported` is absent, keep requesting `["authorization_code", "refresh_token"]` to match prior public-client behavior.
+        _ => vec!["authorization_code", "refresh_token"],
+    }
+}
+
+/// Whether the provider only accepts public clients (`token_endpoint_auth_method = "none"`).
+fn is_public_only_provider(metadata: &AuthorizationServerMetadata) -> bool {
+    matches!(
+        metadata.token_endpoint_auth_methods_supported(),
+        Some(methods) if !methods.is_empty() && methods.iter().all(|method| method == "none")
+    )
+}
+
+/// Whether a dynamic registration failure is a provider refusal of this client
+/// (rather than a transport, SSRF, or 5xx failure).
+fn is_registration_rejected(error: &mymcps_mcp_auth::Error) -> bool {
+    match error {
+        mymcps_mcp_auth::Error::RegistrationNotSupported => true,
+        mymcps_mcp_auth::Error::OAuth(oauth) => match oauth.kind() {
+            OAuthErrorKind::InvalidClientMetadata
+            | OAuthErrorKind::UnauthorizedClient
+            | OAuthErrorKind::AccessDenied
+            | OAuthErrorKind::MethodNotAllowed
+            | OAuthErrorKind::InvalidRequest => true,
+            OAuthErrorKind::Server => {
+                let message = oauth.message();
+                message.starts_with("HTTP 403:")
+                    || message.starts_with("HTTP 404:")
+                    || message.starts_with("HTTP 405:")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn registration_rejected_error(
+    error: &mymcps_mcp_auth::Error,
+    metadata: &AuthorizationServerMetadata,
+    redirect_uri: &str,
+    had_existing_client: bool,
+) -> UpstreamError {
+    let detail = error.to_string();
+    let reason = detail.trim();
+    let reason_clause = if reason.is_empty() {
+        String::new()
+    } else {
+        format!(" ({reason})")
+    };
+    let credentials = if is_public_only_provider(metadata) {
+        "its Client ID (leave Client Secret blank)"
+    } else {
+        "its Client ID and Client Secret"
+    };
+    let message = if had_existing_client {
+        format!(
+            "The OAuth redirect origin changed, and this provider rejected automatic client registration{reason_clause}. Add the redirect URI {redirect_uri} to its OAuth client, then enter {credentials} again under Custom OAuth client"
+        )
+    } else {
+        format!(
+            "This OAuth provider rejected automatic client registration{reason_clause}. Create an OAuth client there with the redirect URI {redirect_uri}, then enter {credentials} under Custom OAuth client"
+        )
+    };
+    UpstreamError::other(message)
 }
 
 /// Whether the provider redirects to a loopback URL the admin must paste back.
@@ -1000,14 +1076,14 @@ impl Upstream {
                 client_metadata.insert("redirect_uris".to_owned(), json!([redirect_uri]));
                 client_metadata.insert(
                     "grant_types".to_owned(),
-                    json!(["authorization_code", "refresh_token"]),
+                    json!(registration_grant_types(&context.metadata)),
                 );
                 client_metadata.insert("response_types".to_owned(), json!(["code"]));
                 client_metadata.insert("token_endpoint_auth_method".to_owned(), json!("none"));
                 if let Some(scope) = &context.scope {
                     client_metadata.insert("scope".to_owned(), json!(scope));
                 }
-                let registration = register_client(
+                match register_client(
                     &endpoints,
                     &issuer,
                     RegisterClientOptions {
@@ -1016,8 +1092,26 @@ impl Upstream {
                         scope: context.scope.as_deref(),
                     },
                 )
-                .await?;
-                (OAuthClientInformationMixed::from(registration), true)
+                .await
+                {
+                    Ok(registration) => (OAuthClientInformationMixed::from(registration), true),
+                    Err(error) if is_registration_rejected(&error) => {
+                        if context.metadata.client_id_metadata_document_supported() == Some(true)
+                            && let Ok(document_client) =
+                                self.metadata_document_client(&redirect_uri)
+                        {
+                            (document_client, true)
+                        } else {
+                            return Err(registration_rejected_error(
+                                &error,
+                                &context.metadata,
+                                &redirect_uri,
+                                existing_client.is_some(),
+                            ));
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
         };
 
@@ -1588,6 +1682,88 @@ mod tests {
         assert!(!uses_pasted_oauth_callback(&mcp(
             McpTransport::Npm,
             "https://mcp.figma.com/mcp"
+        )));
+    }
+
+    #[test]
+    fn registration_metadata_respects_provider_capabilities() {
+        let metadata = |grants: Option<Vec<&str>>, auth_methods: Option<Vec<&str>>| {
+            AuthorizationServerMetadata::from(OAuthMetadata {
+                issuer: "https://auth.example".to_owned(),
+                authorization_endpoint: "https://auth.example/authorize".to_owned(),
+                token_endpoint: "https://auth.example/token".to_owned(),
+                response_types_supported: vec!["code".to_owned()],
+                grant_types_supported: grants
+                    .map(|list| list.into_iter().map(str::to_owned).collect()),
+                token_endpoint_auth_methods_supported: auth_methods
+                    .map(|list| list.into_iter().map(str::to_owned).collect()),
+                ..OAuthMetadata::default()
+            })
+        };
+
+        assert_eq!(
+            registration_grant_types(&metadata(None, None)),
+            vec!["authorization_code", "refresh_token"]
+        );
+        assert_eq!(
+            registration_grant_types(&metadata(
+                Some(vec!["authorization_code", "refresh_token"]),
+                None
+            )),
+            vec!["authorization_code", "refresh_token"]
+        );
+        assert_eq!(
+            registration_grant_types(&metadata(Some(vec!["authorization_code"]), None)),
+            vec!["authorization_code"]
+        );
+
+        assert!(is_public_only_provider(&metadata(None, Some(vec!["none"]))));
+        assert!(!is_public_only_provider(&metadata(None, None)));
+        assert!(!is_public_only_provider(&metadata(
+            None,
+            Some(vec!["none", "client_secret_post"])
+        )));
+    }
+
+    #[test]
+    fn classifies_only_client_registration_refusals_as_rejected() {
+        let oauth = |kind: OAuthErrorKind, message: &str| {
+            mymcps_mcp_auth::Error::OAuth(mymcps_mcp_auth::OAuthError::new(
+                kind,
+                message.to_owned(),
+                None,
+            ))
+        };
+
+        assert!(is_registration_rejected(&oauth(
+            OAuthErrorKind::InvalidClientMetadata,
+            "Dynamic registration is not available for this client."
+        )));
+        assert!(is_registration_rejected(&oauth(
+            OAuthErrorKind::UnauthorizedClient,
+            "not allowed"
+        )));
+        assert!(is_registration_rejected(&oauth(
+            OAuthErrorKind::AccessDenied,
+            "denied"
+        )));
+        assert!(is_registration_rejected(&oauth(
+            OAuthErrorKind::MethodNotAllowed,
+            "method not allowed"
+        )));
+        assert!(is_registration_rejected(&oauth(
+            OAuthErrorKind::Server,
+            "HTTP 403: forbidden"
+        )));
+        assert!(!is_registration_rejected(&oauth(
+            OAuthErrorKind::Server,
+            "HTTP 500: internal error"
+        )));
+        assert!(!is_registration_rejected(&mymcps_mcp_auth::Error::Fetch(
+            HttpFetchError::other(RestrictedEndpointError {
+                label: "OAuth endpoint".to_owned(),
+                hostname: "127.0.0.1".to_owned(),
+            })
         )));
     }
 }

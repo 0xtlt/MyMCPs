@@ -1805,10 +1805,10 @@ impl McpFormScreen {
         };
         let help = if manual {
             format!(
-                "Only for providers without automatic registration, such as Google. {redirect_hint}"
+                "Only for providers without automatic registration or that restrict it, such as Google or Meta Ads. {redirect_hint}"
             )
         } else {
-            "Only for providers without automatic registration, such as Google.".to_string()
+            "Only for providers without automatic registration or that restrict it, such as Google or Meta Ads.".to_string()
         };
         let mut section = group("oauthClient", "Custom OAuth client (Optional)", Some(&help))
             .attr("data-section", "oauth-client");
@@ -1864,12 +1864,15 @@ impl McpFormScreen {
                     "Copy redirect URI",
                 ));
             }
-            let (secret_label_text, optional, secret_help) = secret_label(
+            let (secret_label_text, _, secret_help) = secret_label(
                 "Client Secret",
                 has_secret,
                 kept,
                 "The saved secret only works with the saved Client ID and server. Enter the new one.",
             );
+            let secret_help = secret_help.or_else(|| {
+                (!has_secret).then(|| "Leave blank for public PKCE providers.".to_string())
+            });
             let secret_error = errors.take("oauthClientSecret");
             section = section.child(pair(
                 text_field(
@@ -1887,7 +1890,7 @@ impl McpFormScreen {
                 ),
                 kit::field(
                     &secret_label_text,
-                    optional,
+                    true,
                     secret_box(
                         &self.form.oauth_client_secret,
                         secret_error.is_some(),
