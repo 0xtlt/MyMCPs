@@ -2,6 +2,13 @@
 
 Notable project changes are recorded here in English. Sections are organized by UTC merge date, newest first.
 
+## 2026-12-15
+
+### Fixed
+
+- **Upstream OAuth registration**: dynamic client registration now respects `grant_types_supported` from authorization server metadata instead of always requesting `refresh_token`.
+- **Upstream OAuth registration fallback**: when a provider rejects dynamic client registration (such as Meta Ads MCP returning `Dynamic registration is not available for this client.`), MyMCPs falls back to its Client ID Metadata Document when the provider supports it, and otherwise reports the provider's rejection with the redirect URI and Custom OAuth client instructions (including leaving Client Secret blank for public PKCE providers).
+
 ## 2026-12-12
 
 ### Changed

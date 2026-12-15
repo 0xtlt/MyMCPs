@@ -1452,8 +1452,17 @@ async fn the_dialog_shows_an_oauth_client_where_one_can_be_used() {
     assert_eq!(value_of(&scoped, "Scopes"), "asked");
     let section = text(element(&scoped, "data-section", "oauth-client"));
     assert!(
-        section.contains("Only for providers without automatic registration, such as Google. Create an OAuth client there with this redirect URI."),
+        section.contains("Only for providers without automatic registration or that restrict it, such as Google or Meta Ads. Create an OAuth client there with this redirect URI."),
         "{section}"
+    );
+    let initial_secret = field_text(&scoped, "oauthClientSecret");
+    assert!(
+        initial_secret.starts_with("Client Secret Optional"),
+        "{initial_secret}"
+    );
+    assert!(
+        initial_secret.contains("Leave blank for public PKCE providers."),
+        "{initial_secret}"
     );
     assert!(section.contains(
         "Separate with spaces. Blank requests every listed scope. Applies at the next sign-in."
