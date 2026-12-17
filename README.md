@@ -1,4 +1,28 @@
-# MyMCPs
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/header-dark.png">
+    <img alt="MyMCPs" src="assets/brand/header-light.png" width="410" height="122">
+  </picture>
+</p>
+
+<h3 align="center">Self-hosted MCP gateway. One endpoint for all your tools.</h3>
+
+<p align="center">Manage upstream MCP servers, credentials, OAuth, approvals, and analytics from one dashboard.</p>
+
+<p align="center">
+  <a href="https://github.com/0xtlt/MyMCPs/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/0xtlt/MyMCPs?style=flat&label=release&labelColor=0d1117&color=395667"></a>&nbsp;
+  <a href="#release-container-images"><img alt="Docker: ghcr.io" src="https://img.shields.io/badge/docker-ghcr.io-1f2430?style=flat&labelColor=0d1117"></a>&nbsp;
+  <a href="#stack"><img alt="Stack: Rust and SQLite" src="https://img.shields.io/badge/stack-Rust%20%C2%B7%20SQLite-1f2430?style=flat&labelColor=0d1117"></a>&nbsp;
+  <a href="#license"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-1f2430?style=flat&labelColor=0d1117"></a>
+</p>
+
+<p align="center">
+  <a href="#what-it-does">Features</a> &nbsp;·&nbsp;
+  <a href="#run-locally">Run locally</a> &nbsp;·&nbsp;
+  <a href="#connect-an-ai-client">Connect a client</a> &nbsp;·&nbsp;
+  <a href="#how-to-deploy-to-my-coolify">Deploy</a> &nbsp;·&nbsp;
+  <a href="#releases">Releases</a>
+</p>
 
 MyMCPs is a self-hosted [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) gateway. Connect your AI client to one endpoint, then manage every upstream MCP, credential, and access token from one dashboard.
 
