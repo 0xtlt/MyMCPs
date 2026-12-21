@@ -1655,7 +1655,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "mymcp"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -1682,7 +1682,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1711,7 +1711,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-builtin"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-core"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -1764,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-gateway"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1793,7 +1793,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-gmail"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1815,7 +1815,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-google-ads"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1837,7 +1837,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-google-search-console"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "chrono",
  "http",
@@ -1855,7 +1855,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-icloud-mail"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1885,7 +1885,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-mcp"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-mcp-auth"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1922,7 +1922,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-net"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -1947,7 +1947,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-node"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -1968,7 +1968,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-sandbox"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "landlock",
  "libc",
@@ -1982,7 +1982,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-strava"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "chrono",
  "http",
@@ -1998,7 +1998,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-tailnet"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "bytes",
  "http",
@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-upstream"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -2049,7 +2049,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-vine"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "regex",
  "serde",
@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "mymcps-web"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -4083,7 +4083,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.8.1"
+version = "0.8.2"
 
 [[package]]
 name = "yoke"
