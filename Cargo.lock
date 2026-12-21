@@ -2264,9 +2264,9 @@ dependencies = [
 
 [[package]]
 name = "prismsdk"
-version = "0.7.3"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6de321cb433e7b6d6beed2e645fc34e0ee0c2b382679ab21c8dfacc0dcbb8742"
+checksum = "aca4e424061034790642d365a00a4654568c9f266e3c06ac3d4d0093be5765d2"
 dependencies = [
  "prismsdk-core",
  "prismsdk-http",
@@ -2277,9 +2277,9 @@ dependencies = [
 
 [[package]]
 name = "prismsdk-core"
-version = "0.7.3"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22a61d4faec02aee5c7a8e33c8d01abb44f2cfa18804bba296fd5691b5fafd6f"
+checksum = "c6846c6556072615f53f554ede66cf9294690cb0f61b5ca0f643b41a5f6a7fa2"
 dependencies = [
  "gltf-json",
  "hmac 0.12.1",
@@ -2290,9 +2290,9 @@ dependencies = [
 
 [[package]]
 name = "prismsdk-http"
-version = "0.7.3"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76845fe0cdd3e0681504d7b2be0fdfb9973bf023e1443c3ad838fb80cd723b48"
+checksum = "4ab410bb96412e570c04d94278dbef1ddfff47314284112a96440d5b81037515"
 dependencies = [
  "getrandom 0.3.4",
  "prismsdk-core",
@@ -2303,18 +2303,18 @@ dependencies = [
 
 [[package]]
 name = "prismsdk-ui"
-version = "0.7.3"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb58a935d776cc4f97f44ea5cc67e074769f23627564dd6ea64aa0e1c1745566"
+checksum = "3c61431fa34567a84139f549d4028b73045598eb91e8b61376b093c3e6e57c25"
 dependencies = [
  "prismsdk-core",
 ]
 
 [[package]]
 name = "prismsdk-web"
-version = "0.7.3"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf222776425f07451634d4233e006331a81de2cab61597bc53fbe85494b3698d"
+checksum = "30704f8f5ba8e8d0f1ba4f9f5872c1a92f4c1a76c55f390da57a565d48577439"
 dependencies = [
  "axum",
  "flate2",
