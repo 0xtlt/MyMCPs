@@ -24,7 +24,7 @@ FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe6407
 # binary is a static Go program: it runs on the Debian runtime although the
 # image is built on Alpine. Only `tailscaled` is copied: not the `tailscale`
 # command, not `containerboot`.
-FROM tailscale/tailscale:v1.106.4@sha256:f35eb2bb8142b452a8f3bd04b163406200c3a28cb11437b539efdec9bad23a9c AS tailscale
+FROM tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45 AS tailscale
 
 # ---------------------------------------------------------------------------
 # Compile the server
