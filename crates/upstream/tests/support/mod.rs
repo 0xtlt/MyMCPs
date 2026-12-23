@@ -14,7 +14,10 @@ use http::{HeaderMap, StatusCode};
 use mymcps_builtin::BuiltinRegistry;
 use mymcps_core::models::{Mcp, McpAuthType, McpStatus, McpTransport, Team, TeamRole, User};
 use mymcps_core::{Core, TestCore};
-use mymcps_net::{AddressGuard, CannedResponse, Fetcher, Resolver, SentRequest, StaticResolver};
+use mymcps_net::{
+    AddressGuard, CannedResponse, Fetcher, Overlay, OverlayNetwork, OverlayStream, Resolver,
+    SentRequest, StaticResolver,
+};
 use mymcps_upstream::{OauthSessionStore, Upstream};
 use serde_json::{Map, Value, json};
 use url::Url;
@@ -432,18 +435,18 @@ impl Received {
 /// A server on 127.0.0.1, for what a canned answer cannot do: an answer that
 /// waits, or a body that arrives in pieces.
 pub struct LocalServer {
-    address: std::net::SocketAddr,
+    origin: String,
     requests: Arc<Mutex<Vec<Received>>>,
     server: tokio::task::JoinHandle<()>,
 }
 
 impl LocalServer {
     pub fn origin(&self) -> String {
-        format!("http://{}", self.address)
+        self.origin.clone()
     }
 
     pub fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.origin())
+        format!("{}{path}", self.origin)
     }
 
     pub fn requests(&self) -> Vec<Received> {
@@ -460,6 +463,76 @@ impl Drop for LocalServer {
 /// Start a server that answers every request with `answer`.
 pub async fn local_server<F, Fut>(answer: F) -> LocalServer
 where
+    F: Fn(Received) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = axum::response::Response> + Send + 'static,
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    serve_on(listener, origin, answer)
+}
+
+/// [`local_server`] in memory, with the fetcher that reaches it. No socket is
+/// waited for, so a test may pause the clock of tokio: it then only moves
+/// once nothing else is left to do.
+pub fn memory_server<F, Fut>(answer: F) -> (LocalServer, Fetcher)
+where
+    F: Fn(Received) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = axum::response::Response> + Send + 'static,
+{
+    let (dialed, accepted) = tokio::sync::mpsc::unbounded_channel();
+    let origin = "http://mcp.memory.test".to_owned();
+    let server = serve_on(MemoryListener(accepted), origin, answer);
+    let network = OverlayNetwork::new(Arc::new(MemoryNetwork(dialed)));
+    (server, Fetcher::offline().through(&network))
+}
+
+/// Not looked at: every connection leads to the one server.
+const MEMORY_ADDRESS: std::net::SocketAddr =
+    std::net::SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 80);
+
+struct MemoryNetwork(tokio::sync::mpsc::UnboundedSender<tokio::io::DuplexStream>);
+
+#[async_trait::async_trait]
+impl Overlay for MemoryNetwork {
+    fn label(&self) -> String {
+        "memory".to_owned()
+    }
+
+    async fn route(&self, _host: &str, _port: u16) -> io::Result<Option<std::net::SocketAddr>> {
+        Ok(Some(MEMORY_ADDRESS))
+    }
+
+    async fn dial(&self, _address: std::net::SocketAddr) -> io::Result<OverlayStream> {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        self.0
+            .send(server)
+            .map_err(|_| io::Error::from(io::ErrorKind::ConnectionRefused))?;
+        Ok(Box::new(client))
+    }
+}
+
+struct MemoryListener(tokio::sync::mpsc::UnboundedReceiver<tokio::io::DuplexStream>);
+
+impl axum::serve::Listener for MemoryListener {
+    type Io = tokio::io::DuplexStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.0.recv().await {
+            Some(stream) => (stream, MEMORY_ADDRESS),
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        Ok(MEMORY_ADDRESS)
+    }
+}
+
+fn serve_on<L, F, Fut>(listener: L, origin: String, answer: F) -> LocalServer
+where
+    L: axum::serve::Listener,
+    L::Addr: std::fmt::Debug,
     F: Fn(Received) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = axum::response::Response> + Send + 'static,
 {
@@ -488,15 +561,13 @@ where
         }
     };
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         axum::serve(listener, axum::Router::new().fallback(handler))
             .await
             .unwrap();
     });
     LocalServer {
-        address,
+        origin,
         requests,
         server,
     }

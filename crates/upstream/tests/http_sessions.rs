@@ -9,15 +9,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
-use futures::future::join_all;
+use futures::future::{BoxFuture, join_all};
 use mymcps_core::TestCore;
 use mymcps_core::models::{AccessToken, Mcp, McpAuthType};
 use mymcps_net::{AddressGuard, Fetcher};
 use mymcps_upstream::{HttpSessionLimits, SessionOwner, Upstream, UpstreamError};
 use serde_json::{Value, json};
 use support::*;
+use tokio::time::Instant;
 
 const GUIDE_REQUIRED: &str = "guide_required";
+const SECOND: Duration = Duration::from_secs(1);
 
 /// How the server answers a method, for a test that needs a fault.
 #[derive(Debug, Clone, Copy)]
@@ -32,11 +34,13 @@ enum Fault {
     Silent,
 }
 
-/// How long `long_task` takes: longer than a ping may.
-const LONG_TASK: Duration = Duration::from_millis(6500);
+/// How long a server has to answer a ping.
+const PING_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct Memory {
+    /// How long `long_task` takes.
+    long_task: Duration,
     opened: usize,
     sessions: HashMap<String, Session>,
     /// By method, or by tool.
@@ -64,29 +68,19 @@ struct StatefulServer {
 impl StatefulServer {
     async fn start() -> Self {
         let memory: Arc<Mutex<Memory>> = Arc::default();
-        // Held by a long task: the server does one thing at a time.
-        let turn: Arc<tokio::sync::Mutex<()>> = Arc::default();
-        let http = local_server({
-            let memory = Arc::clone(&memory);
-            move |request| {
-                let (memory, turn) = (Arc::clone(&memory), Arc::clone(&turn));
-                async move {
-                    let answer = {
-                        let _turn = turn.lock().await;
-                        if request.body.contains("long_task") {
-                            tokio::time::sleep(LONG_TASK).await;
-                        }
-                        answer(&memory, &request)
-                    };
-                    match answer {
-                        Some(answer) => answer,
-                        None => std::future::pending().await,
-                    }
-                }
-            }
-        })
-        .await;
+        let http = local_server(answering(&memory)).await;
         Self { http, memory }
+    }
+
+    /// The server in memory, and the fetcher that reaches it.
+    fn start_in_memory() -> (Self, Fetcher) {
+        let memory: Arc<Mutex<Memory>> = Arc::default();
+        let (http, fetcher) = memory_server(answering(&memory));
+        (Self { http, memory }, fetcher)
+    }
+
+    fn long_task_takes(&self, duration: Duration) {
+        self.memory.lock().unwrap().long_task = duration;
     }
 
     /// `name`: a method, or a tool.
@@ -121,6 +115,32 @@ impl StatefulServer {
             .filter(|request| request.method == "POST")
             .map(|request| request.json()["method"].as_str().unwrap().to_owned())
             .collect()
+    }
+}
+
+/// The server does one thing at a time: a long task holds up the others.
+fn answering(
+    memory: &Arc<Mutex<Memory>>,
+) -> impl Fn(Received) -> BoxFuture<'static, axum::response::Response> + Clone + Send + Sync + 'static
+{
+    let memory = Arc::clone(memory);
+    let turn: Arc<tokio::sync::Mutex<()>> = Arc::default();
+    move |request| {
+        let (memory, turn) = (Arc::clone(&memory), Arc::clone(&turn));
+        Box::pin(async move {
+            let answer = {
+                let _turn = turn.lock().await;
+                if request.body.contains("long_task") {
+                    let duration = memory.lock().unwrap().long_task;
+                    tokio::time::sleep(duration).await;
+                }
+                answer(&memory, &request)
+            };
+            match answer {
+                Some(answer) => answer,
+                None => std::future::pending().await,
+            }
+        })
     }
 }
 
@@ -242,9 +262,9 @@ fn answer(memory: &Mutex<Memory>, request: &Received) -> Option<axum::response::
     ))
 }
 
-fn upstream_keeping(core: &TestCore, limits: HttpSessionLimits) -> Arc<Upstream> {
+fn upstream_keeping(core: &TestCore, limits: HttpSessionLimits, fetcher: Fetcher) -> Arc<Upstream> {
     Upstream::builder(core.core.clone(), Default::default())
-        .fetcher(Fetcher::shared())
+        .fetcher(fetcher)
         .address_guard(AddressGuard::system())
         .http_session_limits(limits)
         .build()
@@ -273,8 +293,21 @@ impl Fixture {
     }
 
     async fn keeping(limits: HttpSessionLimits) -> Self {
+        Self::with(StatefulServer::start().await, Fetcher::shared(), limits).await
+    }
+
+    /// With a clock that jumps to the next deadline once nothing is left to
+    /// do before it. Only for calls that do not reach the database, which
+    /// works in a thread of its own the clock would not wait for.
+    async fn in_virtual_time() -> Self {
+        let (server, fetcher) = StatefulServer::start_in_memory();
+        let fixture = Self::with(server, fetcher, HttpSessionLimits::default()).await;
+        tokio::time::pause();
+        fixture
+    }
+
+    async fn with(server: StatefulServer, fetcher: Fetcher, limits: HttpSessionLimits) -> Self {
         let core = TestCore::new().await;
-        let server = StatefulServer::start().await;
         let bearer = encrypt(&core, "first-credential");
         let mcp = create_mcp(&core, |mcp| {
             mcp.http_url = Some(server.http.url("/mcp"));
@@ -284,7 +317,7 @@ impl Fixture {
         })
         .await;
         Self {
-            upstream: upstream_keeping(&core, limits),
+            upstream: upstream_keeping(&core, limits, fetcher),
             core,
             server,
             mcp,
@@ -557,7 +590,6 @@ async fn a_session_the_server_ended_is_replaced_before_the_call_is_sent() {
 #[tokio::test]
 async fn a_server_too_busy_to_confirm_the_session_keeps_it_and_is_sent_no_call() {
     for (fault, reason) in [
-        (Fault::Silent, "no answer within 5 seconds"),
         (Fault::Status(429), "HTTP 429"),
         (Fault::Status(500), "HTTP 500"),
         (Fault::Status(503), "HTTP 503"),
@@ -565,46 +597,97 @@ async fn a_server_too_busy_to_confirm_the_session_keeps_it_and_is_sent_no_call()
         (Fault::Rpc(-32603), "JSON-RPC error -32603"),
     ] {
         let fixture = Fixture::new().await;
-        fixture.read_guide().await;
-        fixture.server.fail("ping", fault);
-        for _ in 0..2 {
-            let error = fixture.call("delete_item").await.unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "The remote MCP server could not confirm the session of the earlier calls ({reason}). This call was not sent, and the session is kept: call again in a moment."
-                )
-            );
-            assert!(error.is_session_unconfirmed());
-            assert!(
-                !format!("{error:?}").contains("session-secret"),
-                "{error:?}"
-            );
-            if !matches!(fault, Fault::Silent) {
-                let logged = error.log_message();
-                assert!(logged.ends_with("no luck in [REDACTED]"), "{logged}");
-            }
-        }
-        assert_eq!(fixture.server.calls_of("delete_item"), 0, "{fault:?}");
-
-        fixture.server.recover();
-        assert_eq!(fixture.items().await, "the items", "{fault:?}");
-        assert_eq!(fixture.server.opened(), 1, "{fault:?}");
+        keeps_the_session_and_sends_no_call(&fixture, fault, reason).await;
     }
 }
 
 #[tokio::test]
-async fn a_server_busy_with_another_call_keeps_the_session_of_both() {
-    let mut fixture = Fixture::new().await;
-    fixture.mcp.tool_timeout_seconds = Some(30);
-    fixture.read_guide().await;
+async fn a_server_that_never_answers_a_ping_is_waited_for_within_a_limit() {
+    let fixture = Fixture::in_virtual_time().await;
+    let started = Instant::now();
+    keeps_the_session_and_sends_no_call(&fixture, Fault::Silent, "no answer within 30 seconds")
+        .await;
+    // Two calls were made while it was silent.
+    let waited = started.elapsed();
+    assert!(waited >= 2 * PING_TIMEOUT, "{waited:?}");
+    assert!(waited < 2 * PING_TIMEOUT + SECOND, "{waited:?}");
+}
 
+async fn keeps_the_session_and_sends_no_call(fixture: &Fixture, fault: Fault, reason: &str) {
+    fixture.read_guide().await;
+    fixture.server.fail("ping", fault);
+    for _ in 0..2 {
+        let error = fixture.call("delete_item").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "The remote MCP server could not confirm the session of the earlier calls ({reason}). This call was not sent, and the session is kept: call again in a moment."
+            )
+        );
+        assert!(error.is_session_unconfirmed());
+        assert!(
+            !format!("{error:?}").contains("session-secret"),
+            "{error:?}"
+        );
+        if !matches!(fault, Fault::Silent) {
+            let logged = error.log_message();
+            assert!(logged.ends_with("no luck in [REDACTED]"), "{logged}");
+        }
+    }
+    assert_eq!(fixture.server.calls_of("delete_item"), 0, "{fault:?}");
+
+    fixture.server.recover();
+    assert_eq!(fixture.items().await, "the items", "{fault:?}");
+    assert_eq!(fixture.server.opened(), 1, "{fault:?}");
+}
+
+/// Call `list_items` one second after `long_task`, which holds up the ping
+/// before it. Returns the answer, and how long it took.
+async fn call_during_a_long_task(
+    fixture: &mut Fixture,
+    long_task: Duration,
+) -> (Result<String, UpstreamError>, Duration) {
+    fixture.mcp.tool_timeout_seconds = Some(60);
+    fixture.server.long_task_takes(long_task);
+    fixture.read_guide().await;
     let (long, meanwhile) = tokio::join!(fixture.call("long_task"), async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        fixture.call("list_items").await
+        tokio::time::sleep(SECOND).await;
+        let started = Instant::now();
+        let answer = fixture.call("list_items").await;
+        (answer, started.elapsed())
     });
-    assert!(meanwhile.unwrap_err().is_session_unconfirmed());
     assert_eq!(long.unwrap(), "the items");
+    assert_eq!(fixture.server.calls_of("long_task"), 1);
+    meanwhile
+}
+
+/// Over a real connection, in real time.
+#[tokio::test]
+async fn a_call_waits_for_a_server_that_is_busy_for_a_few_seconds() {
+    let mut fixture = Fixture::new().await;
+    let (answer, waited) = call_during_a_long_task(&mut fixture, Duration::from_millis(6500)).await;
+    assert_eq!(answer.unwrap(), "the items");
+    assert!(waited > 5 * SECOND, "{waited:?}");
+    assert_eq!(fixture.server.calls_of("list_items"), 1);
+    assert_eq!(fixture.server.opened(), 1);
+}
+
+#[tokio::test]
+async fn a_ping_answered_just_in_time_lets_the_call_go_on_with_the_session() {
+    let mut fixture = Fixture::in_virtual_time().await;
+    let (answer, waited) = call_during_a_long_task(&mut fixture, PING_TIMEOUT).await;
+    assert_eq!(answer.unwrap(), "the items");
+    assert!(waited >= PING_TIMEOUT - SECOND, "{waited:?}");
+    assert_eq!(fixture.server.calls_of("list_items"), 1);
+    assert_eq!(fixture.server.opened(), 1);
+}
+
+#[tokio::test]
+async fn a_server_busy_for_too_long_keeps_the_session_of_both_calls() {
+    let mut fixture = Fixture::in_virtual_time().await;
+    let (answer, waited) = call_during_a_long_task(&mut fixture, PING_TIMEOUT + 5 * SECOND).await;
+    assert!(answer.unwrap_err().is_session_unconfirmed());
+    assert!(waited < PING_TIMEOUT + SECOND, "{waited:?}");
     assert_eq!(fixture.server.calls_of("list_items"), 0);
 
     assert_eq!(fixture.items().await, "the items");

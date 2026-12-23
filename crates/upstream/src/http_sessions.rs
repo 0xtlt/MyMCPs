@@ -44,7 +44,13 @@ use crate::error::UpstreamError;
 use crate::http_client::ConnectedHttpUpstream;
 
 /// How long a server may take to say that it still knows a session.
-const PING_TIMEOUT: Duration = Duration::from_secs(5);
+///
+/// Long enough for one that finishes another request first, or wakes up: a
+/// call that is given up here has already used its approval. Short enough for
+/// the agent to be told: by default its client waits 60 seconds for a call
+/// with the MCP SDKs, and 120 with `mymcp`. It comes before the tool call
+/// timeout of the MCP, and is not taken from it.
+const PING_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long the sessions of HTTP MCPs are kept, and how many of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
