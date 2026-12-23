@@ -3,7 +3,9 @@
 //! [`Client`] is the SDK's `Client` reduced to what the gateway does with it:
 //! the initialization handshake, `tools/list`, `tools/call` and closing. Every
 //! request the app made was followed by a close, so nothing here is built for
-//! long-lived sessions (no list-changed handlers, no task support).
+//! long-lived connections (no list-changed handlers, no task support). A
+//! session of a Streamable HTTP server can outlive its connection:
+//! [`Client::session`] is what a later one goes on with ([`Client::resume`]).
 //!
 //! Over Streamable HTTP, with the function that performs the requests handed in:
 //!
@@ -103,6 +105,7 @@ mod stdio;
 mod transport;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -120,7 +123,7 @@ use crate::types::{
 use crate::zod::ValidationError;
 
 pub use http::{
-    HttpBody, HttpRequest, HttpResponse, HttpSend, ReconnectionOptions,
+    HttpBody, HttpRequest, HttpResponse, HttpSend, HttpSession, ReconnectionOptions,
     StreamableHttpClientTransport, StreamableHttpClientTransportOptions,
 };
 pub use stdio::{
@@ -216,7 +219,7 @@ pub struct ListToolsResult {
 
 struct State {
     transport: Option<Arc<dyn Transport>>,
-    next_id: u64,
+    request_ids: Arc<AtomicU64>,
     pending: HashMap<u64, oneshot::Sender<Result<Value, McpError>>>,
     server_capabilities: Option<Value>,
     server_version: Option<Value>,
@@ -261,7 +264,7 @@ impl Client {
                 options,
                 state: Mutex::new(State {
                     transport: None,
-                    next_id: 0,
+                    request_ids: Arc::default(),
                     pending: HashMap::new(),
                     server_capabilities: None,
                     server_version: None,
@@ -275,12 +278,52 @@ impl Client {
     /// then `notifications/initialized`.
     pub async fn connect<T: Transport>(&self, transport: T) -> Result<(), ClientError> {
         let transport: Arc<dyn Transport> = Arc::new(transport);
+        self.attach(&transport, None).await?;
+
+        if let Err(error) = self.initialize(&transport).await {
+            // Disconnect if initialization fails, without making the caller wait for it.
+            tokio::spawn(transport.close());
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Go on with a session of the server, over a transport of its own and
+    /// without a handshake. Nothing is sent, so nothing says yet that the
+    /// server still knows the session: [`ping`](Self::ping) does.
+    ///
+    /// Several connections may be in one session at a time. None of them
+    /// listens for what the server sends on its own.
+    pub async fn resume(
+        &self,
+        transport: StreamableHttpClientTransport,
+        session: &HttpSession,
+    ) -> Result<(), ClientError> {
+        transport.enter(session);
+        let transport: Arc<dyn Transport> = Arc::new(transport);
+        self.attach(&transport, Some(session)).await
+    }
+
+    /// The session the server opened for this client, once connected over
+    /// `transport`. `None` for a server without sessions.
+    pub fn session(&self, transport: &StreamableHttpClientTransport) -> Option<HttpSession> {
+        transport.session(&self.inner.state().request_ids)
+    }
+
+    async fn attach(
+        &self,
+        transport: &Arc<dyn Transport>,
+        session: Option<&HttpSession>,
+    ) -> Result<(), ClientError> {
         {
             let mut state = self.inner.state();
             if state.transport.is_some() {
                 return Err(ClientError::AlreadyConnected);
             }
             state.transport = Some(transport.clone());
+            if let Some(session) = session {
+                state.request_ids = Arc::clone(&session.request_ids);
+            }
         }
 
         // The transport's tasks must not keep the client, and through it the transport, alive.
@@ -288,12 +331,6 @@ impl Client {
         if let Err(error) = transport.start(handler).await {
             self.inner.state().transport = None;
             return Err(error.into());
-        }
-
-        if let Err(error) = self.initialize(&transport).await {
-            // Disconnect if initialization fails, without making the caller wait for it.
-            tokio::spawn(transport.close());
-            return Err(error);
         }
         Ok(())
     }
@@ -394,7 +431,12 @@ impl Client {
     }
 
     pub async fn ping(&self) -> Result<(), ClientError> {
-        self.request("ping", None).await.map(|_| ())
+        self.ping_within(self.inner.options.request_timeout).await
+    }
+
+    /// [`ping`](Self::ping), waiting `timeout` for the answer.
+    pub async fn ping_within(&self, timeout: Duration) -> Result<(), ClientError> {
+        self.request_within("ping", None, timeout).await.map(|_| ())
     }
 
     /// Send a request and wait for its result, which is returned as the
@@ -415,8 +457,7 @@ impl Client {
         let (id, mut answer, transport) = {
             let mut state = self.inner.state();
             let transport = state.transport.clone().ok_or(ClientError::NotConnected)?;
-            let id = state.next_id;
-            state.next_id += 1;
+            let id = state.request_ids.fetch_add(1, Ordering::Relaxed);
             let (sender, receiver) = oneshot::channel();
             state.pending.insert(id, sender);
             (id, receiver, transport)

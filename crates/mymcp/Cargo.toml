@@ -37,5 +37,11 @@ clap = { version = "4", features = ["derive", "env"] }
 futures.workspace = true
 
 [dev-dependencies]
+# The gateway the end-to-end tests run the binary against.
+mymcps-core = { workspace = true, features = ["test-util"] }
+mymcps-gateway.workspace = true
+mymcps-net.workspace = true
+mymcps-upstream.workspace = true
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 axum = "0.8"
 tempfile.workspace = true

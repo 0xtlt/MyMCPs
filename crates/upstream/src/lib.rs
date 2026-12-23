@@ -130,6 +130,7 @@ pub mod approvals;
 mod builtin;
 mod error;
 mod http_client;
+mod http_sessions;
 mod manager;
 mod npm_update;
 mod oauth;
@@ -149,6 +150,7 @@ use mymcps_tailnet::{Tailnets, TailnetsConfig};
 
 pub use error::UpstreamError;
 pub use http_client::{ConnectedHttpUpstream, UpstreamTool};
+pub use http_sessions::{HttpSessionLimits, SessionOwner};
 pub use manager::{NamespacedTool, NamespacedToolName, namespace_tool, parse_namespaced_tool};
 pub use npm_update::{
     McpNpmUpdateError, McpNpmUpdateFailure, McpNpmUpdateRunResult, NpmUpdateRuntime,
@@ -184,6 +186,8 @@ pub struct Upstream {
     pending_refreshes: Arc<Mutex<HashMap<i64, oauth::PendingRefresh>>>,
     /// How many tools each MCP listed the last time, by MCP id.
     known_tool_counts: Arc<Mutex<manager::ToolCounts>>,
+    /// The sessions the servers of HTTP MCPs opened for tool calls.
+    http_sessions: Arc<http_sessions::HttpSessions>,
     /// The update of the latest-tracking npm MCPs that is under way.
     pending_npm_updates: Arc<Mutex<Option<npm_update::PendingNpmUpdates>>>,
     npm_update_runtime: Option<Arc<dyn NpmUpdateRuntime>>,
@@ -210,6 +214,7 @@ impl Upstream {
             core,
             builtins,
             fetcher: None,
+            http_session_limits: HttpSessionLimits::default(),
             addresses: None,
             builtin_env: None,
             node: None,
@@ -289,6 +294,7 @@ pub struct UpstreamBuilder {
     core: Arc<Core>,
     builtins: BuiltinRegistry,
     fetcher: Option<Fetcher>,
+    http_session_limits: HttpSessionLimits,
     addresses: Option<AddressGuard>,
     builtin_env: Option<BuiltinEnv>,
     node: Option<NodeRunner>,
@@ -302,6 +308,12 @@ impl UpstreamBuilder {
     /// gives them an environment of their own.
     pub fn fetcher(mut self, fetcher: Fetcher) -> Self {
         self.fetcher = Some(fetcher);
+        self
+    }
+
+    /// How long the sessions of HTTP MCPs are kept between tool calls.
+    pub fn http_session_limits(mut self, limits: HttpSessionLimits) -> Self {
+        self.http_session_limits = limits;
         self
     }
 
@@ -364,6 +376,7 @@ impl UpstreamBuilder {
             node,
             pending_refreshes: Arc::default(),
             known_tool_counts: Arc::default(),
+            http_sessions: Arc::new(http_sessions::HttpSessions::new(self.http_session_limits)),
             pending_npm_updates: Arc::default(),
             npm_update_runtime: self.npm_update_runtime,
             tailnets,

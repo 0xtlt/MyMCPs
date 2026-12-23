@@ -2,6 +2,12 @@
 
 Notable project changes are recorded here in English. Sections are organized by UTC merge date, newest first.
 
+## 2026-12-23
+
+### Fixed
+
+- **HTTP MCPs with sessions**: tool calls of one access token now go on with the same upstream MCP session (`Mcp-Session-Id`), including calls made by separate `mymcp call` commands. A server that requires one tool before another in the same session no longer refuses the second. A session is never shared between access tokens or MCPs, and it is dropped after 30 minutes unused, after 8 hours, when the credentials, URL or tailnet of the MCP change, or when a call fails without an answer of the server. Access and approvals are still checked at every call, and a tool call is never sent twice: when the server ends the session under a call, the agent is told so. Servers without sessions are called as before. See [docs/cli.md](docs/cli.md#mcp-servers-that-keep-a-session).
+
 ## 2026-12-21
 
 ### Changed

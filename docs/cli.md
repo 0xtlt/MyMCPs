@@ -92,6 +92,19 @@ Notes for AI agents:
 - When an upstream tool returns `isError: true` (including when MyMCPs holds a call for human approval), `mymcp call` prints the tool's message (or JSON with `--json`) and exits with a non-zero status code.
 - Namespaced calls (`mymcp call <mcp> <tool>` or `mymcp call <mcp>__<tool>`) use MyMCPs's lazy mode (`X-MyMCPs-Tool-Mode: lazy`) so the server does not have to enumerate unrelated MCPs.
 
+### MCP servers that keep a session
+
+Some HTTP MCP servers remember what was done earlier in the same MCP session, and refuse a tool until another one was called. MyMCPs keeps that session between calls, so it also works when each call is a command of its own:
+
+```sh
+mymcp call notes read_guide
+mymcp call notes list_notes   # same upstream session
+```
+
+- The session belongs to one access token (or OAuth connection) and one MCP. Clients that share an access token share it too: give each agent its own token to keep them apart.
+- It is kept in the memory of the server only. It ends after 30 minutes without a call, after 8 hours, when MyMCPs restarts, and when the URL, the tailnet or the credentials of the MCP change, a renewed OAuth access token included.
+- Before each call MyMCPs asks the server whether it still knows the session (`ping`), and opens another one if not. It never sends a tool call twice. If the server ends the session at that very moment, the call fails with a message that says so: repeat what the session needs, then call again.
+
 ## Updates and `mymcp upgrade`
 
 In interactive terminals, `mymcp` checks GitHub Releases at most once every 24 hours (cached in `<config_dir>/update-check.json`) and prints a short notice on `stderr` when a newer version is available. To keep CI pipelines, scripts, and AI agents predictable, startup checks are **automatically disabled** whenever:

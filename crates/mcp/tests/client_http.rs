@@ -754,6 +754,123 @@ async fn fails_the_requests_still_waiting_when_it_is_closed() {
     ));
 }
 
+/// A server that opens `session` and answers every request with an empty
+/// result. Records what each request was.
+fn session_server(session: &'static str) -> (Arc<dyn HttpSend>, Arc<Mutex<Vec<String>>>) {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let recorded = seen.clone();
+    let http: Arc<dyn HttpSend> = Arc::new(move |request: HttpRequest| {
+        let seen = recorded.clone();
+        async move {
+            let message: Value = request
+                .body
+                .as_deref()
+                .map(|body| serde_json::from_slice(body).unwrap())
+                .unwrap_or_default();
+            let header = |name: &str| {
+                request
+                    .headers
+                    .get(name)
+                    .map_or("-", |value| value.to_str().unwrap())
+                    .to_owned()
+            };
+            seen.lock().unwrap().push(format!(
+                "{} {} {} {} {}",
+                request.method,
+                message["method"].as_str().unwrap_or("-"),
+                message["id"],
+                header("mcp-session-id"),
+                header("mcp-protocol-version"),
+            ));
+            if request.method != "POST" {
+                return Ok(answer_with(405, "", body_of(vec![])));
+            }
+            if message["method"] == "initialize" {
+                let mut response =
+                    answer_with(200, "application/json", body_of(vec![Ok(INITIALIZED)]));
+                response
+                    .headers
+                    .insert("mcp-session-id", HeaderValue::from_static(session));
+                return Ok(response);
+            }
+            if message.get("id").is_none() {
+                return Ok(answer_with(202, "", body_of(vec![])));
+            }
+            let answer = json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} });
+            let answer: &'static str = Box::leak(answer.to_string().into_boxed_str());
+            Ok::<_, BoxError>(answer_with(
+                200,
+                "application/json",
+                body_of(vec![Ok(answer)]),
+            ))
+        }
+    });
+    (http, seen)
+}
+
+#[tokio::test]
+async fn a_later_connection_goes_on_with_a_session() {
+    let (http, seen) = session_server("session-9");
+    let transport = StreamableHttpClientTransport::new(url(), http.clone());
+    let client = Client::new(Implementation::new("test-client", "1.0.0"));
+    client.connect(transport.clone()).await.unwrap();
+    let session = client.session(&transport).unwrap();
+    client.close().await;
+    assert!(!format!("{session:?}").contains("session-9"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    seen.lock().unwrap().clear();
+
+    let mut connections = Vec::new();
+    for _ in 0..2 {
+        let transport = StreamableHttpClientTransport::new(url(), http.clone());
+        let client = Client::new(Implementation::new("test-client", "1.0.0"));
+        client.resume(transport.clone(), &session).await.unwrap();
+        assert!(transport.is_in(&session));
+        assert!(client.session(&transport).unwrap().is(&session));
+        connections.push(client);
+    }
+    connections[0].ping().await.unwrap();
+    connections[1].ping().await.unwrap();
+    connections[0].ping().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // No handshake, no stream, and no id used twice.
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "POST ping 1 session-9 2025-06-18",
+            "POST ping 2 session-9 2025-06-18",
+            "POST ping 3 session-9 2025-06-18",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_session_the_caller_names_or_the_protocol_does_not_allow_is_not_kept() {
+    let mut headers = HeaderMap::new();
+    headers.insert("mcp-session-id", HeaderValue::from_static("from-caller"));
+    for (named, headers) in [
+        ("session-9", headers),
+        ("with a space", HeaderMap::new()),
+        (
+            Box::leak("x".repeat(1025).into_boxed_str()),
+            HeaderMap::new(),
+        ),
+    ] {
+        let (http, _) = session_server(named);
+        let transport = StreamableHttpClientTransport::with_options(
+            url(),
+            http,
+            StreamableHttpClientTransportOptions {
+                headers,
+                ..Default::default()
+            },
+        );
+        let client = Client::new(Implementation::new("test-client", "1.0.0"));
+        client.connect(transport.clone()).await.unwrap();
+        assert!(client.session(&transport).is_none(), "{named}");
+    }
+}
+
 #[tokio::test]
 async fn closes_without_a_request_and_ends_the_session_only_when_asked() {
     let requests = Requests::default();

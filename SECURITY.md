@@ -102,6 +102,11 @@ permissions.
 - Authenticated upstream requests and OAuth token requests follow redirects only
   within the same origin. Upstream responses are limited to 32 MiB, and error
   responses to 64 KiB.
+- The session an HTTP MCP server opens is reused only by calls of the same
+  access token to the same MCP, with the same URL, tailnet and credentials.
+  Its id is held in memory only, redacted from error messages, and gives no
+  access by itself: the access token and the approvals are checked at every
+  call.
 - npm MCP packages are run by Node.js in a sandbox the Linux kernel enforces,
   which no setting of a package and no flaw of the runtime lifts. With
   Landlock, a package reads the files it was installed with and the system's,

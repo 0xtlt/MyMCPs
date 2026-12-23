@@ -1,26 +1,28 @@
 //! HTTP MCPs: the connection the gateway opens to one for each request, with
-//! the credentials saved for it.
+//! the credentials saved for it. Tool calls may share a session across
+//! connections: see `http_sessions`.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
-use mymcps_core::crypto::Encryption;
+use mymcps_core::crypto::{Encryption, sha256_hex};
 use mymcps_core::models::{Mcp, McpAuthType};
 use mymcps_core::redaction::{
     carries_escaped_credentials, sanitize_mcp_diagnostic, sanitize_mcp_diagnostic_with,
     url_carries_credentials,
 };
 use mymcps_mcp::client::{
-    BoxError, Client, HttpRequest, HttpResponse, HttpSend, StreamableHttpClientTransport,
-    StreamableHttpClientTransportOptions, Transport,
+    BoxError, Client, ClientError, HttpRequest, HttpResponse, HttpSend, HttpSession,
+    StreamableHttpClientTransport, StreamableHttpClientTransportOptions, Transport, TransportError,
 };
+use mymcps_mcp::{Implementation, McpError};
 use mymcps_mcp_auth::{advertised_resource_metadata, extract_www_authenticate_params};
 use mymcps_net::{FetchRequest, Fetcher, UpstreamResponseLimits, parse_http_url};
 use mymcps_vine::js;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use url::Url;
 
 use crate::Upstream;
@@ -61,6 +63,119 @@ impl ConnectedHttpUpstream {
         self.client.close().await;
         self.transport.close().await;
     }
+
+    /// The failure of a request, without the session id a server may quote.
+    pub(crate) fn failure(&self, error: ClientError) -> UpstreamError {
+        let Some(id) = self
+            .transport
+            .session_id()
+            .filter(|id| error.to_string().contains(id))
+        else {
+            return error.into();
+        };
+        let redact = |message: &str| message.replace(&id, REDACTED);
+        match error {
+            ClientError::Transport(TransportError::StreamableHttp { code, message }) => {
+                ClientError::from(TransportError::StreamableHttp {
+                    code,
+                    message: redact(&message),
+                })
+                .into()
+            }
+            ClientError::Mcp(error) => {
+                ClientError::from(McpError::new(error.code, redact(&error.message))).into()
+            }
+            error => UpstreamError::other(redact(&error.to_string())),
+        }
+    }
+
+    /// What the server said if it answered 401, once.
+    fn take_unauthorized(&self) -> Option<UnauthorizedResponse> {
+        let mut details = self
+            .unauthorized
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        if let Some(id) = self.transport.session_id() {
+            for said in [&mut details.body, &mut details.www_authenticate] {
+                *said = said.replace(&id, REDACTED);
+            }
+        }
+        Some(details)
+    }
+}
+
+const REDACTED: &str = "[REDACTED]";
+
+/// Where the requests to an HTTP MCP go, and what they carry.
+pub(crate) struct HttpTarget {
+    endpoint: Url,
+    fetcher: Fetcher,
+    headers: HeaderMap,
+    client_info: Implementation,
+    fingerprint: String,
+}
+
+impl HttpTarget {
+    /// A digest of everything that decides which server is reached, and as
+    /// whom: equal for two targets only when a session opened through one may
+    /// be used through the other.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    fn connection(&self) -> ConnectedHttpUpstream {
+        let unauthorized: Arc<Mutex<Option<UnauthorizedResponse>>> = Arc::default();
+        ConnectedHttpUpstream {
+            client: Client::new(self.client_info.clone()),
+            transport: StreamableHttpClientTransport::with_options(
+                self.endpoint.clone(),
+                Arc::new(DiagnosticFetch {
+                    fetcher: self.fetcher.clone(),
+                    unauthorized: Arc::clone(&unauthorized),
+                }),
+                StreamableHttpClientTransportOptions {
+                    headers: self.headers.clone(),
+                    ..Default::default()
+                },
+            ),
+            unauthorized,
+        }
+    }
+
+    /// A connection that goes on with a session. Nothing is sent yet.
+    pub async fn resume(
+        &self,
+        session: &HttpSession,
+    ) -> Result<ConnectedHttpUpstream, UpstreamError> {
+        let connected = self.connection();
+        connected
+            .client
+            .resume(connected.transport.clone(), session)
+            .await?;
+        Ok(connected)
+    }
+}
+
+/// See [`HttpTarget::fingerprint`]. The credentials are in the headers. The
+/// generation tells a sign-in that was cleared and made again.
+fn fingerprint(mcp: &Mcp, endpoint: &Url, tailnet: Option<&str>, headers: &HeaderMap) -> String {
+    let mut sent: Vec<(&str, &[u8])> = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
+        .collect();
+    sent.sort_unstable();
+    sha256_hex(
+        &json!([
+            endpoint.as_str(),
+            tailnet,
+            mcp.team_id,
+            mcp.auth_type,
+            mcp.oauth_generation,
+            sent,
+        ])
+        .to_string(),
+    )
 }
 
 /// The most characters of a response that are looked at to quote it, once
@@ -341,6 +456,13 @@ impl Upstream {
         &self,
         mcp: &mut Mcp,
     ) -> Result<ConnectedHttpUpstream, UpstreamError> {
+        let target = self.http_target(mcp).await?;
+        self.open_http_session(&target, mcp).await
+    }
+
+    /// Where the requests to an HTTP MCP go and what they carry now, after
+    /// renewing its OAuth access token if it is about to expire.
+    pub(crate) async fn http_target(&self, mcp: &mut Mcp) -> Result<HttpTarget, UpstreamError> {
         let has_access_token = mcp
             .oauth_access_token
             .as_deref()
@@ -355,40 +477,35 @@ impl Upstream {
             return Err(UpstreamError::other("HTTP MCP is missing a URL"));
         };
         let endpoint = parse_http_url(http_url, "MCP URL")?;
-        let tailnet_fetcher = self.tailnet_fetcher(mcp, &endpoint).await?;
+        let route = self.tailnet_route(mcp, &endpoint).await?;
         let headers = header_map(&self.build_upstream_headers(mcp))?;
-        let unauthorized: Arc<Mutex<Option<UnauthorizedResponse>>> = Arc::default();
-        let transport = StreamableHttpClientTransport::with_options(
+        let tailnet = route.as_ref().map(|route| route.tailnet.as_str());
+        Ok(HttpTarget {
+            fingerprint: fingerprint(mcp, &endpoint, tailnet, &headers),
+            client_info: mcp_client_info_for_url(Some(http_url)),
+            fetcher: route.map_or_else(|| self.fetcher.clone(), |route| route.fetcher),
             endpoint,
-            Arc::new(DiagnosticFetch {
-                fetcher: tailnet_fetcher.unwrap_or_else(|| self.fetcher.clone()),
-                unauthorized: Arc::clone(&unauthorized),
-            }),
-            StreamableHttpClientTransportOptions {
-                headers,
-                ..Default::default()
-            },
-        );
-        let client = Client::new(mcp_client_info_for_url(Some(http_url)));
-
-        if let Err(error) = client.connect(transport.clone()).await {
-            let details = unauthorized
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            let Some(details) = details else {
-                return Err(error.into());
-            };
-            return Err(UpstreamError::Unauthorized(
-                details.diagnostic(&self.core.encryption, mcp),
-            ));
-        }
-
-        Ok(ConnectedHttpUpstream {
-            client,
-            transport,
-            unauthorized,
+            headers,
         })
+    }
+
+    /// Run the MCP handshake.
+    pub(crate) async fn open_http_session(
+        &self,
+        target: &HttpTarget,
+        mcp: &Mcp,
+    ) -> Result<ConnectedHttpUpstream, UpstreamError> {
+        let connected = target.connection();
+        let opened = connected.client.connect(connected.transport.clone()).await;
+        match opened {
+            Ok(()) => Ok(connected),
+            Err(error) => Err(match connected.take_unauthorized() {
+                Some(details) => {
+                    UpstreamError::Unauthorized(details.diagnostic(&self.core.encryption, mcp))
+                }
+                None => connected.failure(error),
+            }),
+        }
     }
 
     /// The failure of a tool call that the server answered HTTP 401, with
@@ -398,12 +515,7 @@ impl Upstream {
         connected: &ConnectedHttpUpstream,
         mcp: &Mcp,
     ) -> (UpstreamError, Option<Url>) {
-        let details = connected
-            .unauthorized
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .unwrap_or_default();
+        let details = connected.take_unauthorized().unwrap_or_default();
         (
             UpstreamError::Unauthorized(details.diagnostic(&self.core.encryption, mcp)),
             details.resource_metadata_url,
@@ -415,7 +527,8 @@ impl Upstream {
         let connected = self.connect_http_upstream(mcp).await?;
         let result = connected.client.list_tools().await;
         connected.close().await;
-        Ok(result?.tools.iter().map(UpstreamTool::from).collect())
+        let listed = result.map_err(|error| connected.failure(error))?;
+        Ok(listed.tools.iter().map(UpstreamTool::from).collect())
     }
 }
 

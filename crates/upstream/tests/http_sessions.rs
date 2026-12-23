@@ -1,0 +1,684 @@
+//! The sessions of HTTP MCPs from one tool call to the next, with a server
+//! that remembers what was done in each: `list_items` is refused until
+//! `read_guide` was called in the same session.
+
+mod support;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use futures::future::join_all;
+use mymcps_core::TestCore;
+use mymcps_core::models::{AccessToken, Mcp, McpAuthType};
+use mymcps_net::{AddressGuard, Fetcher};
+use mymcps_upstream::{HttpSessionLimits, SessionOwner, Upstream, UpstreamError};
+use serde_json::{Value, json};
+use support::*;
+
+const GUIDE_REQUIRED: &str = "guide_required";
+
+/// How the server answers a method, for a test that needs a fault.
+#[derive(Debug, Clone, Copy)]
+enum Fault {
+    /// An HTTP status, with a body that quotes the session id.
+    Status(u16),
+    /// A JSON-RPC error, with a message that quotes the session id.
+    Rpc(i64),
+    Silent,
+}
+
+#[derive(Default)]
+struct Memory {
+    opened: usize,
+    sessions: HashMap<String, Session>,
+    faults: HashMap<&'static str, Fault>,
+    /// The session of every tool call that arrived, with its tool.
+    calls: Vec<(String, String)>,
+}
+
+struct Session {
+    /// The credentials it was opened with. Any others are a leak.
+    opened_with: Vec<Option<String>>,
+    guide_read: bool,
+    request_ids: HashSet<String>,
+}
+
+struct StatefulServer {
+    http: LocalServer,
+    memory: Arc<Mutex<Memory>>,
+}
+
+impl StatefulServer {
+    async fn start() -> Self {
+        let memory: Arc<Mutex<Memory>> = Arc::default();
+        let http = local_server({
+            let memory = Arc::clone(&memory);
+            move |request| {
+                let answer = answer(&memory, &request);
+                async move {
+                    match answer {
+                        Some(answer) => answer,
+                        None => std::future::pending().await,
+                    }
+                }
+            }
+        })
+        .await;
+        Self { http, memory }
+    }
+
+    fn fail(&self, method: &'static str, fault: Fault) {
+        self.memory.lock().unwrap().faults.insert(method, fault);
+    }
+
+    fn recover(&self) {
+        self.memory.lock().unwrap().faults.clear();
+    }
+
+    fn end_sessions(&self) {
+        self.memory.lock().unwrap().sessions.clear();
+    }
+
+    fn opened(&self) -> usize {
+        self.memory.lock().unwrap().opened
+    }
+
+    fn calls(&self) -> Vec<(String, String)> {
+        self.memory.lock().unwrap().calls.clone()
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.http
+            .requests()
+            .iter()
+            .filter(|request| request.method == "POST")
+            .map(|request| request.json()["method"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+fn credentials(request: &Received) -> Vec<Option<String>> {
+    let mut sent = vec![Some(request.target.clone())];
+    for name in ["authorization", "x-api-key"] {
+        sent.push(request.header(name).map(str::to_owned));
+    }
+    sent
+}
+
+/// `None`: no answer at all.
+fn answer(memory: &Mutex<Memory>, request: &Received) -> Option<axum::response::Response> {
+    if request.method != "POST" {
+        return Some(respond(405, &[], Body::empty()));
+    }
+    let mut memory = memory.lock().unwrap();
+    let message = request.json();
+    let method = message["method"].as_str().unwrap();
+    let result = |result: Value| {
+        json!({ "jsonrpc": "2.0", "id": message["id"], "result": result }).to_string()
+    };
+    if method == "initialize" {
+        memory.opened += 1;
+        let id = format!("session-secret-{}", memory.opened);
+        memory.sessions.insert(
+            id.clone(),
+            Session {
+                opened_with: credentials(request),
+                guide_read: false,
+                request_ids: HashSet::from([message["id"].to_string()]),
+            },
+        );
+        return Some(respond(
+            200,
+            &[
+                ("Content-Type", "application/json"),
+                ("Mcp-Session-Id", id.as_str()),
+            ],
+            result(json!({
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "stateful", "version": "1.0.0" },
+            })),
+        ));
+    }
+    let id = request.header("mcp-session-id").unwrap().to_owned();
+    if method == "tools/call" {
+        let tool = message["params"]["name"].as_str().unwrap().to_owned();
+        memory.calls.push((id.clone(), tool));
+    }
+    match memory.faults.get(method) {
+        Some(Fault::Status(status)) => {
+            return Some(respond(*status, &[], format!("no luck in {id}")));
+        }
+        Some(Fault::Rpc(code)) => {
+            return Some(respond_json(
+                200,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "error": { "code": code, "message": format!("no luck in {id}") },
+                }),
+            ));
+        }
+        Some(Fault::Silent) => return None,
+        None => {}
+    }
+    let Some(session) = memory.sessions.get_mut(&id) else {
+        return Some(respond(404, &[], format!("unknown session {id}")));
+    };
+    assert_eq!(
+        session.opened_with,
+        credentials(request),
+        "a session was used with other credentials"
+    );
+    if message.get("id").is_none() {
+        return Some(respond(202, &[], Body::empty()));
+    }
+    assert!(
+        session.request_ids.insert(message["id"].to_string()),
+        "a request id was used twice in a session"
+    );
+    let text = match (method, message["params"]["name"].as_str()) {
+        ("ping", _) => {
+            return Some(respond(
+                200,
+                &[("Content-Type", "application/json")],
+                result(json!({})),
+            ));
+        }
+        (_, Some("read_guide")) => {
+            session.guide_read = true;
+            "the guide"
+        }
+        _ if session.guide_read => "the items",
+        _ => GUIDE_REQUIRED,
+    };
+    Some(respond(
+        200,
+        &[("Content-Type", "application/json")],
+        result(json!({ "content": [{ "type": "text", "text": text }] })),
+    ))
+}
+
+fn upstream_keeping(core: &TestCore, limits: HttpSessionLimits) -> Arc<Upstream> {
+    Upstream::builder(core.core.clone(), Default::default())
+        .fetcher(Fetcher::shared())
+        .address_guard(AddressGuard::system())
+        .http_session_limits(limits)
+        .build()
+}
+
+fn owner(token_id: i64, user_id: i64) -> SessionOwner {
+    SessionOwner::from(&AccessToken {
+        id: token_id,
+        created_by: user_id,
+        team_id: 1,
+        ..Default::default()
+    })
+}
+
+struct Fixture {
+    core: TestCore,
+    server: StatefulServer,
+    upstream: Arc<Upstream>,
+    mcp: Mcp,
+    owner: SessionOwner,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        Self::keeping(HttpSessionLimits::default()).await
+    }
+
+    async fn keeping(limits: HttpSessionLimits) -> Self {
+        let core = TestCore::new().await;
+        let server = StatefulServer::start().await;
+        let bearer = encrypt(&core, "first-credential");
+        let mcp = create_mcp(&core, |mcp| {
+            mcp.http_url = Some(server.http.url("/mcp"));
+            mcp.auth_type = McpAuthType::Bearer;
+            mcp.auth_bearer = bearer;
+            mcp.tool_timeout_seconds = Some(1);
+        })
+        .await;
+        Self {
+            upstream: upstream_keeping(&core, limits),
+            core,
+            server,
+            mcp,
+            owner: owner(1, 1),
+        }
+    }
+
+    async fn call_as(&self, owner: &SessionOwner, tool: &str) -> Result<String, UpstreamError> {
+        let mut mcp = self.mcp.clone();
+        self.upstream
+            .call_tool_as(owner, &mut mcp, tool, None)
+            .await
+            .map(|result| result["content"][0]["text"].as_str().unwrap().to_owned())
+    }
+
+    async fn call(&self, tool: &str) -> Result<String, UpstreamError> {
+        self.call_as(&self.owner, tool).await
+    }
+
+    async fn read_guide(&self) {
+        assert_eq!(self.call("read_guide").await.unwrap(), "the guide");
+    }
+
+    async fn items(&self) -> String {
+        self.call("list_items").await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn the_next_call_goes_on_with_the_session() {
+    let fixture = Fixture::new().await;
+    fixture.read_guide().await;
+    assert_eq!(fixture.items().await, "the items");
+    assert_eq!(fixture.items().await, "the items");
+
+    assert_eq!(fixture.server.opened(), 1);
+    assert_eq!(
+        fixture.server.methods(),
+        [
+            "initialize",
+            "notifications/initialized",
+            "tools/call",
+            "ping",
+            "tools/call",
+            "ping",
+            "tools/call",
+        ]
+    );
+    let requests = fixture.server.http.requests();
+    let last = requests.last().unwrap();
+    assert!(last.header("mcp-protocol-version").is_some());
+}
+
+#[tokio::test]
+async fn a_call_for_nobody_shares_no_session() {
+    let fixture = Fixture::new().await;
+    fixture.read_guide().await;
+    let result = fixture
+        .upstream
+        .call_tool(&mut fixture.mcp.clone(), "list_items", None)
+        .await
+        .unwrap();
+    assert_eq!(result["content"][0]["text"], GUIDE_REQUIRED);
+    // Nor does it take the place of the one that is kept.
+    assert_eq!(fixture.items().await, "the items");
+}
+
+#[tokio::test]
+async fn another_grant_person_team_or_mcp_has_a_session_of_its_own() {
+    let fixture = Fixture::new().await;
+    fixture.read_guide().await;
+
+    let token = AccessToken {
+        id: 1,
+        created_by: 1,
+        team_id: 1,
+        ..Default::default()
+    };
+    for other in [
+        AccessToken {
+            id: 2,
+            ..token.clone()
+        },
+        AccessToken {
+            created_by: 2,
+            ..token.clone()
+        },
+        AccessToken {
+            team_id: 2,
+            ..token.clone()
+        },
+        AccessToken {
+            created_at: token.created_at + chrono::Duration::days(1),
+            ..token.clone()
+        },
+    ] {
+        assert_eq!(
+            fixture
+                .call_as(&SessionOwner::from(&other), "list_items")
+                .await
+                .unwrap(),
+            GUIDE_REQUIRED
+        );
+    }
+
+    let mut same_server = fixture.mcp.clone();
+    same_server.id += 1;
+    let result = fixture
+        .upstream
+        .call_tool_as(&fixture.owner, &mut same_server, "list_items", None)
+        .await
+        .unwrap();
+    assert_eq!(result["content"][0]["text"], GUIDE_REQUIRED);
+
+    assert_eq!(fixture.items().await, "the items");
+}
+
+#[tokio::test]
+async fn a_change_of_how_the_mcp_is_reached_drops_the_session() {
+    type Change = fn(&TestCore, &mut Mcp);
+    let changes: [(&str, Change); 5] = [
+        ("credential", |core, mcp| {
+            mcp.auth_bearer = encrypt(core, "second-credential");
+        }),
+        ("URL", |_, mcp| {
+            mcp.http_url = mcp.http_url.as_ref().map(|url| format!("{url}?v=2"));
+        }),
+        ("kind of authentication", |core, mcp| {
+            mcp.auth_type = McpAuthType::Header;
+            mcp.auth_header_name = Some("X-Api-Key".into());
+            mcp.auth_header_value = encrypt(core, "first-credential");
+        }),
+        ("sign-in made again", |_, mcp| mcp.renew_oauth_generation()),
+        ("team", |_, mcp| mcp.team_id += 1),
+    ];
+    for (name, change) in changes {
+        let mut fixture = Fixture::new().await;
+        fixture.read_guide().await;
+        assert_eq!(fixture.items().await, "the items", "{name}");
+        let before = fixture.mcp.clone();
+
+        change(&fixture.core, &mut fixture.mcp);
+        assert_eq!(fixture.items().await, GUIDE_REQUIRED, "{name}");
+        // Coming back to what it was does not bring the session back.
+        fixture.mcp = before;
+        assert_eq!(fixture.items().await, GUIDE_REQUIRED, "{name}");
+        assert_eq!(fixture.server.opened(), 3, "{name}");
+    }
+}
+
+/// Ciphertext differs every time a secret is saved, the secret does not.
+#[tokio::test]
+async fn saving_the_same_configuration_keeps_the_session() {
+    let mut fixture = Fixture::new().await;
+    fixture.read_guide().await;
+    fixture.mcp.auth_bearer = encrypt(&fixture.core, "first-credential");
+    fixture.mcp.name = "Another name".into();
+    fixture.mcp.tool_timeout_seconds = Some(30);
+    assert_eq!(fixture.items().await, "the items");
+}
+
+#[tokio::test]
+async fn a_renewed_oauth_access_token_drops_the_session() {
+    let mut fixture = Fixture::new().await;
+    let later = mymcps_core::Timestamp::now() + chrono::Duration::hours(1);
+    fixture.mcp.auth_type = McpAuthType::Auto;
+    fixture.mcp.oauth_access_token = encrypt(&fixture.core, "oauth-first");
+    fixture.mcp.oauth_token_expires_at = Some(later);
+    fixture.mcp.save(&*fixture.core.db).await.unwrap();
+    fixture.read_guide().await;
+    assert_eq!(fixture.items().await, "the items");
+
+    // Another call renewed it: this one still holds the row from before.
+    let mut renewed = fixture.mcp.clone();
+    renewed.oauth_access_token = encrypt(&fixture.core, "oauth-second");
+    renewed.save(&*fixture.core.db).await.unwrap();
+    fixture.mcp = renewed;
+    assert_eq!(fixture.items().await, GUIDE_REQUIRED);
+}
+
+#[tokio::test]
+async fn an_idle_session_expires() {
+    let fixture = Fixture::keeping(HttpSessionLimits {
+        idle: Duration::from_secs(2),
+        ..Default::default()
+    })
+    .await;
+    fixture.read_guide().await;
+    // Each use starts the wait again.
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(fixture.items().await, "the items");
+    }
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(fixture.items().await, GUIDE_REQUIRED);
+}
+
+#[tokio::test]
+async fn a_session_in_use_expires_at_the_end_of_its_lifetime() {
+    let fixture = Fixture::keeping(HttpSessionLimits {
+        lifetime: Duration::from_millis(500),
+        ..Default::default()
+    })
+    .await;
+    fixture.read_guide().await;
+    let mut answers = Vec::new();
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        answers.push(fixture.items().await);
+    }
+    assert_eq!(answers.last().unwrap(), GUIDE_REQUIRED);
+}
+
+#[tokio::test]
+async fn the_session_unused_the_longest_makes_room() {
+    let fixture = Fixture::keeping(HttpSessionLimits {
+        capacity: 2,
+        ..Default::default()
+    })
+    .await;
+    let (first, second, third) = (owner(1, 1), owner(2, 1), owner(3, 1));
+    for owner in [&first, &second] {
+        fixture.call_as(owner, "read_guide").await.unwrap();
+    }
+    fixture.call_as(&first, "list_items").await.unwrap();
+    fixture.call_as(&third, "read_guide").await.unwrap();
+
+    for (owner, answer) in [(&first, "the items"), (&third, "the items")] {
+        assert_eq!(fixture.call_as(owner, "list_items").await.unwrap(), answer);
+    }
+    assert_eq!(
+        fixture.call_as(&second, "list_items").await.unwrap(),
+        GUIDE_REQUIRED
+    );
+}
+
+#[tokio::test]
+async fn keeps_nothing_when_no_session_may_be_kept() {
+    let fixture = Fixture::keeping(HttpSessionLimits {
+        capacity: 0,
+        ..Default::default()
+    })
+    .await;
+    fixture.read_guide().await;
+    assert_eq!(fixture.items().await, GUIDE_REQUIRED);
+}
+
+#[tokio::test]
+async fn a_session_the_server_ended_is_replaced_before_the_call_is_sent() {
+    let fixture = Fixture::new().await;
+    fixture.read_guide().await;
+    fixture.server.end_sessions();
+
+    assert_eq!(fixture.items().await, GUIDE_REQUIRED);
+    fixture.read_guide().await;
+    assert_eq!(fixture.items().await, "the items");
+    assert_eq!(fixture.server.opened(), 2);
+    let tools: Vec<String> = fixture
+        .server
+        .calls()
+        .into_iter()
+        .map(|(_, tool)| tool)
+        .collect();
+    assert_eq!(
+        tools,
+        ["read_guide", "list_items", "read_guide", "list_items"]
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_does_not_answer_a_ping_in_time_is_replaced() {
+    let fixture = Fixture::new().await;
+    fixture.read_guide().await;
+    fixture.server.fail("ping", Fault::Silent);
+    assert_eq!(fixture.items().await, GUIDE_REQUIRED);
+}
+
+#[tokio::test]
+async fn a_server_that_does_not_know_ping_keeps_its_session() {
+    let fixture = Fixture::new().await;
+    fixture.read_guide().await;
+    fixture.server.fail("ping", Fault::Rpc(-32601));
+    assert_eq!(fixture.items().await, "the items");
+}
+
+/// Whatever a call failed with, it reached the server once, and the next
+/// one does not go on with a session nothing is known of.
+#[tokio::test]
+async fn a_call_that_failed_is_never_sent_again() {
+    for (fault, message) in [
+        (
+            Fault::Status(404),
+            "The remote MCP server ended the session of the earlier calls (HTTP 404). This call was not sent again. Repeat what the session needs, then call again.",
+        ),
+        (
+            Fault::Status(500),
+            "Streamable HTTP error: Error POSTing to endpoint: no luck in [REDACTED]",
+        ),
+        (
+            Fault::Status(401),
+            "MCP server returned HTTP 401. Response: no luck in [REDACTED]",
+        ),
+        (
+            Fault::Silent,
+            "The remote MCP server did not answer within 1 second, the tool call timeout of this MCP.",
+        ),
+    ] {
+        let fixture = Fixture::new().await;
+        fixture.read_guide().await;
+        fixture.server.fail("tools/call", fault);
+
+        let error = fixture.call("delete_item").await.unwrap_err();
+        assert_eq!(error.to_string(), message);
+        assert!(!format!("{error:?}").contains("session-secret"));
+        assert_eq!(
+            error.is_session_ended(),
+            matches!(fault, Fault::Status(404))
+        );
+        let sent = fixture.server.calls();
+        assert_eq!(
+            sent.iter()
+                .filter(|(_, tool)| tool == "delete_item")
+                .count(),
+            1,
+            "{fault:?}"
+        );
+
+        fixture.server.recover();
+        assert_eq!(fixture.items().await, GUIDE_REQUIRED, "{fault:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_error_the_server_answers_with_keeps_the_session() {
+    let fixture = Fixture::new().await;
+    fixture.read_guide().await;
+    fixture.server.fail("tools/call", Fault::Rpc(-32602));
+    let error = fixture.call("nope").await.unwrap_err();
+    assert_eq!(error.to_string(), "MCP error -32602: no luck in [REDACTED]");
+    fixture.server.recover();
+    assert_eq!(fixture.items().await, "the items");
+}
+
+#[tokio::test]
+async fn calls_made_at_the_same_time_share_one_session() {
+    let fixture = Fixture::new().await;
+    // Several find no session, and each opens one.
+    let calls = (0..12).map(|_| fixture.call("read_guide"));
+    for answer in join_all(calls).await {
+        assert_eq!(answer.unwrap(), "the guide");
+    }
+    let used: HashSet<String> = fixture
+        .server
+        .calls()
+        .into_iter()
+        .map(|(session, _)| session)
+        .collect();
+    assert_eq!(used.len(), 1, "{used:?}");
+
+    // They go on with it side by side: the server refuses an id used twice.
+    for answer in join_all((0..12).map(|_| fixture.call("list_items"))).await {
+        assert_eq!(answer.unwrap(), "the items");
+    }
+}
+
+#[tokio::test]
+async fn owners_that_call_at_the_same_time_never_share() {
+    let fixture = Fixture::new().await;
+    let owners: Vec<SessionOwner> = (1..=8).map(|id| owner(id, id)).collect();
+    for answer in join_all(
+        owners
+            .iter()
+            .step_by(2)
+            .map(|owner| fixture.call_as(owner, "read_guide")),
+    )
+    .await
+    {
+        answer.unwrap();
+    }
+    let answers = join_all(
+        owners
+            .iter()
+            .map(|owner| fixture.call_as(owner, "list_items")),
+    )
+    .await;
+    for (index, answer) in answers.into_iter().enumerate() {
+        let expected = if index % 2 == 0 {
+            "the items"
+        } else {
+            GUIDE_REQUIRED
+        };
+        assert_eq!(answer.unwrap(), expected, "owner {index}");
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_mcp_leaves_no_session() {
+    let fixture = Fixture::new().await;
+    fixture.read_guide().await;
+    fixture.upstream.forget_mcp(fixture.mcp.id + 1);
+    assert_eq!(fixture.items().await, "the items");
+    fixture.upstream.forget_mcp(fixture.mcp.id);
+    assert_eq!(fixture.items().await, GUIDE_REQUIRED);
+}
+
+#[tokio::test]
+async fn a_server_without_sessions_is_called_as_before() {
+    let core = TestCore::new().await;
+    let (upstream, calls) = upstream(&core, |call| {
+        mcp_answer(call, &json!([]), &json!({ "content": [] }))
+    });
+    let mut mcp = create_mcp(&core, |mcp| {
+        mcp.http_url = Some("https://mcp.example/mcp".into());
+    })
+    .await;
+    for _ in 0..2 {
+        calls.clear();
+        upstream
+            .call_tool_as(&owner(1, 1), &mut mcp, "search", None)
+            .await
+            .unwrap();
+        let sent: Vec<Value> = calls
+            .posts()
+            .iter()
+            .map(|call| call.json()["method"].clone())
+            .collect();
+        assert_eq!(
+            sent,
+            ["initialize", "notifications/initialized", "tools/call"]
+        );
+        assert!(
+            calls
+                .all()
+                .iter()
+                .all(|call| call.header("mcp-session-id").is_none())
+        );
+    }
+}

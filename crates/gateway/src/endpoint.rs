@@ -25,7 +25,7 @@ use mymcps_mcp::server::{
     HandlerError, RequestBody, ResponseBody, ServerOptions, ToolHandler, handle_request,
 };
 use mymcps_upstream::approvals::with_approval_notes;
-use mymcps_upstream::{Upstream, UpstreamError, parse_namespaced_tool};
+use mymcps_upstream::{SessionOwner, Upstream, UpstreamError, parse_namespaced_tool};
 use mymcps_vine::js::json_stringify;
 use serde_json::{Map, Value, json};
 
@@ -542,7 +542,12 @@ impl Session {
         }
 
         self.upstream
-            .call_tool(mcp, tool_name, args.cloned())
+            .call_tool_as(
+                &SessionOwner::from(&self.access_token),
+                mcp,
+                tool_name,
+                args.cloned(),
+            )
             .await
             .map(Attempt::Ran)
             .map_err(|error| Failure {
@@ -635,15 +640,16 @@ struct Failure {
     /// What went wrong. It is redacted before it goes anywhere.
     message: String,
     /// What the agent is told: a timeout, which lets it call again with less
-    /// to wait for, or a sign-in to ask a person for. Any other failure can
-    /// quote a secret, and the agent only reads that the call failed.
+    /// to wait for, a session that ended, or a sign-in to ask a person for.
+    /// Any other failure can quote a secret, and the agent only reads that
+    /// the call failed.
     for_agent: Option<String>,
 }
 
 /// What an agent is told of a failed call, when that helps and holds no
 /// secret: nothing the upstream said is in it.
 fn message_for_agent(mcp: &Mcp, error: &UpstreamError) -> Option<String> {
-    if error.is_tool_timeout() {
+    if error.is_tool_timeout() || error.is_session_ended() {
         return Some(error.to_string());
     }
     if mcp.transport != McpTransport::Http || !error.is_sign_in_refused() {
