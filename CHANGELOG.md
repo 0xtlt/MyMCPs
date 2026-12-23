@@ -4,6 +4,10 @@ Notable project changes are recorded here in English. Sections are organized by 
 
 ## 2026-12-23
 
+### Changed
+
+- Released version [0.8.3](https://github.com/0xtlt/MyMCPs/releases/tag/v0.8.3).
+
 ### Fixed
 
 - **HTTP MCPs with sessions**: tool calls of one access token now go on with the same upstream MCP session (`Mcp-Session-Id`), including calls made by separate `mymcp call` commands. A server that requires one tool before another in the same session no longer refuses the second. A session is never shared between access tokens or MCPs, and it is dropped after 30 minutes unused, after 8 hours, when the credentials, URL or tailnet of the MCP change (a renewed OAuth access token included), or when the server ends it or refuses the access. A call that fails (a timeout, HTTP 429 or 5xx, an error of the tool) keeps the session. A tool call is never sent twice: when the server ends the session under a call, or is too busy to confirm it within 30 seconds before one, the agent is told so. Access and approvals are still checked at every call. Servers without sessions are called as before. See [docs/cli.md](docs/cli.md#mcp-servers-that-keep-a-session).
