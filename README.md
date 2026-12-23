@@ -152,6 +152,8 @@ The page you approve on is written by MyMCPs from the call itself, never by the 
 
 A tool call waits 60 seconds for its answer, then fails and tells the agent so. Some tools take longer on purpose, a tool that waits for another agent to finish for one: set **Tool call timeout** in the MCP's dialog. An HTTP MCP may wait up to 300 seconds, since the server only holds a connection open meanwhile. An npm MCP may wait up to 120 seconds, since its package runs on your server for the whole call. Built-in MCPs have no such setting: each request to their service has a timeout of its own. The AI client that calls MyMCPs has its own limit as well.
 
+When the server of an HTTP MCP keeps a session, a call may first wait up to 30 seconds for it to confirm that session, on top of this timeout: see [docs/cli.md](docs/cli.md#mcp-servers-that-keep-a-session).
+
 ## How to deploy to my Coolify
 
 This repository includes a production Docker image, a Compose service, and a `coolify.json` profile.

@@ -1,26 +1,28 @@
 //! HTTP MCPs: the connection the gateway opens to one for each request, with
-//! the credentials saved for it.
+//! the credentials saved for it. Tool calls may share a session across
+//! connections: see `http_sessions`.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
-use mymcps_core::crypto::Encryption;
+use mymcps_core::crypto::{Encryption, sha256_hex};
 use mymcps_core::models::{Mcp, McpAuthType};
 use mymcps_core::redaction::{
-    carries_escaped_credentials, sanitize_mcp_diagnostic, sanitize_mcp_diagnostic_with,
+    carries_escaped_credentials, mentions, sanitize_mcp_diagnostic, sanitize_mcp_diagnostic_with,
     url_carries_credentials,
 };
 use mymcps_mcp::client::{
-    BoxError, Client, HttpRequest, HttpResponse, HttpSend, StreamableHttpClientTransport,
-    StreamableHttpClientTransportOptions, Transport,
+    BoxError, Client, ClientError, HttpRequest, HttpResponse, HttpSend, HttpSession,
+    StreamableHttpClientTransport, StreamableHttpClientTransportOptions, Transport, TransportError,
 };
+use mymcps_mcp::{Implementation, McpError};
 use mymcps_mcp_auth::{advertised_resource_metadata, extract_www_authenticate_params};
 use mymcps_net::{FetchRequest, Fetcher, UpstreamResponseLimits, parse_http_url};
 use mymcps_vine::js;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use url::Url;
 
 use crate::Upstream;
@@ -61,6 +63,130 @@ impl ConnectedHttpUpstream {
         self.client.close().await;
         self.transport.close().await;
     }
+
+    /// The failure of a request, without the session id a server may quote.
+    ///
+    /// The secrets of the MCP go with it, though callers redact them too:
+    /// once the id is gone, a secret it was a part of is not recognised.
+    pub(crate) fn failure(
+        &self,
+        encryption: &Encryption,
+        mcp: &Mcp,
+        error: ClientError,
+    ) -> UpstreamError {
+        let session_ids = self.transport.session_ids();
+        let said = error.to_string();
+        if !session_ids.iter().any(|id| mentions(&said, id)) {
+            return error.into();
+        }
+        let redact = |message: &str| redact_quote(encryption, mcp, &session_ids, message);
+        match error {
+            ClientError::Transport(TransportError::StreamableHttp { code, message }) => {
+                ClientError::from(TransportError::StreamableHttp {
+                    code,
+                    message: redact(&message),
+                })
+                .into()
+            }
+            ClientError::Mcp(error) => {
+                ClientError::from(McpError::new(error.code, redact(&error.message))).into()
+            }
+            _ => UpstreamError::other(redact(&said)),
+        }
+    }
+
+    /// What the server said if it answered 401, once.
+    fn take_unauthorized(&self) -> Option<UnauthorizedResponse> {
+        self.unauthorized
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+const REDACTED: &str = "[REDACTED]";
+
+/// What a server said, without the credentials of the MCP nor the ids of its
+/// sessions, and cut to [`QUOTED_RESPONSE_CHARS`]. They are looked for
+/// together, in the text as the server wrote it: an id can be a few
+/// characters that are also in a secret, or overlap one.
+fn redact_quote(encryption: &Encryption, mcp: &Mcp, session_ids: &[String], said: &str) -> String {
+    let session_ids = || session_ids.iter().map(String::as_str);
+    if carries_escaped_credentials(encryption, said, mcp, session_ids()) {
+        return REDACTED.to_owned();
+    }
+    sanitize_mcp_diagnostic_with(encryption, said, mcp, QUOTED_RESPONSE_CHARS, session_ids())
+}
+
+/// Where the requests to an HTTP MCP go, and what they carry.
+pub(crate) struct HttpTarget {
+    endpoint: Url,
+    fetcher: Fetcher,
+    headers: HeaderMap,
+    client_info: Implementation,
+    fingerprint: String,
+}
+
+impl HttpTarget {
+    /// A digest of everything that decides which server is reached, and as
+    /// whom: equal for two targets only when a session opened through one may
+    /// be used through the other.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    fn connection(&self) -> ConnectedHttpUpstream {
+        let unauthorized: Arc<Mutex<Option<UnauthorizedResponse>>> = Arc::default();
+        ConnectedHttpUpstream {
+            client: Client::new(self.client_info.clone()),
+            transport: StreamableHttpClientTransport::with_options(
+                self.endpoint.clone(),
+                Arc::new(DiagnosticFetch {
+                    fetcher: self.fetcher.clone(),
+                    unauthorized: Arc::clone(&unauthorized),
+                }),
+                StreamableHttpClientTransportOptions {
+                    headers: self.headers.clone(),
+                    ..Default::default()
+                },
+            ),
+            unauthorized,
+        }
+    }
+
+    /// A connection that goes on with a session. Nothing is sent yet.
+    pub async fn resume(
+        &self,
+        session: &HttpSession,
+    ) -> Result<ConnectedHttpUpstream, UpstreamError> {
+        let connected = self.connection();
+        connected
+            .client
+            .resume(connected.transport.clone(), session)
+            .await?;
+        Ok(connected)
+    }
+}
+
+/// See [`HttpTarget::fingerprint`]. The credentials are in the headers. The
+/// generation tells a sign-in that was cleared and made again.
+fn fingerprint(mcp: &Mcp, endpoint: &Url, tailnet: Option<&str>, headers: &HeaderMap) -> String {
+    let mut sent: Vec<(&str, &[u8])> = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
+        .collect();
+    sent.sort_unstable();
+    sha256_hex(
+        &json!([
+            endpoint.as_str(),
+            tailnet,
+            mcp.team_id,
+            mcp.auth_type,
+            mcp.oauth_generation,
+            sent,
+        ])
+        .to_string(),
+    )
 }
 
 /// The most characters of a response that are looked at to quote it, once
@@ -83,18 +209,12 @@ struct UnauthorizedResponse {
 impl UnauthorizedResponse {
     /// What the server said, as one redacted sentence. The secrets go before
     /// anything is cut or compacted: a part of one is not recognised.
-    fn diagnostic(&self, encryption: &Encryption, mcp: &Mcp) -> String {
+    fn diagnostic(&self, encryption: &Encryption, mcp: &Mcp, session_ids: &[String]) -> String {
         let quoted = |value: &str, carries_credentials: bool| {
-            if carries_credentials || carries_escaped_credentials(encryption, value, mcp) {
-                return "[REDACTED]".to_owned();
+            if carries_credentials {
+                return REDACTED.to_owned();
             }
-            compact_diagnostic(Some(&sanitize_mcp_diagnostic_with(
-                encryption,
-                value,
-                mcp,
-                QUOTED_RESPONSE_CHARS,
-                [],
-            )))
+            compact_diagnostic(Some(&redact_quote(encryption, mcp, session_ids, value)))
         };
         // A URL that would not be requested is not quoted either, whichever
         // challenge names it, and the body can repeat it, escaped in any way.
@@ -341,6 +461,13 @@ impl Upstream {
         &self,
         mcp: &mut Mcp,
     ) -> Result<ConnectedHttpUpstream, UpstreamError> {
+        let target = self.http_target(mcp).await?;
+        self.open_http_session(&target, mcp).await
+    }
+
+    /// Where the requests to an HTTP MCP go and what they carry now, after
+    /// renewing its OAuth access token if it is about to expire.
+    pub(crate) async fn http_target(&self, mcp: &mut Mcp) -> Result<HttpTarget, UpstreamError> {
         let has_access_token = mcp
             .oauth_access_token
             .as_deref()
@@ -355,40 +482,37 @@ impl Upstream {
             return Err(UpstreamError::other("HTTP MCP is missing a URL"));
         };
         let endpoint = parse_http_url(http_url, "MCP URL")?;
-        let tailnet_fetcher = self.tailnet_fetcher(mcp, &endpoint).await?;
+        let route = self.tailnet_route(mcp, &endpoint).await?;
         let headers = header_map(&self.build_upstream_headers(mcp))?;
-        let unauthorized: Arc<Mutex<Option<UnauthorizedResponse>>> = Arc::default();
-        let transport = StreamableHttpClientTransport::with_options(
+        let tailnet = route.as_ref().map(|route| route.tailnet.as_str());
+        Ok(HttpTarget {
+            fingerprint: fingerprint(mcp, &endpoint, tailnet, &headers),
+            client_info: mcp_client_info_for_url(Some(http_url)),
+            fetcher: route.map_or_else(|| self.fetcher.clone(), |route| route.fetcher),
             endpoint,
-            Arc::new(DiagnosticFetch {
-                fetcher: tailnet_fetcher.unwrap_or_else(|| self.fetcher.clone()),
-                unauthorized: Arc::clone(&unauthorized),
-            }),
-            StreamableHttpClientTransportOptions {
-                headers,
-                ..Default::default()
-            },
-        );
-        let client = Client::new(mcp_client_info_for_url(Some(http_url)));
-
-        if let Err(error) = client.connect(transport.clone()).await {
-            let details = unauthorized
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            let Some(details) = details else {
-                return Err(error.into());
-            };
-            return Err(UpstreamError::Unauthorized(
-                details.diagnostic(&self.core.encryption, mcp),
-            ));
-        }
-
-        Ok(ConnectedHttpUpstream {
-            client,
-            transport,
-            unauthorized,
+            headers,
         })
+    }
+
+    /// Run the MCP handshake.
+    pub(crate) async fn open_http_session(
+        &self,
+        target: &HttpTarget,
+        mcp: &Mcp,
+    ) -> Result<ConnectedHttpUpstream, UpstreamError> {
+        let connected = target.connection();
+        let opened = connected.client.connect(connected.transport.clone()).await;
+        match opened {
+            Ok(()) => Ok(connected),
+            Err(error) => Err(match connected.take_unauthorized() {
+                Some(details) => UpstreamError::Unauthorized(details.diagnostic(
+                    &self.core.encryption,
+                    mcp,
+                    &connected.transport.session_ids(),
+                )),
+                None => connected.failure(&self.core.encryption, mcp, error),
+            }),
+        }
     }
 
     /// The failure of a tool call that the server answered HTTP 401, with
@@ -398,14 +522,14 @@ impl Upstream {
         connected: &ConnectedHttpUpstream,
         mcp: &Mcp,
     ) -> (UpstreamError, Option<Url>) {
-        let details = connected
-            .unauthorized
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .unwrap_or_default();
+        let details = connected.take_unauthorized().unwrap_or_default();
+        let session_ids = connected.transport.session_ids();
         (
-            UpstreamError::Unauthorized(details.diagnostic(&self.core.encryption, mcp)),
+            UpstreamError::Unauthorized(details.diagnostic(
+                &self.core.encryption,
+                mcp,
+                &session_ids,
+            )),
             details.resource_metadata_url,
         )
     }
@@ -415,7 +539,9 @@ impl Upstream {
         let connected = self.connect_http_upstream(mcp).await?;
         let result = connected.client.list_tools().await;
         connected.close().await;
-        Ok(result?.tools.iter().map(UpstreamTool::from).collect())
+        let listed =
+            result.map_err(|error| connected.failure(&self.core.encryption, mcp, error))?;
+        Ok(listed.tools.iter().map(UpstreamTool::from).collect())
     }
 }
 
@@ -469,12 +595,59 @@ mod tests {
                 www_authenticate: format!("Bearer realm={said}"),
                 ..Default::default()
             };
-            let diagnostic = response.diagnostic(&encryption, &mcp);
+            let diagnostic = response.diagnostic(&encryption, &mcp, &[]);
             for part in ["opaque", "pass", "phrase"] {
                 assert!(!diagnostic.contains(part), "{part} in {diagnostic}");
             }
             assert!(diagnostic.contains("[REDACT"), "{diagnostic}");
         }
+    }
+
+    #[test]
+    fn a_session_id_never_hides_a_part_of_a_secret() {
+        let encryption = Encryption::new(mymcps_core::config::TEST_APP_KEY);
+        let secret = "fake-left-k7-right";
+        let mcp = Mcp {
+            auth_bearer: mymcps_core::secrets::encrypt_secret(&encryption, Some(secret)),
+            ..Default::default()
+        };
+        // In the secret, across either of its ends, equal to it, a part of
+        // the mark, and a part of what announces a credential.
+        for id in [
+            "k7",
+            "right-and-session",
+            "session-fake",
+            secret,
+            "RED",
+            "e",
+            "Bearer",
+            "token",
+        ] {
+            let said = format!(
+                "refused {secret} right-and-session session-{secret}-and-session \
+                 {id}; Bearer unsaved-1 token=unsaved-2 end"
+            );
+            let response = UnauthorizedResponse {
+                body: said.clone(),
+                www_authenticate: format!("Basic realm=\"{said}\""),
+                ..Default::default()
+            };
+            let ids = [id.to_owned()];
+            for shown in [
+                redact_quote(&encryption, &mcp, &ids, &said),
+                response.diagnostic(&encryption, &mcp, &ids),
+            ] {
+                for part in ["fake", "left", "k7", "unsaved", "nsav"] {
+                    assert!(!shown.contains(part), "{id}: {part} in {shown}");
+                }
+                assert!(shown.contains(REDACTED), "{id}: {shown}");
+            }
+        }
+        // Around an id that is escaped, nothing is kept.
+        assert_eq!(
+            redact_quote(&encryption, &mcp, &["fake/id".to_owned()], "no fake%2fid"),
+            REDACTED
+        );
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::Upstream;
 use crate::approvals::with_approval_notes;
 use crate::error::UpstreamError;
 use crate::http_client::UpstreamTool;
+use crate::http_sessions::SessionOwner;
 use crate::validators::NAMESPACED_TOOL_VALIDATOR;
 
 /// A tool of the eager gateway: an upstream tool with the MCP it belongs to.
@@ -71,9 +72,11 @@ impl Upstream {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Forget what an MCP that was deleted listed.
-    pub fn forget_tool_count(&self, mcp_id: i64) {
+    /// Forget what an MCP that was deleted listed, and the sessions its
+    /// server opened.
+    pub fn forget_mcp(&self, mcp_id: i64) {
         self.tool_counts().counts.remove(&mcp_id);
+        self.http_sessions.forget_mcp(mcp_id);
     }
 
     async fn list_tools(&self, mcp: &mut Mcp) -> Result<Vec<UpstreamTool>, UpstreamError> {
@@ -142,28 +145,63 @@ impl Upstream {
     /// sign-in when it signs in by itself: a server may list its tools to
     /// anyone and only ask for an account when one is called, which no test
     /// of the connection shows.
+    ///
+    /// An HTTP MCP is called in a session of its own. See
+    /// [`call_tool_as`](Self::call_tool_as) for calls that share one.
     pub async fn call_tool(
         &self,
         mcp: &mut Mcp,
         tool_name: &str,
         arguments: Option<Map<String, Value>>,
     ) -> Result<Value, UpstreamError> {
+        self.call_tool_in(mcp, tool_name, arguments, None).await
+    }
+
+    /// [`call_tool`](Self::call_tool) for an access token: when the server of
+    /// an HTTP MCP opens a session, the next call of the same token goes on
+    /// with it, see `http_sessions`. The caller checks first, at
+    /// every call, that the token may make it.
+    ///
+    /// The call is sent once. When the server ended the session just before
+    /// it arrived, it fails with [`UpstreamError::SessionEnded`]. It is not
+    /// sent at all, and fails with [`UpstreamError::SessionUnconfirmed`],
+    /// when the server is too busy to say whether it knows the session.
+    pub async fn call_tool_as(
+        &self,
+        owner: &SessionOwner,
+        mcp: &mut Mcp,
+        tool_name: &str,
+        arguments: Option<Map<String, Value>>,
+    ) -> Result<Value, UpstreamError> {
+        self.call_tool_in(mcp, tool_name, arguments, Some(owner))
+            .await
+    }
+
+    async fn call_tool_in(
+        &self,
+        mcp: &mut Mcp,
+        tool_name: &str,
+        arguments: Option<Map<String, Value>>,
+        owner: Option<&SessionOwner>,
+    ) -> Result<Value, UpstreamError> {
         let timeout = mcp.tool_timeout();
         let timed_out = |transport| UpstreamError::ToolTimeout { transport, timeout };
         match mcp.transport {
             McpTransport::Builtin => Ok(self.call_builtin_tool(mcp, tool_name, arguments).await?),
             McpTransport::Http => {
-                let connected = match self.connect_http_upstream(mcp).await {
-                    Ok(connected) => connected,
+                let connection = match self.connect_for_call(mcp, owner).await {
+                    Ok(connection) => connection,
                     Err(error) => {
                         self.note_refused_call(mcp, &error, None).await;
                         return Err(error);
                     }
                 };
+                let connected = &connection.connected;
                 let result = connected
                     .client
                     .call_tool_within(tool_name, Some(arguments.unwrap_or_default()), timeout)
                     .await;
+                connection.settle(&result);
                 connected.close().await;
                 match result {
                     Ok(result) => {
@@ -176,8 +214,7 @@ impl Upstream {
                         Err(timed_out(McpTransport::Http))
                     }
                     Err(error) if error.is_unauthorized() => {
-                        let (error, resource_metadata_url) =
-                            self.unauthorized_call(&connected, mcp);
+                        let (error, resource_metadata_url) = self.unauthorized_call(connected, mcp);
                         let challenge = ToolChallenge {
                             tool_name,
                             resource_metadata_url,
@@ -185,7 +222,7 @@ impl Upstream {
                         self.note_refused_call(mcp, &error, Some(challenge)).await;
                         Err(error)
                     }
-                    Err(error) => Err(error.into()),
+                    Err(error) => Err(connection.failure(&self.core.encryption, mcp, error)),
                 }
             }
             McpTransport::Npm => self

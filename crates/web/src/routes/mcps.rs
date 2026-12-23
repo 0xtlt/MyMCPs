@@ -1331,7 +1331,7 @@ pub async fn destroy(
     mcp.delete(&*state.core.db).await?;
     discard_sandbox(&state.upstream, mcp.id).await;
     discard_uploads(&state.upstream, mcp.id).await;
-    state.upstream.forget_tool_count(mcp.id);
+    state.upstream.forget_mcp(mcp.id);
     session.flash("success", "MCP deleted");
     Ok(navigate(&headers, &registry(&uri)))
 }

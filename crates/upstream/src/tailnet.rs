@@ -113,6 +113,14 @@ fn describe(state: &TailnetState) -> String {
     }
 }
 
+/// How the requests of an MCP reach its server through a tailnet.
+pub(crate) struct TailnetRoute {
+    pub fetcher: Fetcher,
+    /// Names the tailnet: its id, and the MagicDNS suffix of the network its
+    /// node was in when the route was made.
+    pub tailnet: String,
+}
+
 /// How a tailnet stands when the server starts it.
 #[derive(Debug)]
 pub struct TailnetStart {
@@ -139,6 +147,19 @@ impl Upstream {
         mcp: &Mcp,
         url: &Url,
     ) -> Result<Option<Fetcher>, UpstreamError> {
+        Ok(self
+            .tailnet_route(mcp, url)
+            .await?
+            .map(|route| route.fetcher))
+    }
+
+    /// [`tailnet_fetcher`](Self::tailnet_fetcher), with the tailnet the
+    /// fetcher is pinned to.
+    pub(crate) async fn tailnet_route(
+        &self,
+        mcp: &Mcp,
+        url: &Url,
+    ) -> Result<Option<TailnetRoute>, UpstreamError> {
         let Some(id) = mcp
             .tailnet_id
             .filter(|_| mcp.transport == McpTransport::Http)
@@ -234,9 +255,10 @@ impl Upstream {
         }
 
         let network = self.tailnet_network(tailnets, &tailnet, magic_dns_suffix);
-        Ok(Some(
-            self.fetcher.public_only().through_requiring(&network, url),
-        ))
+        Ok(Some(TailnetRoute {
+            fetcher: self.fetcher.public_only().through_requiring(&network, url),
+            tailnet: format!("{id} {}", magic_dns_suffix.to_ascii_lowercase()),
+        }))
     }
 
     /// The network of a tailnet, the same one for every request so that its

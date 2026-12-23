@@ -92,6 +92,22 @@ Notes for AI agents:
 - When an upstream tool returns `isError: true` (including when MyMCPs holds a call for human approval), `mymcp call` prints the tool's message (or JSON with `--json`) and exits with a non-zero status code.
 - Namespaced calls (`mymcp call <mcp> <tool>` or `mymcp call <mcp>__<tool>`) use MyMCPs's lazy mode (`X-MyMCPs-Tool-Mode: lazy`) so the server does not have to enumerate unrelated MCPs.
 
+### MCP servers that keep a session
+
+Some HTTP MCP servers remember what was done earlier in the same MCP session, and refuse a tool until another one was called. MyMCPs keeps that session between calls, so it also works when each call is a command of its own:
+
+```sh
+mymcp call notes read_guide
+mymcp call notes list_notes   # same upstream session
+```
+
+- The session belongs to one access token (or OAuth connection) and one MCP. Clients that share an access token share it too: give each agent its own token to keep them apart.
+- It is kept in the memory of the server only. It ends after 30 minutes without a call, after 8 hours, when MyMCPs restarts, and when the URL, the tailnet or the credentials of the MCP change, a renewed OAuth access token included.
+- A new session starts from nothing: whatever was selected in the last one, such as a project or a workspace, is no longer selected, and nothing says so when the session ended between two calls. When a tool takes the project as an argument, pass it in every call rather than rely on what the session selected.
+- Before each call MyMCPs asks the server whether it still knows the session (`ping`), and opens another one if the server answers that it does not. A server that is busy or waking up has 30 seconds to answer, on top of the [tool call timeout](../README.md#tool-call-timeouts) of the MCP. If it is too busy to say (no answer by then, HTTP 429 or 5xx), the call is not sent, the session is kept, and `mymcp call` fails with a message that says so: run the command again in a moment. This is what happens with a server that handles one request at a time, when another call of the same token keeps it busy for longer than that.
+- MyMCPs never sends a tool call twice. A call that fails (a timeout, HTTP 429 or 5xx, an error of the tool) keeps the session, and may have had an effect: check before you run it again. If the server ends the session under a call, the call fails with a message that says so: repeat what the session needs, then call again.
+- A session gives no access: the token, the MCPs it may use and [tool approvals](tool-approvals.md#calls-that-depend-on-earlier-ones) are checked at every call.
+
 ## Updates and `mymcp upgrade`
 
 In interactive terminals, `mymcp` checks GitHub Releases at most once every 24 hours (cached in `<config_dir>/update-check.json`) and prints a short notice on `stderr` when a newer version is available. To keep CI pipelines, scripts, and AI agents predictable, startup checks are **automatically disabled** whenever:

@@ -63,9 +63,20 @@ A request stores the arguments of the call and what MyMCPs read in them, both en
 
 Held calls appear in **Logs** as errors with the category `approval required` or `approval denied`, since the tool did not run.
 
+### Calls that depend on earlier ones
+
+An approval covers the arguments of the call, not what the server of the MCP remembers or holds when the call runs. MyMCPs keeps the [session of an HTTP MCP](cli.md#mcp-servers-that-keep-a-session) between the calls of an access token, and some servers let an agent select a project, a workspace or an account in it. For such a server:
+
+- The page cannot show what is selected: MyMCPs only sees the arguments. `delete_records {"table": "orders"}` reads the same whichever project it applies to.
+- What is selected can change between the approval and the call, which has up to 24 hours to run: the agent selects something else, another client that shares the access token does, or the session ends and the server goes back to its default.
+- To know what you approve, ask agents to pass the project in the arguments when the tool takes it. Otherwise set the tool that selects the project to **Asks** as well, and give each agent an access token of its own.
+
+Every call is checked, however recent the session is: an approval for one call opens nothing for the next.
+
 ## Good to know
 
 - An approval lets the call run when the agent makes it again, not at the moment you approve. Tell the agent once you have decided.
 - The page describes the call as it was when the agent made it. If something changed in between, such as the budget of the campaign, the approved arguments are still the ones that run.
+- An approval is used up once the call is let through, even when the call then fails or the server is too busy to be sent it. Calling again asks again.
 - Setting a tool back to **Runs** lets it run at once, including the calls that were waiting.
 - If the saved choices of an MCP can no longer be read, every tool of that MCP asks until you save the page again.

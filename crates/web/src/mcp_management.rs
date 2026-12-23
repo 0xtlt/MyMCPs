@@ -636,7 +636,7 @@ impl McpRegistryManager for WebMcpRegistry {
             .map_err(failed)?;
         discard_sandbox(&self.upstream, mcp.id).await;
         discard_uploads(&self.upstream, mcp.id).await;
-        self.upstream.forget_tool_count(mcp.id);
+        self.upstream.forget_mcp(mcp.id);
         Ok(json!({
             "deleted": true,
             "mcp": { "id": mcp.id, "name": mcp.name, "slug": mcp.slug },

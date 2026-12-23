@@ -19,7 +19,7 @@
 //! lets the rest end by itself: see [`finish_quietly`].
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -132,6 +132,39 @@ pub struct StreamableHttpClientTransportOptions {
     pub reconnection: ReconnectionOptions,
 }
 
+/// The longest session id that is kept to go on with a session later.
+const MAX_KEPT_SESSION_ID_BYTES: usize = 1024;
+
+/// What a later connection needs to go on with the session a server opened
+/// in answer to `initialize`: see
+/// [`Client::resume`](super::Client::resume). Clones are the same session.
+///
+/// The id lets whoever holds it act in the session, so it is never shown.
+#[derive(Clone)]
+pub struct HttpSession {
+    id: Arc<str>,
+    protocol_version: Option<String>,
+    /// The id of the next request, for every connection to the session: a
+    /// client must not use one twice in a session.
+    pub(super) request_ids: Arc<AtomicU64>,
+}
+
+impl HttpSession {
+    /// Whether this is that very session, and not another one a server gave
+    /// the same id.
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.request_ids, &other.request_ids)
+    }
+}
+
+impl std::fmt::Debug for HttpSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HttpSession")
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Default)]
 struct StreamOptions {
     /// `Last-Event-ID` of a stream that is being resumed.
@@ -144,6 +177,8 @@ struct Inner {
     options: StreamableHttpClientTransportOptions,
     handler: Mutex<Option<Arc<dyn TransportHandler>>>,
     session_id: Mutex<Option<String>>,
+    /// The ids the server named another one after, on this transport.
+    former_session_ids: Mutex<Vec<String>>,
     protocol_version: Mutex<Option<String>>,
     /// The `retry:` a server last sent, which replaces the backoff.
     server_retry: Mutex<Option<Duration>>,
@@ -184,6 +219,7 @@ impl StreamableHttpClientTransport {
                 options,
                 handler: Mutex::new(None),
                 session_id: Mutex::new(None),
+                former_session_ids: Mutex::default(),
                 protocol_version: Mutex::new(None),
                 server_retry: Mutex::new(None),
                 started: AtomicBool::new(false),
@@ -197,8 +233,44 @@ impl StreamableHttpClientTransport {
         lock(&self.inner.session_id).clone()
     }
 
+    /// Every session id this transport sent or was given: what must not be
+    /// shown of an answer that quotes one.
+    pub fn session_ids(&self) -> Vec<String> {
+        let mut ids = lock(&self.inner.former_session_ids).clone();
+        ids.extend(self.session_id());
+        ids
+    }
+
     pub fn protocol_version(&self) -> Option<String> {
         lock(&self.inner.protocol_version).clone()
+    }
+
+    /// The session this transport is in, for a later connection to go on
+    /// with. `None` when the server opened none, when its id is not one the
+    /// protocol allows, or when the caller sends an id of its own.
+    pub(super) fn session(&self, request_ids: &Arc<AtomicU64>) -> Option<HttpSession> {
+        if self.inner.options.headers.contains_key(&SESSION_ID) {
+            return None;
+        }
+        let id = self.session_id().filter(|id| {
+            id.len() <= MAX_KEPT_SESSION_ID_BYTES && id.bytes().all(|byte| byte.is_ascii_graphic())
+        })?;
+        Some(HttpSession {
+            id: id.into(),
+            protocol_version: self.protocol_version(),
+            request_ids: Arc::clone(request_ids),
+        })
+    }
+
+    /// Send what follows in `session`.
+    pub(super) fn enter(&self, session: &HttpSession) {
+        *lock(&self.inner.session_id) = Some(session.id.to_string());
+        (*lock(&self.inner.protocol_version)).clone_from(&session.protocol_version);
+    }
+
+    /// Whether the server still names `session`, or never named another.
+    pub fn is_in(&self, session: &HttpSession) -> bool {
+        lock(&self.inner.session_id).as_deref() == Some(&*session.id)
     }
 
     /// End the session with a DELETE, which a server may refuse with 405.
@@ -387,7 +459,10 @@ impl Inner {
         if let Some(session_id) = header_value(&response.headers, SESSION_ID.as_str())
             && !session_id.is_empty()
         {
-            *lock(&self.session_id) = Some(session_id);
+            let former = lock(&self.session_id).replace(session_id.clone());
+            if let Some(former) = former.filter(|former| *former != session_id) {
+                lock(&self.former_session_ids).push(former);
+            }
         }
 
         if !response.status.is_success() {
