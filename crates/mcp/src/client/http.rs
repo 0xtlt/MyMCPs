@@ -177,6 +177,8 @@ struct Inner {
     options: StreamableHttpClientTransportOptions,
     handler: Mutex<Option<Arc<dyn TransportHandler>>>,
     session_id: Mutex<Option<String>>,
+    /// The ids the server named another one after, on this transport.
+    former_session_ids: Mutex<Vec<String>>,
     protocol_version: Mutex<Option<String>>,
     /// The `retry:` a server last sent, which replaces the backoff.
     server_retry: Mutex<Option<Duration>>,
@@ -217,6 +219,7 @@ impl StreamableHttpClientTransport {
                 options,
                 handler: Mutex::new(None),
                 session_id: Mutex::new(None),
+                former_session_ids: Mutex::default(),
                 protocol_version: Mutex::new(None),
                 server_retry: Mutex::new(None),
                 started: AtomicBool::new(false),
@@ -228,6 +231,14 @@ impl StreamableHttpClientTransport {
     /// The `Mcp-Session-Id` the server assigned, once it has.
     pub fn session_id(&self) -> Option<String> {
         lock(&self.inner.session_id).clone()
+    }
+
+    /// Every session id this transport sent or was given: what must not be
+    /// shown of an answer that quotes one.
+    pub fn session_ids(&self) -> Vec<String> {
+        let mut ids = lock(&self.inner.former_session_ids).clone();
+        ids.extend(self.session_id());
+        ids
     }
 
     pub fn protocol_version(&self) -> Option<String> {
@@ -448,7 +459,10 @@ impl Inner {
         if let Some(session_id) = header_value(&response.headers, SESSION_ID.as_str())
             && !session_id.is_empty()
         {
-            *lock(&self.session_id) = Some(session_id);
+            let former = lock(&self.session_id).replace(session_id.clone());
+            if let Some(former) = former.filter(|former| *former != session_id) {
+                lock(&self.former_session_ids).push(former);
+            }
         }
 
         if !response.status.is_success() {

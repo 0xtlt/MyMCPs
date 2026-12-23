@@ -103,10 +103,14 @@ permissions.
   within the same origin. Upstream responses are limited to 32 MiB, and error
   responses to 64 KiB.
 - The session an HTTP MCP server opens is reused only by calls of the same
-  access token to the same MCP, with the same URL, tailnet and credentials.
-  Its id is held in memory only, redacted from error messages, and gives no
-  access by itself: the access token and the approvals are checked at every
-  call.
+  access token to the same MCP, with the same URL, tailnet and credentials. An
+  OAuth access token of the MCP that was renewed is another credential, and
+  starts another session. Its id is held in memory only, redacted from error
+  messages together with the credentials it may overlap, and gives no access by
+  itself: the access token and the approvals are checked at every call. An
+  approval covers the arguments of a call, not the state the server keeps in
+  the session, such as a project that was selected: see
+  [docs/tool-approvals.md](docs/tool-approvals.md#calls-that-depend-on-earlier-ones).
 - npm MCP packages are run by Node.js in a sandbox the Linux kernel enforces,
   which no setting of a package and no flaw of the runtime lifts. With
   Landlock, a package reads the files it was installed with and the system's,

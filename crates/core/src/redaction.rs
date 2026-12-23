@@ -3,6 +3,7 @@
 //! untrusted: common credential shapes are redacted before it crosses a
 //! logging or presentation boundary.
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -134,8 +135,9 @@ fn form_encode(value: &str) -> String {
 }
 
 /// Each secret as it may appear in a diagnostic: raw, inside a JSON string,
-/// and URL-encoded both ways. Longest first, so that a secret is not left
-/// half redacted by a shorter variant of itself.
+/// and URL-encoded both ways. Longest first, so that replacing them one after
+/// the other does not leave a secret half redacted by a shorter variant of
+/// itself.
 fn exact_secret_variants<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut variants: Vec<String> = Vec::new();
     let mut add = |variant: String| {
@@ -171,12 +173,71 @@ fn truncate(text: &str, limit: usize) -> &str {
     text
 }
 
-/// Scan assignments without consuming values for noncredential wrapper
-/// labels. This allows nested forms such as `Response: {"token":"..."}` and
-/// `Cookie: session_token=...` to be inspected at their inner key.
-fn redact_structured_credential_assignments(diagnostic: &str, truncated: bool) -> String {
-    let mut output = String::new();
+/// Every place `needle` is in the text, one that begins inside another
+/// included. Linear in both, whatever they repeat: an upstream can choose
+/// both (Knuth, Morris and Pratt).
+fn occurrences(text: &str, needle: &str) -> Vec<Range<usize>> {
+    if needle.is_empty() || !text.contains(needle) {
+        return Vec::new();
+    }
+    let needle = needle.as_bytes();
+    // The longest start of the needle that also ends it, at each length.
+    let mut borders = vec![0; needle.len()];
+    let mut matched = 0;
+    for index in 1..needle.len() {
+        while matched > 0 && needle[index] != needle[matched] {
+            matched = borders[matched - 1];
+        }
+        matched += usize::from(needle[index] == needle[matched]);
+        borders[index] = matched;
+    }
+    let mut found = Vec::new();
+    matched = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        while matched > 0 && byte != needle[matched] {
+            matched = borders[matched - 1];
+        }
+        matched += usize::from(byte == needle[matched]);
+        if matched == needle.len() {
+            found.push(index + 1 - matched..index + 1);
+            matched = borders[matched - 1];
+        }
+    }
+    found
+}
+
+/// The spans in order, those that overlap as one.
+fn merged(mut spans: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    spans.sort_unstable_by_key(|span| span.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for span in spans {
+        match merged.last_mut() {
+            Some(last) if span.start < last.end => last.end = last.end.max(span.end),
+            _ => merged.push(span),
+        }
+    }
+    merged
+}
+
+/// The text with each of the spans, in order and apart, redacted.
+fn redact_spans(text: &str, spans: &[Range<usize>]) -> String {
+    let mut output = String::with_capacity(text.len());
     let mut cursor = 0;
+    for span in spans {
+        output.push_str(&text[cursor..span.start]);
+        output.push_str(REDACTED);
+        cursor = span.end;
+    }
+    output.push_str(&text[cursor..]);
+    output
+}
+
+/// Where the values of credentials are assigned. Scan assignments without
+/// consuming values for noncredential wrapper labels. This allows nested
+/// forms such as `Response: {"token":"..."}` and `Cookie: session_token=...`
+/// to be inspected at their inner key.
+fn assigned_credentials(diagnostic: &str, truncated: bool) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
     let mut position = 0;
 
     while let Ok(Some(captures)) = STRUCTURED_KEY_PATTERN.captures_from_pos(diagnostic, position) {
@@ -204,17 +265,30 @@ fn redact_structured_credential_assignments(diagnostic: &str, truncated: bool) -
             value.end()
         };
 
-        output.push_str(&diagnostic[cursor..value_start]);
-        output.push_str(REDACTED);
-        cursor = value_start + value_length;
-        position = cursor;
+        position = value_start + value_length;
+        spans.push(value_start..position);
     }
+    spans
+}
 
-    if cursor == 0 {
-        return diagnostic.to_string();
+/// What [`redact_pattern_credentials`] redacts, where it is in the text.
+fn pattern_credentials(diagnostic: &str, truncated: bool) -> Vec<Range<usize>> {
+    let mut spans = assigned_credentials(diagnostic, truncated);
+    for found in AUTH_SCHEME_PATTERN.find_iter(diagnostic).flatten() {
+        // The scheme stays: what it is followed by is the credential.
+        let credential = found
+            .as_str()
+            .trim_start_matches(|character: char| !character.is_whitespace())
+            .trim_start();
+        spans.push(found.end() - credential.len()..found.end());
     }
-    output.push_str(&diagnostic[cursor..]);
-    output
+    for found in URL_CREDENTIALS_PATTERN.find_iter(diagnostic) {
+        spans.push(found.start() + "://".len()..found.end() - "@".len());
+    }
+    if truncated && let Some(found) = CUT_URL_CREDENTIALS_PATTERN.find(diagnostic) {
+        spans.push(found.start() + "://".len()..found.end());
+    }
+    spans
 }
 
 /// `truncated` says the text was cut short, so a credential may be missing
@@ -244,28 +318,49 @@ fn redact_pattern_credentials(diagnostic: &str, truncated: bool) -> String {
             .replace(&redacted, "://[REDACTED]")
             .into_owned();
     }
-    redact_structured_credential_assignments(&redacted, truncated)
+    redact_spans(&redacted, &assigned_credentials(&redacted, truncated))
 }
 
 /// Redact a diagnostic and cut it to `limit` characters. `sensitive_values`
 /// are secrets known to the caller, removed wherever they appear.
+///
+/// Everything is looked for in the text as it was written, and what overlaps
+/// goes as one. Replaced one after the other, a value that is part of another
+/// one, or of the word that announces a credential (`token=`), would hide the
+/// rest of it from what is looked for next.
 pub fn sanitize_diagnostic_with<'a>(
     raw: &str,
     limit: usize,
     sensitive_values: impl IntoIterator<Item = &'a str>,
 ) -> String {
-    // Known secrets are replaced over the whole text, in linear time, so that
-    // none is left half-cut at the edge of the part the patterns then scan.
-    let mut sanitized = raw.to_string();
-    for secret in exact_secret_variants(sensitive_values) {
-        if sanitized.contains(&secret) {
-            sanitized = sanitized.replace(&secret, REDACTED);
-        }
-    }
-
+    let secrets = exact_secret_variants(sensitive_values);
     let scan_length = limit.max(PATTERN_SCAN_CHARS);
-    let scanned = truncate(&sanitized, scan_length);
-    let was_cut = scanned.len() < sanitized.len();
+
+    // What follows the part that is scanned is dropped, but a known secret
+    // that begins in that part is recognised whole, and goes whole.
+    let scanned = truncate(raw, scan_length).len();
+    let longest = secrets.iter().map(String::len).max().unwrap_or(0);
+    let within = raw.floor_char_boundary(scanned.saturating_add(longest));
+    let known = merged(
+        secrets
+            .iter()
+            .flat_map(|secret| occurrences(&raw[..within], secret))
+            .collect(),
+    );
+    let end = known
+        .iter()
+        .find(|span| span.start < scanned && span.end > scanned)
+        .map_or(scanned, |span| span.end);
+    let text = &raw[..end];
+    let was_cut = text.len() < raw.len();
+
+    let mut spans = pattern_credentials(text, was_cut);
+    spans.extend(known.into_iter().filter(|span| span.end <= end));
+    let redacted = redact_spans(text, &merged(spans));
+
+    // Again, for a credential whose shape a known secret in it was hiding.
+    let scanned = truncate(&redacted, scan_length);
+    let was_cut = was_cut || scanned.len() < redacted.len();
     truncate(&redact_pattern_credentials(scanned, was_cut), limit).to_string()
 }
 
@@ -333,10 +428,18 @@ pub fn url_carries_credentials(encryption: &Encryption, url: &Url, mcp: &Mcp) ->
 }
 
 /// Whether a text an upstream sent still carries a saved credential of this
-/// MCP once those [`sanitize_mcp_diagnostic`] recognises are gone: one that
-/// is escaped in part, which no exact replacement finds.
-pub fn carries_escaped_credentials(encryption: &Encryption, text: &str, mcp: &Mcp) -> bool {
-    let variants = known_secret_variants(encryption, mcp);
+/// MCP, or one of `additional_sensitive_values`, once those
+/// [`sanitize_mcp_diagnostic_with`] recognises are gone: one that is escaped
+/// in part, which no exact replacement finds.
+pub fn carries_escaped_credentials<'a>(
+    encryption: &Encryption,
+    text: &str,
+    mcp: &Mcp,
+    additional_sensitive_values: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let known = mcp_sensitive_values(encryption, mcp);
+    let additional: Vec<&str> = additional_sensitive_values.into_iter().collect();
+    let variants = exact_secret_variants(known.iter().map(String::as_str).chain(additional));
     let mut rest = text.to_owned();
     for secret in &variants {
         if rest.contains(secret) {
@@ -344,6 +447,11 @@ pub fn carries_escaped_credentials(encryption: &Encryption, text: &str, mcp: &Mc
         }
     }
     contain_secret(&url_readings(&rest), &variants)
+}
+
+/// Whether a text carries a value, however it is escaped.
+pub fn mentions(text: &str, value: &str) -> bool {
+    contain_secret(&url_readings(text), &exact_secret_variants([value]))
 }
 
 fn known_secret_variants(encryption: &Encryption, mcp: &Mcp) -> Vec<String> {
@@ -586,7 +694,7 @@ mod tests {
             oauth_access_token: encrypt_secret(&encryption, Some("opaque value+x")),
             ..Default::default()
         };
-        let carries = |text: &str| carries_escaped_credentials(&encryption, text, &mcp);
+        let carries = |text: &str| carries_escaped_credentials(&encryption, text, &mcp, []);
         for text in [
             r#"Bearer error_uri="https://meta.example/%6Fpaque%20value%2Bx""#,
             "see https://meta.example/?q=%6fpaque+value%2bx",
@@ -619,6 +727,97 @@ mod tests {
             sanitize_mcp_diagnostic(&encryption, &format!("startup echoed {secret}"), &mcp);
         assert!(sanitized.contains("[REDACTED]"));
         assert!(!sanitized.contains(&secret[..300]));
+    }
+
+    #[test]
+    fn redacts_values_that_overlap_as_one() {
+        let redact =
+            |text: &str, values: &[&str]| sanitize_diagnostic_with(text, 500, values.to_vec());
+        for (text, values, expected) in [
+            // One is a part of the other, whichever comes first.
+            (
+                "key fake-k7-secret.",
+                vec!["k7", "fake-k7-secret"],
+                "key [REDACTED].",
+            ),
+            (
+                "key fake-k7-secret.",
+                vec!["fake-k7-secret", "k7"],
+                "key [REDACTED].",
+            ),
+            // Each begins or ends in the other.
+            (
+                "a fake-left-mid-right b",
+                vec!["fake-left-mid", "mid-right"],
+                "a [REDACTED] b",
+            ),
+            (
+                "a fake-left-mid-right b",
+                vec!["mid-right", "fake-left-mid"],
+                "a [REDACTED] b",
+            ),
+            // A chain, and a value that overlaps itself.
+            ("a 1234567 b", vec!["123", "345", "567"], "a [REDACTED] b"),
+            ("a xyxyxyx b", vec!["xyxyx"], "a [REDACTED] b"),
+            // Side by side, they are two.
+            ("onetwo", vec!["one", "two"], "[REDACTED][REDACTED]"),
+            // A part of the mark that takes the place of another.
+            ("fake-secret", vec!["fake-secret", "RED"], "[REDACTED]"),
+        ] {
+            assert_eq!(redact(text, &values), expected, "{text} {values:?}");
+        }
+    }
+
+    #[test]
+    fn a_known_value_does_not_hide_the_shape_of_a_credential() {
+        for value in ["token", "Bearer", "e", "=", "://", ":", "@", "\"", "a"] {
+            for text in [
+                "access_token=pattern-only-1",
+                "Authorization: Bearer pattern-only-1",
+                "said Bearer pattern-only-1",
+                "at https://user:pattern-only-1@example.test/mcp",
+                "{\"client_secret\":\"pattern-only-1\"}",
+            ] {
+                let sanitized = sanitize_diagnostic_with(text, 500, [value]);
+                for part in ["pattern", "only", "ttern"] {
+                    assert!(!sanitized.contains(part), "{value}: {sanitized}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_known_secret_at_the_end_of_the_scanned_text_goes_whole() {
+        let secret = "fake-secret-across-the-edge";
+        for before in 0..secret.len() {
+            let text = format!(
+                "{}{secret} and more",
+                " ".repeat(PATTERN_SCAN_CHARS - before)
+            );
+            let sanitized =
+                sanitize_diagnostic_with(&text, PATTERN_SCAN_CHARS + 100, [secret, "e"]);
+            assert!(!sanitized.contains("fak"), "{before}");
+            let sanitized = sanitize_diagnostic_with(&text, PATTERN_SCAN_CHARS, [secret, "e"]);
+            assert!(!sanitized.contains("fak"), "{before}");
+        }
+    }
+
+    /// Both can be the choice of an upstream: its text, and the id of the
+    /// session it opened.
+    #[test]
+    fn redacts_repetitive_values_without_blocking_the_process() {
+        let text = "a".repeat(ONE_MEGABYTE);
+        for value in [
+            "a".to_owned(),
+            "a".repeat(32 * 1024),
+            format!("{}b", "a".repeat(4096)),
+        ] {
+            let started_at = Instant::now();
+            let sanitized = sanitize_diagnostic_with(&text, 500, [value.as_str()]);
+            let elapsed = started_at.elapsed();
+            assert!(sanitized.encode_utf16().count() <= 500);
+            assert!(elapsed.as_millis() < 2_000, "took {elapsed:?}");
+        }
     }
 
     #[test]

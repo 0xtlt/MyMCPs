@@ -10,7 +10,7 @@ use http::header::{HeaderMap, HeaderName, HeaderValue};
 use mymcps_core::crypto::{Encryption, sha256_hex};
 use mymcps_core::models::{Mcp, McpAuthType};
 use mymcps_core::redaction::{
-    carries_escaped_credentials, sanitize_mcp_diagnostic, sanitize_mcp_diagnostic_with,
+    carries_escaped_credentials, mentions, sanitize_mcp_diagnostic, sanitize_mcp_diagnostic_with,
     url_carries_credentials,
 };
 use mymcps_mcp::client::{
@@ -65,15 +65,21 @@ impl ConnectedHttpUpstream {
     }
 
     /// The failure of a request, without the session id a server may quote.
-    pub(crate) fn failure(&self, error: ClientError) -> UpstreamError {
-        let Some(id) = self
-            .transport
-            .session_id()
-            .filter(|id| error.to_string().contains(id))
-        else {
+    ///
+    /// The secrets of the MCP go with it, though callers redact them too:
+    /// once the id is gone, a secret it was a part of is not recognised.
+    pub(crate) fn failure(
+        &self,
+        encryption: &Encryption,
+        mcp: &Mcp,
+        error: ClientError,
+    ) -> UpstreamError {
+        let session_ids = self.transport.session_ids();
+        let said = error.to_string();
+        if !session_ids.iter().any(|id| mentions(&said, id)) {
             return error.into();
-        };
-        let redact = |message: &str| message.replace(&id, REDACTED);
+        }
+        let redact = |message: &str| redact_quote(encryption, mcp, &session_ids, message);
         match error {
             ClientError::Transport(TransportError::StreamableHttp { code, message }) => {
                 ClientError::from(TransportError::StreamableHttp {
@@ -85,27 +91,32 @@ impl ConnectedHttpUpstream {
             ClientError::Mcp(error) => {
                 ClientError::from(McpError::new(error.code, redact(&error.message))).into()
             }
-            error => UpstreamError::other(redact(&error.to_string())),
+            _ => UpstreamError::other(redact(&said)),
         }
     }
 
     /// What the server said if it answered 401, once.
     fn take_unauthorized(&self) -> Option<UnauthorizedResponse> {
-        let mut details = self
-            .unauthorized
+        self.unauthorized
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()?;
-        if let Some(id) = self.transport.session_id() {
-            for said in [&mut details.body, &mut details.www_authenticate] {
-                *said = said.replace(&id, REDACTED);
-            }
-        }
-        Some(details)
+            .take()
     }
 }
 
 const REDACTED: &str = "[REDACTED]";
+
+/// What a server said, without the credentials of the MCP nor the ids of its
+/// sessions, and cut to [`QUOTED_RESPONSE_CHARS`]. They are looked for
+/// together, in the text as the server wrote it: an id can be a few
+/// characters that are also in a secret, or overlap one.
+fn redact_quote(encryption: &Encryption, mcp: &Mcp, session_ids: &[String], said: &str) -> String {
+    let session_ids = || session_ids.iter().map(String::as_str);
+    if carries_escaped_credentials(encryption, said, mcp, session_ids()) {
+        return REDACTED.to_owned();
+    }
+    sanitize_mcp_diagnostic_with(encryption, said, mcp, QUOTED_RESPONSE_CHARS, session_ids())
+}
 
 /// Where the requests to an HTTP MCP go, and what they carry.
 pub(crate) struct HttpTarget {
@@ -198,18 +209,12 @@ struct UnauthorizedResponse {
 impl UnauthorizedResponse {
     /// What the server said, as one redacted sentence. The secrets go before
     /// anything is cut or compacted: a part of one is not recognised.
-    fn diagnostic(&self, encryption: &Encryption, mcp: &Mcp) -> String {
+    fn diagnostic(&self, encryption: &Encryption, mcp: &Mcp, session_ids: &[String]) -> String {
         let quoted = |value: &str, carries_credentials: bool| {
-            if carries_credentials || carries_escaped_credentials(encryption, value, mcp) {
-                return "[REDACTED]".to_owned();
+            if carries_credentials {
+                return REDACTED.to_owned();
             }
-            compact_diagnostic(Some(&sanitize_mcp_diagnostic_with(
-                encryption,
-                value,
-                mcp,
-                QUOTED_RESPONSE_CHARS,
-                [],
-            )))
+            compact_diagnostic(Some(&redact_quote(encryption, mcp, session_ids, value)))
         };
         // A URL that would not be requested is not quoted either, whichever
         // challenge names it, and the body can repeat it, escaped in any way.
@@ -500,10 +505,12 @@ impl Upstream {
         match opened {
             Ok(()) => Ok(connected),
             Err(error) => Err(match connected.take_unauthorized() {
-                Some(details) => {
-                    UpstreamError::Unauthorized(details.diagnostic(&self.core.encryption, mcp))
-                }
-                None => connected.failure(error),
+                Some(details) => UpstreamError::Unauthorized(details.diagnostic(
+                    &self.core.encryption,
+                    mcp,
+                    &connected.transport.session_ids(),
+                )),
+                None => connected.failure(&self.core.encryption, mcp, error),
             }),
         }
     }
@@ -516,8 +523,13 @@ impl Upstream {
         mcp: &Mcp,
     ) -> (UpstreamError, Option<Url>) {
         let details = connected.take_unauthorized().unwrap_or_default();
+        let session_ids = connected.transport.session_ids();
         (
-            UpstreamError::Unauthorized(details.diagnostic(&self.core.encryption, mcp)),
+            UpstreamError::Unauthorized(details.diagnostic(
+                &self.core.encryption,
+                mcp,
+                &session_ids,
+            )),
             details.resource_metadata_url,
         )
     }
@@ -527,7 +539,8 @@ impl Upstream {
         let connected = self.connect_http_upstream(mcp).await?;
         let result = connected.client.list_tools().await;
         connected.close().await;
-        let listed = result.map_err(|error| connected.failure(error))?;
+        let listed =
+            result.map_err(|error| connected.failure(&self.core.encryption, mcp, error))?;
         Ok(listed.tools.iter().map(UpstreamTool::from).collect())
     }
 }
@@ -582,12 +595,59 @@ mod tests {
                 www_authenticate: format!("Bearer realm={said}"),
                 ..Default::default()
             };
-            let diagnostic = response.diagnostic(&encryption, &mcp);
+            let diagnostic = response.diagnostic(&encryption, &mcp, &[]);
             for part in ["opaque", "pass", "phrase"] {
                 assert!(!diagnostic.contains(part), "{part} in {diagnostic}");
             }
             assert!(diagnostic.contains("[REDACT"), "{diagnostic}");
         }
+    }
+
+    #[test]
+    fn a_session_id_never_hides_a_part_of_a_secret() {
+        let encryption = Encryption::new(mymcps_core::config::TEST_APP_KEY);
+        let secret = "fake-left-k7-right";
+        let mcp = Mcp {
+            auth_bearer: mymcps_core::secrets::encrypt_secret(&encryption, Some(secret)),
+            ..Default::default()
+        };
+        // In the secret, across either of its ends, equal to it, a part of
+        // the mark, and a part of what announces a credential.
+        for id in [
+            "k7",
+            "right-and-session",
+            "session-fake",
+            secret,
+            "RED",
+            "e",
+            "Bearer",
+            "token",
+        ] {
+            let said = format!(
+                "refused {secret} right-and-session session-{secret}-and-session \
+                 {id}; Bearer unsaved-1 token=unsaved-2 end"
+            );
+            let response = UnauthorizedResponse {
+                body: said.clone(),
+                www_authenticate: format!("Basic realm=\"{said}\""),
+                ..Default::default()
+            };
+            let ids = [id.to_owned()];
+            for shown in [
+                redact_quote(&encryption, &mcp, &ids, &said),
+                response.diagnostic(&encryption, &mcp, &ids),
+            ] {
+                for part in ["fake", "left", "k7", "unsaved", "nsav"] {
+                    assert!(!shown.contains(part), "{id}: {part} in {shown}");
+                }
+                assert!(shown.contains(REDACTED), "{id}: {shown}");
+            }
+        }
+        // Around an id that is escaped, nothing is kept.
+        assert_eq!(
+            redact_quote(&encryption, &mcp, &["fake/id".to_owned()], "no fake%2fid"),
+            REDACTED
+        );
     }
 
     #[test]

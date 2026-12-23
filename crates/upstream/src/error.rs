@@ -56,6 +56,19 @@ pub enum UpstreamError {
     )]
     SessionEnded,
 
+    /// The server did not say whether it still knows the session of the
+    /// earlier calls: it was busy, or failed in a way that passes. The call
+    /// was not sent, and the session is kept for the next one. `reason` is
+    /// written by the gateway, and holds nothing the server said: that is in
+    /// `failure`, see [`UpstreamError::log_message`].
+    #[error(
+        "The remote MCP server could not confirm the session of the earlier calls ({reason}). This call was not sent, and the session is kept: call again in a moment."
+    )]
+    SessionUnconfirmed {
+        reason: String,
+        failure: Arc<UpstreamError>,
+    },
+
     /// A document served by the MCP or by its OAuth provider names an
     /// endpoint inside a network the MCP is not part of.
     #[error(transparent)]
@@ -142,6 +155,22 @@ impl UpstreamError {
     /// that made the call.
     pub fn is_session_ended(&self) -> bool {
         matches!(self, Self::SessionEnded)
+    }
+
+    /// A tool call was not sent because its session could not be confirmed,
+    /// see [`UpstreamError::SessionUnconfirmed`]. Its message can be shown to
+    /// the agent that made the call.
+    pub fn is_session_unconfirmed(&self) -> bool {
+        matches!(self, Self::SessionUnconfirmed { .. })
+    }
+
+    /// The message for the logs, which are redacted: with what the server
+    /// said, when the message for the agent leaves it out.
+    pub fn log_message(&self) -> String {
+        match self {
+            Self::SessionUnconfirmed { failure, .. } => format!("{self} {failure}"),
+            error => error.to_string(),
+        }
     }
 
     /// The upstream wants credentials, or refused the ones it got: what the

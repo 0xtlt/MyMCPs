@@ -552,7 +552,7 @@ impl Session {
             .map(Attempt::Ran)
             .map_err(|error| Failure {
                 for_agent: message_for_agent(mcp, &error),
-                message: error.to_string(),
+                message: error.log_message(),
             })
     }
 }
@@ -640,7 +640,8 @@ struct Failure {
     /// What went wrong. It is redacted before it goes anywhere.
     message: String,
     /// What the agent is told: a timeout, which lets it call again with less
-    /// to wait for, a session that ended, or a sign-in to ask a person for.
+    /// to wait for, a session that ended or could not be confirmed, or a
+    /// sign-in to ask a person for.
     /// Any other failure can quote a secret, and the agent only reads that
     /// the call failed.
     for_agent: Option<String>,
@@ -649,7 +650,7 @@ struct Failure {
 /// What an agent is told of a failed call, when that helps and holds no
 /// secret: nothing the upstream said is in it.
 fn message_for_agent(mcp: &Mcp, error: &UpstreamError) -> Option<String> {
-    if error.is_tool_timeout() || error.is_session_ended() {
+    if error.is_tool_timeout() || error.is_session_ended() || error.is_session_unconfirmed() {
         return Some(error.to_string());
     }
     if mcp.transport != McpTransport::Http || !error.is_sign_in_refused() {

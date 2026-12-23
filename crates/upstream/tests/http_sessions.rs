@@ -26,14 +26,25 @@ enum Fault {
     Status(u16),
     /// A JSON-RPC error, with a message that quotes the session id.
     Rpc(i64),
+    /// An HTTP status, with a body that quotes the session id and a header
+    /// that names another session.
+    Renamed(u16),
     Silent,
 }
+
+/// How long `long_task` takes: longer than a ping may.
+const LONG_TASK: Duration = Duration::from_millis(6500);
 
 #[derive(Default)]
 struct Memory {
     opened: usize,
     sessions: HashMap<String, Session>,
+    /// By method, or by tool.
     faults: HashMap<&'static str, Fault>,
+    /// The id of every session, instead of one that counts them.
+    session_id: Option<&'static str>,
+    /// A fault also quotes the credentials of the request.
+    quotes_credentials: bool,
     /// The session of every tool call that arrived, with its tool.
     calls: Vec<(String, String)>,
 }
@@ -53,11 +64,20 @@ struct StatefulServer {
 impl StatefulServer {
     async fn start() -> Self {
         let memory: Arc<Mutex<Memory>> = Arc::default();
+        // Held by a long task: the server does one thing at a time.
+        let turn: Arc<tokio::sync::Mutex<()>> = Arc::default();
         let http = local_server({
             let memory = Arc::clone(&memory);
             move |request| {
-                let answer = answer(&memory, &request);
+                let (memory, turn) = (Arc::clone(&memory), Arc::clone(&turn));
                 async move {
+                    let answer = {
+                        let _turn = turn.lock().await;
+                        if request.body.contains("long_task") {
+                            tokio::time::sleep(LONG_TASK).await;
+                        }
+                        answer(&memory, &request)
+                    };
                     match answer {
                         Some(answer) => answer,
                         None => std::future::pending().await,
@@ -69,8 +89,9 @@ impl StatefulServer {
         Self { http, memory }
     }
 
-    fn fail(&self, method: &'static str, fault: Fault) {
-        self.memory.lock().unwrap().faults.insert(method, fault);
+    /// `name`: a method, or a tool.
+    fn fail(&self, name: &'static str, fault: Fault) {
+        self.memory.lock().unwrap().faults.insert(name, fault);
     }
 
     fn recover(&self) {
@@ -87,6 +108,10 @@ impl StatefulServer {
 
     fn calls(&self) -> Vec<(String, String)> {
         self.memory.lock().unwrap().calls.clone()
+    }
+
+    fn calls_of(&self, tool: &str) -> usize {
+        self.calls().iter().filter(|(_, sent)| sent == tool).count()
     }
 
     fn methods(&self) -> Vec<String> {
@@ -120,7 +145,10 @@ fn answer(memory: &Mutex<Memory>, request: &Received) -> Option<axum::response::
     };
     if method == "initialize" {
         memory.opened += 1;
-        let id = format!("session-secret-{}", memory.opened);
+        let id = memory.session_id.map_or_else(
+            || format!("session-secret-{}", memory.opened),
+            str::to_owned,
+        );
         memory.sessions.insert(
             id.clone(),
             Session {
@@ -147,9 +175,22 @@ fn answer(memory: &Mutex<Memory>, request: &Received) -> Option<axum::response::
         let tool = message["params"]["name"].as_str().unwrap().to_owned();
         memory.calls.push((id.clone(), tool));
     }
-    match memory.faults.get(method) {
-        Some(Fault::Status(status)) => {
-            return Some(respond(*status, &[], format!("no luck in {id}")));
+    let mut said = format!("no luck in {id}");
+    if memory.quotes_credentials {
+        // Without the scheme, which would give it away by its shape.
+        let sent = request.header("authorization").unwrap();
+        let credential = sent.trim_start_matches("Bearer ");
+        said = format!("{said} with {credential} {credential}-and-session");
+    }
+    let fault = memory.faults.get(method).or_else(|| {
+        let tool = message["params"]["name"].as_str()?;
+        memory.faults.get(tool)
+    });
+    match fault {
+        Some(Fault::Status(status)) => return Some(respond(*status, &[], said)),
+        Some(Fault::Renamed(status)) => {
+            let headers = [("Mcp-Session-Id", "another-session")];
+            return Some(respond(*status, &headers, said));
         }
         Some(Fault::Rpc(code)) => {
             return Some(respond_json(
@@ -157,7 +198,7 @@ fn answer(memory: &Mutex<Memory>, request: &Received) -> Option<axum::response::
                 json!({
                     "jsonrpc": "2.0",
                     "id": message["id"],
-                    "error": { "code": code, "message": format!("no luck in {id}") },
+                    "error": { "code": code, "message": said },
                 }),
             ));
         }
@@ -514,11 +555,134 @@ async fn a_session_the_server_ended_is_replaced_before_the_call_is_sent() {
 }
 
 #[tokio::test]
-async fn a_session_that_does_not_answer_a_ping_in_time_is_replaced() {
+async fn a_server_too_busy_to_confirm_the_session_keeps_it_and_is_sent_no_call() {
+    for (fault, reason) in [
+        (Fault::Silent, "no answer within 5 seconds"),
+        (Fault::Status(429), "HTTP 429"),
+        (Fault::Status(500), "HTTP 500"),
+        (Fault::Status(503), "HTTP 503"),
+        (Fault::Rpc(-32000), "JSON-RPC error -32000"),
+        (Fault::Rpc(-32603), "JSON-RPC error -32603"),
+    ] {
+        let fixture = Fixture::new().await;
+        fixture.read_guide().await;
+        fixture.server.fail("ping", fault);
+        for _ in 0..2 {
+            let error = fixture.call("delete_item").await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "The remote MCP server could not confirm the session of the earlier calls ({reason}). This call was not sent, and the session is kept: call again in a moment."
+                )
+            );
+            assert!(error.is_session_unconfirmed());
+            assert!(
+                !format!("{error:?}").contains("session-secret"),
+                "{error:?}"
+            );
+            if !matches!(fault, Fault::Silent) {
+                let logged = error.log_message();
+                assert!(logged.ends_with("no luck in [REDACTED]"), "{logged}");
+            }
+        }
+        assert_eq!(fixture.server.calls_of("delete_item"), 0, "{fault:?}");
+
+        fixture.server.recover();
+        assert_eq!(fixture.items().await, "the items", "{fault:?}");
+        assert_eq!(fixture.server.opened(), 1, "{fault:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_busy_with_another_call_keeps_the_session_of_both() {
+    let mut fixture = Fixture::new().await;
+    fixture.mcp.tool_timeout_seconds = Some(30);
+    fixture.read_guide().await;
+
+    let (long, meanwhile) = tokio::join!(fixture.call("long_task"), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        fixture.call("list_items").await
+    });
+    assert!(meanwhile.unwrap_err().is_session_unconfirmed());
+    assert_eq!(long.unwrap(), "the items");
+    assert_eq!(fixture.server.calls_of("list_items"), 0);
+
+    assert_eq!(fixture.items().await, "the items");
+    assert_eq!(fixture.server.opened(), 1);
+}
+
+#[tokio::test]
+async fn new_credentials_end_a_session_that_is_not_confirmed() {
+    let mut fixture = Fixture::new().await;
+    fixture.read_guide().await;
+    fixture.server.fail("ping", Fault::Status(502));
+    assert!(
+        fixture
+            .call("list_items")
+            .await
+            .unwrap_err()
+            .is_session_unconfirmed()
+    );
+    fixture.mcp.auth_bearer = encrypt(&fixture.core, "second-credential");
+    assert_eq!(fixture.items().await, GUIDE_REQUIRED);
+    assert_eq!(fixture.server.opened(), 2);
+}
+
+/// Otherwise a server that never confirms it again would refuse every call
+/// for as long as the agent tries.
+#[tokio::test]
+async fn a_session_that_is_never_confirmed_expires() {
+    let fixture = Fixture::keeping(HttpSessionLimits {
+        idle: Duration::from_secs(2),
+        ..Default::default()
+    })
+    .await;
+    fixture.read_guide().await;
+    fixture.server.fail("ping", Fault::Status(503));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(
+        fixture
+            .call("list_items")
+            .await
+            .unwrap_err()
+            .is_session_unconfirmed()
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(fixture.items().await, GUIDE_REQUIRED);
+}
+
+/// 404 is what the protocol answers for a session that is over, 400 what many
+/// servers do. An access that is refused does not go on with it either.
+#[tokio::test]
+async fn a_ping_that_is_refused_replaces_the_session() {
+    for fault in [
+        Fault::Status(404),
+        Fault::Status(400),
+        Fault::Status(401),
+        Fault::Status(403),
+        Fault::Rpc(-32001),
+        Fault::Rpc(-32600),
+    ] {
+        let fixture = Fixture::new().await;
+        fixture.read_guide().await;
+        fixture.server.fail("ping", fault);
+        assert_eq!(fixture.items().await, GUIDE_REQUIRED, "{fault:?}");
+        assert_eq!(fixture.server.opened(), 2, "{fault:?}");
+        assert_eq!(fixture.server.calls_of("list_items"), 1, "{fault:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_access_that_is_refused_is_reported_as_such() {
     let fixture = Fixture::new().await;
     fixture.read_guide().await;
-    fixture.server.fail("ping", Fault::Silent);
-    assert_eq!(fixture.items().await, GUIDE_REQUIRED);
+    fixture.server.fail("ping", Fault::Status(401));
+    fixture
+        .server
+        .fail("notifications/initialized", Fault::Status(401));
+    let error = fixture.call("list_items").await.unwrap_err();
+    assert!(error.is_unauthorized(), "{error}");
+    assert_eq!(fixture.server.calls_of("list_items"), 0);
 }
 
 #[tokio::test]
@@ -529,26 +693,56 @@ async fn a_server_that_does_not_know_ping_keeps_its_session() {
     assert_eq!(fixture.items().await, "the items");
 }
 
-/// Whatever a call failed with, it reached the server once, and the next
-/// one does not go on with a session nothing is known of.
+/// Whatever a call failed with, it reached the server once. The next one goes
+/// on with the session, unless it is over or the access was refused.
 #[tokio::test]
 async fn a_call_that_failed_is_never_sent_again() {
-    for (fault, message) in [
+    for (fault, message, next) in [
         (
             Fault::Status(404),
             "The remote MCP server ended the session of the earlier calls (HTTP 404). This call was not sent again. Repeat what the session needs, then call again.",
+            GUIDE_REQUIRED,
         ),
         (
             Fault::Status(500),
             "Streamable HTTP error: Error POSTing to endpoint: no luck in [REDACTED]",
+            "the items",
+        ),
+        (
+            Fault::Status(429),
+            "Streamable HTTP error: Error POSTing to endpoint: no luck in [REDACTED]",
+            "the items",
+        ),
+        (
+            // What the arguments of a call can be answered with as well.
+            Fault::Status(400),
+            "Streamable HTTP error: Error POSTing to endpoint: no luck in [REDACTED]",
+            "the items",
+        ),
+        (
+            Fault::Status(403),
+            "Streamable HTTP error: Error POSTing to endpoint: no luck in [REDACTED]",
+            GUIDE_REQUIRED,
+        ),
+        (
+            Fault::Renamed(500),
+            "Streamable HTTP error: Error POSTing to endpoint: no luck in [REDACTED]",
+            GUIDE_REQUIRED,
+        ),
+        (
+            Fault::Rpc(-32000),
+            "MCP error -32000: no luck in [REDACTED]",
+            "the items",
         ),
         (
             Fault::Status(401),
             "MCP server returned HTTP 401. Response: no luck in [REDACTED]",
+            GUIDE_REQUIRED,
         ),
         (
             Fault::Silent,
             "The remote MCP server did not answer within 1 second, the tool call timeout of this MCP.",
+            "the items",
         ),
     ] {
         let fixture = Fixture::new().await;
@@ -562,17 +756,73 @@ async fn a_call_that_failed_is_never_sent_again() {
             error.is_session_ended(),
             matches!(fault, Fault::Status(404))
         );
-        let sent = fixture.server.calls();
-        assert_eq!(
-            sent.iter()
-                .filter(|(_, tool)| tool == "delete_item")
-                .count(),
-            1,
-            "{fault:?}"
-        );
-
         fixture.server.recover();
-        assert_eq!(fixture.items().await, GUIDE_REQUIRED, "{fault:?}");
+        assert_eq!(fixture.items().await, next, "{fault:?}");
+        assert_eq!(fixture.server.calls_of("delete_item"), 1, "{fault:?}");
+    }
+}
+
+/// A call that failed says nothing of the session: the server may have ended
+/// it all the same.
+#[tokio::test]
+async fn the_session_of_a_call_that_failed_is_confirmed_before_the_next() {
+    let fixture = Fixture::new().await;
+    fixture.read_guide().await;
+    fixture.server.fail("tools/call", Fault::Status(503));
+    fixture.call("delete_item").await.unwrap_err();
+    fixture.server.recover();
+    fixture.server.end_sessions();
+    assert_eq!(fixture.items().await, GUIDE_REQUIRED);
+    assert_eq!(fixture.server.calls_of("delete_item"), 1);
+}
+
+/// Session ids that are in the credentials, or overlap them, and a server
+/// that quotes both. None of these values is one of a real server.
+#[tokio::test]
+async fn a_session_id_never_hides_a_part_of_a_quoted_credential() {
+    let secret = ["fak", "k7", "tail"].as_slice();
+    for (id, parts) in [
+        ("k7", secret),
+        ("tail-and-session", &["fak", "k7", "tail", "-and-session"]),
+        ("Bearer", secret),
+        ("e", secret),
+    ] {
+        for fault in [
+            Fault::Status(500),
+            Fault::Status(401),
+            Fault::Status(403),
+            Fault::Rpc(-32000),
+        ] {
+            let mut fixture = Fixture::new().await;
+            fixture.mcp.auth_bearer = encrypt(&fixture.core, "fake-k7-tail");
+            {
+                let mut memory = fixture.server.memory.lock().unwrap();
+                memory.session_id = Some(id);
+                memory.quotes_credentials = true;
+            }
+            fixture.read_guide().await;
+            fixture.server.fail("tools/call", fault);
+            let error = fixture.call("delete_item").await.unwrap_err();
+            for shown in [error.to_string(), error.log_message(), format!("{error:?}")] {
+                for part in parts {
+                    assert!(!shown.contains(part), "{id} {fault:?}: {part} in {shown}");
+                }
+                assert!(shown.contains("[REDACTED]"), "{id} {fault:?}: {shown}");
+            }
+
+            // And so is what a ping is refused with.
+            fixture.server.recover();
+            if matches!(fault, Fault::Status(401 | 403)) {
+                continue;
+            }
+            fixture.server.fail("ping", fault);
+            let error = fixture.call("delete_item").await.unwrap_err();
+            for shown in [error.log_message(), format!("{error:?}")] {
+                for part in parts {
+                    assert!(!shown.contains(part), "{id} {fault:?}: {part} in {shown}");
+                }
+            }
+        }
     }
 }
 
@@ -607,6 +857,30 @@ async fn calls_made_at_the_same_time_share_one_session() {
     for answer in join_all((0..12).map(|_| fixture.call("list_items"))).await {
         assert_eq!(answer.unwrap(), "the items");
     }
+}
+
+#[tokio::test]
+async fn calls_that_fail_do_not_end_the_session_of_those_made_at_the_same_time() {
+    let fixture = Fixture::new().await;
+    fixture.read_guide().await;
+    fixture.server.fail("delete_item", Fault::Status(500));
+    let calls = (0..12).map(|index| {
+        fixture.call(if index % 2 == 0 {
+            "list_items"
+        } else {
+            "delete_item"
+        })
+    });
+    for (index, answer) in join_all(calls).await.into_iter().enumerate() {
+        if index % 2 == 0 {
+            assert_eq!(answer.unwrap(), "the items");
+        } else {
+            answer.unwrap_err();
+        }
+    }
+    assert_eq!(fixture.items().await, "the items");
+    assert_eq!(fixture.server.calls_of("delete_item"), 6);
+    assert_eq!(fixture.server.opened(), 1);
 }
 
 #[tokio::test]

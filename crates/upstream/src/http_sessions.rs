@@ -19,8 +19,12 @@
 //!   [`HttpSessionLimits::lifetime`]. Over [`HttpSessionLimits::capacity`],
 //!   the one that was unused the longest makes room.
 //! - The server is asked whether it still knows the session (`ping`) before a
-//!   call goes on with it. If not, the call opens another one. The call itself
-//!   is sent once, whatever happens to it: it may have had an effect.
+//!   call goes on with it. If it does not, the call opens another one. If it
+//!   is too busy to say, the call is not sent and the session is kept: another
+//!   one would have lost what the agent did in it, without a word.
+//! - The call itself is sent once, whatever happens to it: it may have had an
+//!   effect. One that failed keeps the session, unless the server said the
+//!   session is over or refused the access.
 //!
 //! A server that opens no session is asked nothing more than before.
 
@@ -29,8 +33,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use mymcps_core::Timestamp;
+use mymcps_core::crypto::Encryption;
 use mymcps_core::models::{AccessToken, Mcp};
-use mymcps_mcp::client::{ClientError, HttpSession};
+use mymcps_mcp::client::{ClientError, HttpSession, TransportError};
 use mymcps_mcp::error_code;
 use tokio::time::Instant;
 
@@ -112,9 +117,13 @@ impl HttpSessions {
         }
     }
 
+    fn all(&self) -> MutexGuard<'_, HashMap<Key, Kept>> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The sessions that have not expired at `now`.
     fn current(&self, now: Instant) -> MutexGuard<'_, HashMap<Key, Kept>> {
-        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut kept = self.all();
         kept.retain(|_, entry| {
             now.saturating_duration_since(entry.used_at) < self.limits.idle
                 && now.saturating_duration_since(entry.opened_at) < self.limits.lifetime
@@ -122,15 +131,16 @@ impl HttpSessions {
         kept
     }
 
-    /// The session to go on with. One that was opened in another way is dropped.
+    /// The session to go on with. One that was opened in another way is
+    /// dropped. Finding it is not using it: a session the server never
+    /// confirms again expires like one nobody asks for.
     fn find(&self, key: &Key, fingerprint: &str, now: Instant) -> Option<HttpSession> {
         let mut kept = self.current(now);
-        let entry = kept.get_mut(key)?;
+        let entry = kept.get(key)?;
         if entry.fingerprint != fingerprint {
             kept.remove(key);
             return None;
         }
-        entry.used_at = now;
         Some(entry.session.clone())
     }
 
@@ -175,8 +185,10 @@ impl HttpSessions {
         session
     }
 
+    /// The server answered in the session, which was not over when it was
+    /// asked, even if the answer came after the session would have expired.
     fn mark_used(&self, key: &Key, session: &HttpSession, now: Instant) {
-        if let Some(entry) = self.current(now).get_mut(key)
+        if let Some(entry) = self.all().get_mut(key)
             && entry.session.is(session)
         {
             entry.used_at = now;
@@ -213,37 +225,35 @@ struct Lease {
 
 impl CallConnection {
     /// Decide from how the call went whether the next one may go on with the
-    /// session. An answer of the server, even an error, says the session
-    /// works. Without one, nothing is known of it any more.
-    pub fn settle<T>(&self, result: &Result<T, ClientError>, timeout: Duration) {
+    /// session. A call that failed, or got no answer, does not say that the
+    /// session is over: it is kept, and the next call asks the server first.
+    /// It is dropped when the server said it is over, named another one, or
+    /// refused the access.
+    pub fn settle<T>(&self, result: &Result<T, ClientError>) {
         let Some(lease) = &self.lease else {
             return;
         };
-        let answered = match result {
-            Ok(_) | Err(ClientError::InvalidResult(_)) => true,
-            Err(ClientError::Mcp(error)) => {
-                !error.is_timeout_after(timeout) && error.code != error_code::CONNECTION_CLOSED
-            }
-            Err(_) => false,
-        };
+        let status = result.as_ref().err().and_then(ClientError::http_status);
+        let dropped = matches!(status, Some(401 | 403 | 404))
+            || !self.connected.transport.is_in(&lease.session);
         let now = Instant::now();
-        if answered && self.connected.transport.is_in(&lease.session) {
-            lease.sessions.mark_used(&lease.key, &lease.session, now);
-        } else {
+        if dropped {
             lease.sessions.forget(&lease.key, &lease.session, now);
+        } else {
+            lease.sessions.mark_used(&lease.key, &lease.session, now);
         }
     }
 
     /// The failure of the call, for a call that failed otherwise than with a
     /// timeout or HTTP 401.
-    pub fn failure(&self, error: ClientError) -> UpstreamError {
+    pub fn failure(&self, encryption: &Encryption, mcp: &Mcp, error: ClientError) -> UpstreamError {
         // What the protocol answers for a session that is over.
         if self.lease.as_ref().is_some_and(|lease| lease.resumed)
             && error.http_status() == Some(404)
         {
             return UpstreamError::SessionEnded;
         }
-        self.connected.failure(error)
+        self.connected.failure(encryption, mcp, error)
     }
 }
 
@@ -251,6 +261,9 @@ impl Upstream {
     /// Connect to an HTTP MCP for one tool call: in the session the calls of
     /// `owner` left open, when the server still knows it, or else in one that
     /// is kept for the next call. Without an owner, no session is kept.
+    ///
+    /// Fails with [`UpstreamError::SessionUnconfirmed`] when the server does
+    /// not say whether it knows the session.
     pub(crate) async fn connect_for_call(
         &self,
         mcp: &mut Mcp,
@@ -280,10 +293,20 @@ impl Upstream {
 
         if let Some(session) = sessions.find(&key, target.fingerprint(), Instant::now()) {
             let connected = target.resume(&session).await?;
-            if still_knows(&connected, &session).await {
+            let answer = connected.client.ping_within(PING_TIMEOUT).await;
+            let standing = standing(&answer, connected.transport.is_in(&session));
+            if standing == Standing::Known {
+                sessions.mark_used(&key, &session, Instant::now());
                 return Ok(in_session(connected, session, true));
             }
             connected.close().await;
+            if let (Standing::Unconfirmed(reason), Err(error)) = (standing, answer) {
+                let failure = connected.failure(&self.core.encryption, mcp, error);
+                return Err(UpstreamError::SessionUnconfirmed {
+                    reason,
+                    failure: Arc::new(failure),
+                });
+            }
             sessions.forget(&key, &session, Instant::now());
             tracing::debug!(
                 mcp_id = mcp.id,
@@ -307,13 +330,93 @@ impl Upstream {
     }
 }
 
-/// Whether the server of a resumed session still knows it. The question has
-/// no effect there. A server that does not know `ping` knows the session: it
-/// refuses one it does not know before it reads the message.
-async fn still_knows(connected: &ConnectedHttpUpstream, session: &HttpSession) -> bool {
-    let known = match connected.client.ping_within(PING_TIMEOUT).await {
-        Ok(()) => true,
-        Err(error) => error.mcp_code() == Some(error_code::METHOD_NOT_FOUND),
+/// What the server of a resumed session says of it.
+#[derive(Debug, PartialEq, Eq)]
+enum Standing {
+    Known,
+    Over,
+    /// It did not say, and why, in words that quote nothing it said.
+    Unconfirmed(String),
+}
+
+/// Read the answer to the `ping` sent in a resumed session. `named`: the
+/// server named no other session in it.
+///
+/// A ping carries nothing that can be wrong but the session. So an HTTP 400
+/// refuses the session, as 404 does: servers written after the examples of
+/// the SDKs answer 400 for one they do not know. One that does not know
+/// `ping` knows the session: it refuses one it does not know before it reads
+/// the message. An access that is refused is over too, and the handshake that
+/// follows says so.
+fn standing(answer: &Result<(), ClientError>, named: bool) -> Standing {
+    let error = match answer {
+        Ok(()) if named => return Standing::Known,
+        Ok(()) => return Standing::Over,
+        Err(error) => error,
     };
-    known && connected.transport.is_in(session)
+    let reason = match error {
+        ClientError::Mcp(error) if error.is_timeout_after(PING_TIMEOUT) => {
+            format!("no answer within {} seconds", PING_TIMEOUT.as_secs())
+        }
+        ClientError::Mcp(error) => match error.code {
+            error_code::METHOD_NOT_FOUND if named => return Standing::Known,
+            // From a server, what the SDKs say of a session they do not find.
+            error_code::REQUEST_TIMEOUT => return Standing::Over,
+            // The failures a server defines itself, and its internal error.
+            code @ (-32099..=-32000 | error_code::INTERNAL_ERROR) => {
+                format!("JSON-RPC error {code}")
+            }
+            _ => return Standing::Over,
+        },
+        ClientError::Transport(TransportError::Http(_)) => "the request failed".to_owned(),
+        error => match error.http_status() {
+            Some(status @ (408 | 425 | 429 | 500..=599)) => format!("HTTP {status}"),
+            _ => return Standing::Over,
+        },
+    };
+    Standing::Unconfirmed(reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use mymcps_mcp::McpError;
+
+    use super::*;
+
+    #[test]
+    fn a_session_is_over_only_when_the_server_says_so() {
+        let http = |code| {
+            ClientError::from(TransportError::StreamableHttp {
+                code,
+                message: String::new(),
+            })
+        };
+        let rpc = |code| ClientError::from(McpError::new(code, "said"));
+        let unconfirmed = |reason: &str| Standing::Unconfirmed(reason.to_owned());
+        for (error, expected) in [
+            (http(400), Standing::Over),
+            (http(401), Standing::Over),
+            (http(403), Standing::Over),
+            (http(404), Standing::Over),
+            (http(408), unconfirmed("HTTP 408")),
+            (http(429), unconfirmed("HTTP 429")),
+            (http(500), unconfirmed("HTTP 500")),
+            (http(599), unconfirmed("HTTP 599")),
+            (rpc(-32601), Standing::Known),
+            (rpc(-32001), Standing::Over),
+            (rpc(-32000), unconfirmed("JSON-RPC error -32000")),
+            (rpc(-32603), unconfirmed("JSON-RPC error -32603")),
+            (
+                TransportError::Http("connect ECONNREFUSED".into()).into(),
+                unconfirmed("the request failed"),
+            ),
+        ] {
+            let said = error.to_string();
+            assert_eq!(standing(&Err(error), true), expected, "{said}");
+        }
+        assert_eq!(standing(&Ok(()), true), Standing::Known);
+        // The server named another session.
+        assert_eq!(standing(&Ok(()), false), Standing::Over);
+        assert_eq!(standing(&Err(rpc(-32601)), false), Standing::Over);
+    }
 }

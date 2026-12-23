@@ -163,7 +163,9 @@ impl Upstream {
     /// every call, that the token may make it.
     ///
     /// The call is sent once. When the server ended the session just before
-    /// it arrived, it fails with [`UpstreamError::SessionEnded`].
+    /// it arrived, it fails with [`UpstreamError::SessionEnded`]. It is not
+    /// sent at all, and fails with [`UpstreamError::SessionUnconfirmed`],
+    /// when the server is too busy to say whether it knows the session.
     pub async fn call_tool_as(
         &self,
         owner: &SessionOwner,
@@ -199,7 +201,7 @@ impl Upstream {
                     .client
                     .call_tool_within(tool_name, Some(arguments.unwrap_or_default()), timeout)
                     .await;
-                connection.settle(&result, timeout);
+                connection.settle(&result);
                 connected.close().await;
                 match result {
                     Ok(result) => {
@@ -220,7 +222,7 @@ impl Upstream {
                         self.note_refused_call(mcp, &error, Some(challenge)).await;
                         Err(error)
                     }
-                    Err(error) => Err(connection.failure(error)),
+                    Err(error) => Err(connection.failure(&self.core.encryption, mcp, error)),
                 }
             }
             McpTransport::Npm => self

@@ -10,12 +10,14 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Method, Response, StatusCode};
 use mymcps_core::models::{
-    Mcp, McpAuthType, McpStatus, McpTransport, OauthClient, ScopeMode, Team, TeamRole, User,
+    ApprovalRequest, Mcp, McpAuthType, McpStatus, McpTransport, OauthClient, ScopeMode, Team,
+    TeamRole, User,
 };
 use mymcps_core::{Core, TestCore};
 use mymcps_gateway::access_token::{
     self, CreatedAccessToken, NewAccessToken, NewOauthGrant, OauthGrantRotation,
 };
+use mymcps_gateway::approvals::{ApprovalService, Decision};
 use mymcps_gateway::oauth::{GATEWAY_OAUTH_SCOPE, gateway_resource_url};
 use mymcps_gateway::{Gateway, McpGateway, McpRequest};
 use mymcps_net::{AddressGuard, Fetcher};
@@ -32,6 +34,7 @@ struct Memory {
     sessions: HashMap<String, bool>,
     calls: Vec<String>,
     fail_calls_with: Option<StatusCode>,
+    fail_pings_with: Option<StatusCode>,
 }
 
 impl Memory {
@@ -68,6 +71,9 @@ impl Memory {
             return respond(StatusCode::ACCEPTED, None, String::new());
         }
         if message["method"] == "ping" {
+            if let Some(status) = self.fail_pings_with {
+                return respond(status, None, format!("busy with {session}"));
+            }
             return respond(StatusCode::OK, None, result(json!({})));
         }
         // The page a call is approved on shows the description of its tool.
@@ -113,6 +119,7 @@ struct Instance {
     core: Arc<Core>,
     memory: Arc<Mutex<Memory>>,
     gateway: Arc<Gateway>,
+    approvals: ApprovalService,
     origin: String,
     user_id: i64,
     mcp: Mcp,
@@ -152,6 +159,7 @@ impl Instance {
             .fetcher(Fetcher::shared())
             .address_guard(AddressGuard::system())
             .build();
+        let approvals = ApprovalService::new(upstream.clone());
         let gateway = Arc::new(Gateway::new(core.clone()));
         let mcp_gateway = Arc::new(McpGateway::new(gateway.clone(), upstream));
         let origin = serve(Router::new().fallback(
@@ -191,6 +199,7 @@ impl Instance {
             core,
             memory,
             gateway,
+            approvals,
             origin,
             user_id,
             mcp,
@@ -234,6 +243,22 @@ impl Instance {
             success: output.status.success(),
             output: text.trim().to_owned(),
         }
+    }
+
+    /// Approve the one call that waits.
+    async fn approve(&self) {
+        let db = &*self.core.db;
+        let waiting: ApprovalRequest =
+            sqlx::query_as("select * from `approval_requests` where `status` = 'pending'")
+                .fetch_one(db)
+                .await
+                .unwrap();
+        let user = User::find(db, self.user_id).await.unwrap().unwrap();
+        let decided = self
+            .approvals
+            .decide(&waiting, Decision::Approve, &user)
+            .await;
+        assert!(decided.unwrap());
     }
 
     fn calls(&self) -> Vec<String> {
@@ -380,6 +405,73 @@ async fn a_live_session_lifts_no_check_of_a_call() {
     assert!(!instance.call(&token.plaintext, "list_items").await.success);
 
     assert_eq!(instance.calls(), reached);
+}
+
+/// What is approved is a call: its tool and its arguments. What the session
+/// makes of them is not, and can change until the call runs.
+#[tokio::test]
+async fn an_approved_call_runs_once_in_the_session_as_it_is_by_then() {
+    let mut instance = Instance::start().await;
+    let token = instance.token(instance.user_id).await.plaintext;
+    assert_eq!(
+        instance.call(&token, "list_items").await,
+        ran(false, GUIDE_REQUIRED)
+    );
+    instance.mcp.tool_approvals = Some(json!({ "list_items": "ask" }).to_string());
+    instance.mcp.save(&*instance.core.db).await.unwrap();
+    let held = |ran: Ran| !ran.success && ran.output.contains("/approvals/");
+
+    assert!(held(instance.call(&token, "list_items").await));
+    instance.call(&token, "read_guide").await;
+    assert!(held(instance.call(&token, "list_items").await));
+    instance.approve().await;
+    assert_eq!(
+        instance.call(&token, "list_items").await,
+        ran(true, "the items")
+    );
+    assert!(held(instance.call(&token, "list_items").await));
+    assert_eq!(instance.calls(), ["list_items", "read_guide", "list_items"]);
+
+    // An approval is used up by the call it let through, even one that is
+    // then not sent to a server that is too busy.
+    instance.approve().await;
+    instance.memory.lock().unwrap().fail_pings_with = Some(StatusCode::SERVICE_UNAVAILABLE);
+    let unconfirmed = instance.call(&token, "list_items").await;
+    assert!(unconfirmed.output.contains("This call was not sent"));
+    instance.memory.lock().unwrap().fail_pings_with = None;
+    assert!(held(instance.call(&token, "list_items").await));
+    assert_eq!(instance.calls().len(), 3);
+}
+
+#[tokio::test]
+async fn a_call_to_a_busy_server_is_not_sent_and_the_session_goes_on() {
+    let instance = Instance::start().await;
+    let token = instance.token(instance.user_id).await.plaintext;
+    instance.call(&token, "read_guide").await;
+
+    instance.memory.lock().unwrap().fail_pings_with = Some(StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        instance.call(&token, "list_items").await,
+        ran(
+            false,
+            "The remote MCP server could not confirm the session of the earlier calls (HTTP 429). This call was not sent, and the session is kept: call again in a moment."
+        )
+    );
+    assert_eq!(instance.calls(), ["read_guide"]);
+    instance.gateway.call_log.flush().await;
+    let summary: String = sqlx::query_scalar(
+        "select `error_summary` from `mcp_call_logs` where `error_summary` is not null",
+    )
+    .fetch_one(&*instance.core.db)
+    .await
+    .unwrap();
+    assert!(summary.ends_with("busy with [REDACTED]"), "{summary}");
+
+    instance.memory.lock().unwrap().fail_pings_with = None;
+    assert_eq!(
+        instance.call(&token, "list_items").await,
+        ran(true, "the items")
+    );
 }
 
 #[tokio::test]
