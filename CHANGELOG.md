@@ -2,6 +2,12 @@
 
 Notable project changes are recorded here in English. Sections are organized by UTC merge date, newest first.
 
+## 2026-12-24
+
+### Fixed
+
+- **AI client OAuth sign-in**: an unknown client registration now explains how to reconnect with a new registration, instead of leaving users with an unexplained `invalid_client` error.
+
 ## 2026-12-23
 
 ### Changed

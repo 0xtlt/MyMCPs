@@ -77,6 +77,13 @@ The server creates its key and its SQLite database under `tmp/` and applies data
 OAuth clients connect to `https://your-domain.example/mcp` without a manually copied token. Set
 `APP_URL` to the instance's public HTTPS origin so discovery and authorization URLs are correct.
 
+If signing in returns `invalid_client` with “Unknown OAuth client”, the AI client is using an OAuth
+registration that no longer exists on this instance. This can happen when an old, unused registration
+is removed, or when the instance is rebuilt without its database. Retrying sign-in alone may reuse the
+same registration. Remove the MCP connection in the AI client and add it again using the OAuth
+configuration from **Access tokens → Install MCP**, then sign in and approve the new connection.
+There is no need to change your upstream MCPs or their credentials.
+
 For clients without OAuth support, create a manual token and send it as
 `Authorization: Bearer <token>` on every `/mcp` request.
 
