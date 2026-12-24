@@ -568,7 +568,11 @@ impl OauthServer {
             .find_client(client_id.as_str().unwrap_or_default())
             .await?
         else {
-            return Err(GatewayOauthError::new("invalid_client", "Unknown OAuth client").into());
+            return Err(GatewayOauthError::new(
+                "invalid_client",
+                "Unknown OAuth client. Remove and add the MCP connection again to register a new client.",
+            )
+            .into());
         };
 
         let registered = RegisteredRedirectUris(client.redirect_uri_list());

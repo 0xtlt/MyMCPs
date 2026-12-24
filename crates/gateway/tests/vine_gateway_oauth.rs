@@ -380,7 +380,11 @@ async fn tells_a_missing_client_id_from_one_that_names_no_client() {
         let error = oauth_error(refused);
         assert_eq!(
             (error.status, error.code, error.message.as_str()),
-            (400, "invalid_client", "Unknown OAuth client")
+            (
+                400,
+                "invalid_client",
+                "Unknown OAuth client. Remove and add the MCP connection again to register a new client."
+            )
         );
         assert_eq!(
             error.www_authenticate(),

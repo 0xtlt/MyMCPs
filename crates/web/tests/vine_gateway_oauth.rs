@@ -456,7 +456,7 @@ async fn tells_a_missing_client_id_from_one_that_names_no_client() {
             &response,
             StatusCode::BAD_REQUEST,
             "invalid_client",
-            "Unknown OAuth client",
+            "Unknown OAuth client. Remove and add the MCP connection again to register a new client.",
         );
         assert_eq!(
             response.header("www-authenticate"),
